@@ -1,4 +1,4 @@
-//! Daily activity from local Claude Code project transcripts (desktop and CLI).
+//! Activity from local Claude Code project transcripts (desktop and CLI).
 //! Reads only the fields needed for usage and never persists transcript data.
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::Value;
@@ -128,6 +128,51 @@ pub fn diagnose() -> io::Result<()> {
         println!("day={day} token_breakdown=unavailable scan_ms={scan_ms}");
     }
     Ok(())
+}
+
+#[derive(Default)]
+pub struct CycleCounter {
+    counter: Counter,
+}
+
+impl CycleCounter {
+    /// Returns tokens without cache reads from requests attributed to [from, to).
+    pub fn totals(&mut self, from: SystemTime, to: SystemTime) -> io::Result<Option<u64>> {
+        let root = projects_root()
+            .ok_or_else(|| io::Error::other("Claude project directory unavailable"))?;
+        self.totals_at(&root, from, to)
+    }
+
+    fn totals_at(
+        &mut self,
+        root: &Path,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> io::Result<Option<u64>> {
+        if from >= to {
+            return Ok(None);
+        }
+        self.counter
+            .poll_range(root, timestamp_bound(from)?, timestamp_bound(to)?)
+            .map(|totals| totals.map(TokenUsage::without_cache))
+    }
+}
+
+fn timestamp_bound(time: SystemTime) -> io::Result<i64> {
+    // Observations are stored in whole milliseconds. Round both interval
+    // bounds up to preserve the inclusive start and exclusive end.
+    let millis = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => {
+            duration.as_millis() as i128 + i128::from(duration.subsec_nanos() % 1_000_000 != 0)
+        }
+        Err(error) => -(error.duration().as_millis() as i128),
+    };
+    i64::try_from(millis).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Claude usage time out of range",
+        )
+    })
 }
 
 struct Observation {
@@ -267,12 +312,37 @@ impl RequestUsage {
 #[derive(Default)]
 struct Counter {
     transcripts: HashMap<PathBuf, Transcript>,
-    cached: Option<(NaiveDate, Option<TokenUsage>)>,
+    cached: [Option<CachedWindow>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct CachedWindow {
+    start: i64,
+    end: i64,
+    next_at: Option<i64>,
+    totals: Option<TokenUsage>,
+}
+
+impl CachedWindow {
+    fn covers(self, start: i64, end: i64) -> bool {
+        // Advancing the exclusive end does not change the result until it
+        // includes another observation already present in the transcripts.
+        self.start == start && self.end <= end && self.next_at.is_none_or(|at| end <= at)
+    }
 }
 
 impl Counter {
     fn poll(&mut self, root: &Path, day: NaiveDate) -> io::Result<Option<TokenUsage>> {
-        let previous = self.cached.take();
+        let start = local_midnight(day);
+        let end = day.succ_opt().and_then(local_midnight);
+        let Some((start, end)) = start.zip(end) else {
+            return Ok(None);
+        };
+        self.poll_range(root, start, end)
+    }
+
+    fn poll_range(&mut self, root: &Path, start: i64, end: i64) -> io::Result<Option<TokenUsage>> {
+        let mut previous = std::mem::take(&mut self.cached);
         let mut paths = HashSet::new();
         collect_transcripts(root, &mut paths, 0)?;
         let count = self.transcripts.len();
@@ -285,18 +355,31 @@ impl Counter {
                 .or_default()
                 .scan(&path)?;
         }
-        let totals = match previous {
-            Some((previous_day, totals)) if !changed && previous_day == day => totals,
-            _ => {
-                let start = local_midnight(day);
-                let end = day.succ_opt().and_then(local_midnight);
-                start
-                    .zip(end)
-                    .and_then(|(start, end)| self.summarize(start, end))
-            }
-        };
-        self.cached = Some((day, totals));
-        Ok(totals)
+        if changed {
+            previous = [None; 2];
+        }
+        let hit = previous
+            .iter()
+            .position(|window| window.is_some_and(|window| window.covers(start, end)))
+            .and_then(|position| previous[position].take());
+        let window = hit.unwrap_or_else(|| CachedWindow {
+            start,
+            end,
+            next_at: self
+                .transcripts
+                .values()
+                .flat_map(|file| &file.observations)
+                .filter_map(|observation| observation.at)
+                .filter(|at| *at >= end)
+                .min(),
+            totals: self.summarize(start, end),
+        });
+        let other = previous
+            .into_iter()
+            .flatten()
+            .find(|other| other.start != start);
+        self.cached = [Some(window), other];
+        Ok(window.totals)
     }
 
     fn summarize(&self, start: i64, end: i64) -> Option<TokenUsage> {
@@ -353,10 +436,10 @@ impl Counter {
                     }
                     continue;
                 };
-                has_usage_data |= observation.totals.is_some();
                 if at >= end {
                     continue;
                 }
+                has_usage_data |= observation.totals.is_some();
                 requests
                     .entry(key)
                     .or_insert(RequestUsage {
@@ -566,6 +649,98 @@ mod tests {
         fs::remove_dir(subagents).unwrap();
         fs::remove_dir(root.join("project").join("session")).unwrap();
         fs::remove_dir(root.join("project")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cycle_totals_keep_boundary_and_stream_semantics_across_cached_scans() {
+        let root = std::env::temp_dir().join(format!("widget-claude-cycle-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        for observation in [
+            event(99, Some("previous-request"), "previous-msg", 5),
+            event(101, None, "previous-msg", 5),
+            event(100, Some("first-request"), "first-msg", 3),
+            event(105, None, "first-msg", 5),
+            event(106, Some("first-request"), "first-msg", 1),
+            event(199, None, "last-included", 10),
+            event(200, None, "excluded-at-end", 80),
+        ] {
+            writeln!(file, "{observation}").unwrap();
+        }
+        file.flush().unwrap();
+
+        let moment = |millis| UNIX_EPOCH + Duration::from_millis(millis);
+        let fraction = Duration::from_micros(1);
+        let mut counter = CycleCounter::default();
+        assert_eq!(
+            counter.totals_at(&root, moment(50), moment(99)).unwrap(),
+            None
+        );
+        assert_eq!(
+            counter.totals_at(&root, moment(100), moment(150)).unwrap(),
+            Some(14)
+        );
+        assert_eq!(
+            counter.totals_at(&root, moment(99), moment(150)).unwrap(),
+            Some(28)
+        );
+        assert_eq!(
+            counter.totals_at(&root, moment(100), moment(199)).unwrap(),
+            Some(14)
+        );
+        assert_eq!(
+            counter.totals_at(&root, moment(99), moment(199)).unwrap(),
+            Some(28)
+        );
+        for cached in counter.counter.cached.map(Option::unwrap) {
+            assert_eq!(cached.end, 150);
+            assert_eq!(cached.next_at, Some(199));
+        }
+        assert_eq!(
+            counter.totals_at(&root, moment(100), moment(200)).unwrap(),
+            Some(33)
+        );
+        assert_eq!(counter.counter.cached[0].unwrap().end, 200);
+        assert_eq!(
+            counter.totals_at(&root, moment(100), moment(200)).unwrap(),
+            Some(33)
+        );
+        assert_eq!(
+            counter
+                .totals_at(&root, moment(100) + fraction, moment(200))
+                .unwrap(),
+            Some(19)
+        );
+        assert_eq!(
+            counter
+                .totals_at(&root, moment(100), moment(200) + fraction)
+                .unwrap(),
+            Some(122)
+        );
+        assert_eq!(
+            counter.totals_at(&root, moment(106), moment(199)).unwrap(),
+            Some(0)
+        );
+
+        let mut incomplete = event(150, None, "unknown-usage", 8);
+        incomplete["message"]["usage"]["output_tokens"] = Value::Null;
+        writeln!(file, "{incomplete}").unwrap();
+        file.flush().unwrap();
+        assert_eq!(
+            counter
+                .totals_at(&root, moment(100), moment(200) + fraction)
+                .unwrap(),
+            None
+        );
+
+        drop(file);
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            counter.totals_at(&root, moment(100), moment(200)).unwrap(),
+            None
+        );
         fs::remove_dir(root).unwrap();
     }
 }

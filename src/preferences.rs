@@ -275,7 +275,7 @@ fn create(
         let x = work.rcWork.left + ((work.rcWork.right - work.rcWork.left - w) / 2).max(0);
         let y = work.rcWork.top + ((work.rcWork.bottom - work.rcWork.top - h) / 2).max(0);
         let class = wide(CLASS);
-        let title = wide("Configurações · CODEX + CLAUDE");
+        let title = wide("Configurações · WIDGET CLAUDE CODEX");
         let module = GetModuleHandleW(PCWSTR::null()).ok()?;
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,

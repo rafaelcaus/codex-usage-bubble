@@ -231,7 +231,7 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
         .unwrap_or_else(|| default_position(width_px, height_px, config.model));
     let hwnd = unsafe {
         let class_w = wide_str(CLASS_NAME);
-        let title_w = wide_str("Consumo de IA");
+        let title_w = wide_str("WIDGET CLAUDE CODEX");
         let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE,

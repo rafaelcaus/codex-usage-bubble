@@ -44,7 +44,9 @@ impl Registry {
                 )
             } else {
                 match provider {
-                    ProviderId::Claude => self.claude.poll(http),
+                    ProviderId::Claude => crate::usage::claude_desktop::read()
+                        .map(Ok)
+                        .unwrap_or_else(|| self.claude.poll(http)),
                     ProviderId::ChatGpt => self.chatgpt.poll(http),
                     ProviderId::OpenCodeGo => {
                         unreachable!("OpenCode Go has no live usage provider yet")

@@ -9,6 +9,7 @@ mod appserver;
 mod claude_local_usage;
 mod codex_tokens;
 mod creds;
+mod cycle_usage;
 mod diag;
 mod external_usage;
 mod history;
@@ -43,6 +44,21 @@ fn main() {
         if let Err(e) = claude_local_usage::diagnose() {
             eprintln!("Claude Code local token reading failed: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--diagnose-claude-desktop") {
+        usage::claude_desktop::start();
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(windows) = usage::claude_desktop::read() {
+                for window in windows.displayed() {
+                    let reset = window.resets_at.map(chrono::DateTime::<chrono::Local>::from);
+                    println!("Claude Desktop {} used={} reset={reset:?}", window.label(), window.utilization);
+                }
+            } else {
+                println!("Claude Desktop não localizado");
+            }
         }
         return;
     }

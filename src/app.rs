@@ -144,6 +144,8 @@ struct ProviderUiState {
     /// Gross seven-day account average, displayed only in the details.
     tokens_text: String,
     token_breakdown: Vec<String>,
+    cycle_lines: Vec<String>,
+    desktop_quota: bool,
     /// Fork: daily budget "%/dia" from exact remaining time.
     budget_text: String,
     /// Fork: burn-rate projection line.
@@ -298,6 +300,8 @@ pub fn run(args: crate::AppArgs) {
             LPARAM(0),
         );
     };
+    crate::usage::claude_desktop::start();
+    crate::cycle_usage::start(on_usage_sample);
     crate::local_usage::start(sample_start, on_usage_sample);
     crate::claude_local_usage::start(sample_start + CLAUDE_SAMPLE_OFFSET, on_usage_sample);
     // Fork (Rafael): push the persisted focus-follow flag into the bubble
@@ -347,7 +351,7 @@ pub fn run(args: crate::AppArgs) {
 
 fn create_message_window() -> Option<HWND> {
     let class_w = os::to_utf16_nul(APP_CLASS_NAME);
-    let title_w = os::to_utf16_nul("Consumo de IA");
+    let title_w = os::to_utf16_nul("WIDGET CLAUDE CODEX");
     unsafe {
         let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -679,6 +683,7 @@ fn apply_results(
                     }
                     entry.status_note.clear();
                     entry.windows = windows;
+                    entry.desktop_quota = false;
                     // Fork: feed the burn-rate sampler (Codex weekly only).
                     if id == ProviderId::ChatGpt && !crate::external_usage::is_external(id) {
                         if let Some(weekly) = entry.windows.weekly() {
@@ -758,6 +763,33 @@ fn attempt_refresh(failures: Vec<ProviderId>, registry: &Arc<Mutex<Registry>>) {
 
 /// UI formatting only: local disk scans and account reads run on workers.
 fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &LocaleStrings) {
+    let external = crate::external_usage::is_external(id);
+    let desktop = if id == ProviderId::Claude && !external {
+        crate::usage::claude_desktop::read()
+    } else {
+        None
+    };
+    if let Some(windows) = desktop {
+        entry.desktop_quota = true;
+        entry.windows = windows;
+        entry.status_note = if windows.displayed().is_empty() {
+            "Abra Uso no Claude Desktop".into()
+        } else {
+            String::new()
+        };
+    } else if std::mem::take(&mut entry.desktop_quota) && !external {
+        entry.windows = UsageWindows::default();
+        entry.status_note = "Claude Desktop indisponível".into();
+    }
+    let desktop_weekly_observed_at = desktop
+        .filter(|windows| windows.weekly().is_some())
+        .and_then(|_| crate::usage::claude_desktop::weekly_observed_at());
+    entry.cycle_lines = crate::cycle_usage::lines(
+        id,
+        if external { UsageWindows::default() } else { entry.windows },
+        desktop_weekly_observed_at,
+    );
+
     let displayed = entry.windows.displayed();
     let first = displayed.first().copied();
     let weekly = entry.windows.weekly();
@@ -996,13 +1028,13 @@ fn propagate_to_ui() {
         );
         if let Some(e) = entry {
             log::info!(
-                "detail data {kind:?}: reset='{}' budget='{}' pace='{}' tokens='{}' today='{}' micro='{}'",
+                "detail data {kind:?}: reset='{}' budget='{}' pace='{}' tokens='{}' today='{}' micro='{}' cycles={:?}",
                 e.reset_text,
                 e.budget_text,
                 e.pace_text,
                 e.tokens_text,
                 e.tokens_today_text,
-                e.today_micro
+                e.today_micro, e.cycle_lines
             );
         }
         bubble::update_data(
@@ -1063,6 +1095,7 @@ fn build_panel_data(model: ProviderId) -> PanelData {
             provider_state.tokens_text,
         ),
         token_breakdown: provider_state.token_breakdown,
+        cycle_lines: provider_state.cycle_lines,
         budget_text: provider_state.budget_text,
         pace_text: provider_state.pace_text,
         tokens_today_text: provider_state.tokens_today_text,
@@ -1084,6 +1117,7 @@ fn build_panel_data_from(snap: &UiSnapshot, model: ProviderId, p: &ProviderUiSta
             p.tokens_text.clone(),
         ),
         token_breakdown: p.token_breakdown.clone(),
+        cycle_lines: p.cycle_lines.clone(),
         budget_text: p.budget_text.clone(),
         pace_text: p.pace_text.clone(),
         tokens_today_text: p.tokens_today_text.clone(),
@@ -1109,6 +1143,7 @@ fn placeholder_panel(model: ProviderId) -> PanelData {
         reset_text: String::new(),
         tokens_text: String::new(),
         token_breakdown: Vec::new(),
+        cycle_lines: Vec::new(),
         budget_text: String::new(),
         pace_text: String::new(),
         tokens_today_text: String::new(),
@@ -1198,7 +1233,7 @@ fn tray_tooltip(label: &str, entry: Option<&ProviderUiState>, strings: &LocaleSt
         .map(|e| e.tokens_today_text.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Consumo local: aguardando leitura");
-    format!("{label}\n{quota}\n{local}\n{}", strings.tray_left_click)
+    format!("WIDGET CLAUDE CODEX · {label}\n{quota}\n{local}\n{}", strings.tray_left_click)
 }
 
 fn provider_label(provider: ProviderId, strings: &LocaleStrings) -> String {

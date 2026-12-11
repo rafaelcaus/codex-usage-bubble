@@ -6,6 +6,8 @@
 // via a relative path; keep that path stable.
 
 fn main() {
+    println!("cargo:rerun-if-changed=res/icon.rc");
+    println!("cargo:rerun-if-changed=src/icons/icon.ico");
     // `compile` returns a `CompilationResult` annotated `#[must_use]` on
     // embed-resource 3.x. `manifest_optional()` collapses Linux/Mac no-op
     // cases (where there's no `rc.exe`) into Ok while still surfacing real

@@ -2,7 +2,7 @@
 //! Counts cumulative deltas, not repeated last-token notifications. Disk I/O
 //! stays on a worker; the UI reads only its last complete snapshot.
 use chrono::{Local, NaiveDate, TimeZone};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -188,21 +188,47 @@ struct Accumulator {
     high_water: Option<TokenUsage>,
     sum: TokenUsage,
     session_id: Option<String>,
-    created_at: Option<i64>,
+    created_at: Option<SystemTime>,
+    cycle: Option<CycleDeltas>,
 }
+
+struct CycleDeltas {
+    since: SystemTime,
+    first_observation: Option<SystemTime>,
+    deltas: Vec<(SystemTime, TokenUsage)>,
+}
+
+impl CycleDeltas {
+    fn observe(&mut self, at: SystemTime) {
+        self.first_observation = Some(self.first_observation.map_or(at, |first| first.min(at)));
+    }
+
+    fn total(&self, from: SystemTime, to: SystemTime) -> Option<TokenUsage> {
+        if self.first_observation.is_none_or(|first| first >= to) {
+            return None;
+        }
+        let mut total = TokenUsage::default();
+        for &(at, delta) in &self.deltas {
+            if from <= at && at < to {
+                total.add(delta);
+            }
+        }
+        Some(total)
+    }
+}
+
 impl Accumulator {
     fn ingest(&mut self, v: &serde_json::Value, start: i64, end: i64) {
         let timestamp = v
             .get("timestamp")
             .and_then(|s| s.as_str())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.timestamp());
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
         if v.get("type").and_then(|s| s.as_str()) == Some("session_meta") {
             self.session_id = v
                 .pointer("/payload/id")
                 .and_then(|s| s.as_str())
                 .map(str::to_owned);
-            self.created_at = timestamp;
+            self.created_at = timestamp.map(SystemTime::from);
             return;
         }
         if v.get("type").and_then(|s| s.as_str()) != Some("event_msg")
@@ -210,9 +236,11 @@ impl Accumulator {
         {
             return;
         }
-        let Some(ts) = timestamp else { return };
+        let Some(timestamp) = timestamp else { return };
+        let ts = timestamp.timestamp();
+        let exact_time = SystemTime::from(timestamp);
         // A fork can carry copied history from before its own creation.
-        if self.created_at.is_some_and(|created| ts < created) {
+        if self.created_at.is_some_and(|created| exact_time < created) {
             return;
         }
         let Some(info) = v.pointer("/payload/info") else {
@@ -224,6 +252,9 @@ impl Accumulator {
         else {
             return;
         };
+        if let Some(cycle) = &mut self.cycle {
+            cycle.observe(exact_time);
+        }
         let last = info
             .get("last_token_usage")
             .and_then(TokenUsage::from_record);
@@ -272,11 +303,15 @@ impl Accumulator {
         self.high_water = Some(total);
         // A first positive total without an attributable request can hide
         // activity in this window, even when the legacy gross delta is zero.
-        if ts >= start
-            && ts < end
-            && (delta.tokens > 0 || total.tokens > 0 && delta.breakdown.is_none())
-        {
-            self.sum.add(delta);
+        if delta.tokens > 0 || total.tokens > 0 && delta.breakdown.is_none() {
+            if ts >= start && ts < end {
+                self.sum.add(delta);
+            }
+            if let Some(cycle) = &mut self.cycle {
+                if exact_time >= cycle.since {
+                    cycle.deltas.push((exact_time, delta));
+                }
+            }
         }
     }
 }
@@ -288,6 +323,20 @@ struct FileState {
     count: Accumulator,
 }
 impl FileState {
+    fn new(cycle_since: Option<SystemTime>) -> Self {
+        Self {
+            count: Accumulator {
+                cycle: cycle_since.map(|since| CycleDeltas {
+                    since,
+                    first_observation: None,
+                    deltas: Vec::new(),
+                }),
+                ..Accumulator::default()
+            },
+            ..Self::default()
+        }
+    }
+
     fn scan(&mut self, path: &Path, start: i64, end: i64) -> std::io::Result<()> {
         let meta = fs::metadata(path)?;
         let modified = meta.modified().ok();
@@ -295,7 +344,7 @@ impl FileState {
             return Ok(());
         }
         if meta.len() < self.len || (meta.len() == self.len && modified != self.modified) {
-            *self = Self::default();
+            *self = Self::new(self.count.cycle.as_ref().map(|cycle| cycle.since));
         }
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
@@ -341,24 +390,50 @@ impl Counter {
             self.files.clear();
             self.day = Some(day);
         }
+        Ok(self.poll_files(root, start, end, None)?.unwrap_or_default())
+    }
+
+    fn poll_files(
+        &mut self,
+        root: &Path,
+        start: i64,
+        end: i64,
+        cycle: Option<(SystemTime, SystemTime, SystemTime)>,
+    ) -> std::io::Result<Option<TokenUsage>> {
         let mut paths = Vec::new();
         collect(&root.join("sessions"), &mut paths, 0)?;
         let archived = root.join("archived_sessions");
         if archived.exists() {
             collect(&archived, &mut paths, 0)?;
         }
-        self.files.retain(|path, _| paths.contains(path));
+        let known: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        self.files.retain(|path, _| known.contains(path.as_path()));
         let mut sessions: HashMap<String, TokenUsage> = HashMap::new();
         for path in paths {
-            let state = self.files.entry(path.clone()).or_default();
+            let state = self
+                .files
+                .entry(path.clone())
+                .or_insert_with(|| FileState::new(cycle.map(|(since, _, _)| since)));
             state.scan(&path, start, end)?;
+            let candidate = if let Some((_, from, to)) = cycle {
+                let Some(total) = state
+                    .count
+                    .cycle
+                    .as_ref()
+                    .and_then(|data| data.total(from, to))
+                else {
+                    continue;
+                };
+                total
+            } else {
+                state.count.sum
+            };
             let key = state
                 .count
                 .session_id
                 .clone()
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             // Moving/copying an archived session must not count it twice.
-            let candidate = state.count.sum;
             sessions
                 .entry(key)
                 .and_modify(|selected| {
@@ -372,11 +447,59 @@ impl Counter {
                 })
                 .or_insert(candidate);
         }
+        if sessions.is_empty() {
+            return Ok(None);
+        }
         let mut sum = TokenUsage::default();
         for usage in sessions.into_values() {
             sum.add(usage);
         }
-        Ok(sum)
+        Ok(Some(sum))
+    }
+}
+
+/// Incremental totals for arbitrary cycle bounds, independent of the daily display.
+#[derive(Default)]
+pub struct CycleCounter {
+    since: Option<SystemTime>,
+    counter: Counter,
+}
+
+impl CycleCounter {
+    pub fn totals(&mut self, from: SystemTime, to: SystemTime) -> std::io::Result<Option<u64>> {
+        let Some(root) = std::env::var_os("CODEX_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+        else {
+            return Ok(None);
+        };
+        self.totals_in(&root, from, to)
+    }
+
+    fn totals_in(
+        &mut self,
+        root: &Path,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> std::io::Result<Option<u64>> {
+        if from >= to {
+            return Ok(None);
+        }
+        if self.since.is_none_or(|since| from < since) {
+            self.counter.files.clear();
+            self.since = Some(from);
+        }
+        // Daily aggregation is disabled here. The deltas kept on each file are
+        // filtered separately, so a moving end never invalidates the cursor.
+        let since = self.since.unwrap_or(from);
+        self.counter
+            .poll_files(root, 0, 0, Some((since, from, to)))
+            .map(|usage| {
+                usage
+                    .and_then(|usage| usage.breakdown)
+                    .map(TokenBreakdown::without_cache)
+            })
     }
 }
 fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) -> std::io::Result<()> {
@@ -439,12 +562,37 @@ mod tests {
         a.ingest(&event(101, 10000, 10), 100, 200);
         assert_eq!(a.sum.tokens, 10);
         let mut fork = Accumulator {
-            created_at: Some(110),
+            created_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(110)),
             ..Default::default()
         };
         fork.ingest(&event(105, 10000, 900), 100, 200);
         fork.ingest(&event(111, 10020, 20), 100, 200);
         assert_eq!(fork.sum.tokens, 20);
+    }
+
+    #[test]
+    fn copied_fork_history_in_the_same_second_is_excluded() {
+        let from = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let to = from + Duration::from_secs(1);
+        let mut fork = FileState::new(Some(from)).count;
+        let header = serde_json::json!({
+            "type":"session_meta",
+            "timestamp":"1970-01-01T00:01:40.900Z",
+            "payload":{"id":"fork"}
+        });
+        let mut copied = described_event(100, [40, 50, 10], [40, 50, 10]);
+        copied["timestamp"] = "1970-01-01T00:01:40.100Z".into();
+        let mut current = described_event(100, [41, 51, 12], [1, 1, 2]);
+        current["timestamp"] = "1970-01-01T00:01:40.900Z".into();
+
+        for record in [header, copied, current] {
+            fork.ingest(&record, 100, 101);
+        }
+
+        assert_eq!(fork.sum.tokens, 4);
+        let cycle = fork.cycle.unwrap().total(from, to).unwrap();
+        assert_eq!(cycle.tokens, 4);
+        assert_eq!(cycle.breakdown.unwrap().without_cache(), 3);
     }
 
     fn described_event(ts: i64, sum: [u64; 3], last: [u64; 3]) -> serde_json::Value {
@@ -588,6 +736,87 @@ mod tests {
         fs::remove_file(b).unwrap();
         fs::remove_dir(sessions).unwrap();
         fs::remove_dir(archives).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cycle_keeps_its_cursor_when_bounds_advance_and_deduplicates_archives() {
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!("widget-cycle-window-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        let archives = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archives).unwrap();
+        let active = sessions.join("active.jsonl");
+        let archived = archives.join("archived.jsonl");
+        let mut start_event = described_event(100, [44, 52, 14], [4, 2, 4]);
+        start_event["timestamp"] = "1970-01-01T00:01:40.500Z".into();
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":"same-session"}});
+        let log = format!(
+            "{}\n{}\n{}\n{}\n",
+            header,
+            described_event(99, [40, 50, 10], [40, 50, 10]),
+            start_event,
+            described_event(120, [47, 62, 15], [3, 10, 1]),
+        );
+        fs::write(&active, &log).unwrap();
+        fs::write(&archived, &log).unwrap();
+        let ts = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let mut counter = CycleCounter::default();
+        let from = ts(100_500);
+        assert_eq!(
+            counter.totals_in(&root, from, ts(120_000)).unwrap(),
+            Some(8)
+        );
+        assert_eq!(
+            counter.totals_in(&root, from, ts(120_001)).unwrap(),
+            Some(12)
+        );
+
+        let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+        writeln!(file, "{}", described_event(125, [50, 70, 17], [3, 8, 2])).unwrap();
+        drop(file);
+        assert_eq!(
+            counter.totals_in(&root, ts(120_000), ts(126_000)).unwrap(),
+            Some(9)
+        );
+        assert_eq!(
+            counter.counter.files[&active]
+                .count
+                .cycle
+                .as_ref()
+                .unwrap()
+                .since,
+            from
+        );
+        assert_eq!(
+            counter.totals_in(&root, ts(99_000), ts(126_000)).unwrap(),
+            Some(67)
+        );
+
+        fs::remove_file(active).unwrap();
+        fs::remove_file(archived).unwrap();
+        fs::remove_dir(sessions).unwrap();
+        fs::remove_dir(archives).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cycle_hides_a_total_if_cache_breakdown_is_missing() {
+        let root =
+            std::env::temp_dir().join(format!("widget-cycle-unknown-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let session = sessions.join("session.jsonl");
+        let ts = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mut counter = CycleCounter::default();
+        assert_eq!(counter.totals_in(&root, ts(100), ts(120)).unwrap(), None);
+        fs::write(&session, format!("{}\n", event(101, 30, 30))).unwrap();
+        assert_eq!(counter.totals_in(&root, ts(100), ts(120)).unwrap(), None);
+        assert_eq!(counter.totals_in(&root, ts(110), ts(120)).unwrap(), Some(0));
+        fs::remove_file(session).unwrap();
+        fs::remove_dir(sessions).unwrap();
         fs::remove_dir(root).unwrap();
     }
 

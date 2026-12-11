@@ -3,8 +3,8 @@
 1 ICON "..\\src\\icons\\icon.ico"
 
 1 VERSIONINFO
-FILEVERSION    0,6,21,0
-PRODUCTVERSION 0,6,21,0
+FILEVERSION    0,6,22,0
+PRODUCTVERSION 0,6,22,0
 FILEFLAGSMASK  0x3fL
 FILEFLAGS      0x0L
 FILEOS         0x40004L
@@ -16,13 +16,13 @@ BEGIN
         BLOCK "040904E4"
         BEGIN
             VALUE "CompanyName",      "tiennm99\0"
-            VALUE "FileDescription",  "Claude Code Usage Bubble\0"
-            VALUE "FileVersion",      "0.6.21\0"
+            VALUE "FileDescription",  "WIDGET CLAUDE CODEX\0"
+            VALUE "FileVersion",      "0.6.22\0"
             VALUE "InternalName",     "ClaudeCodeUsageBubble\0"
             VALUE "LegalCopyright",   "Copyright (C) 2026 tiennm99\0"
             VALUE "OriginalFilename", "claude-code-usage-bubble.exe\0"
-            VALUE "ProductName",      "Claude Code Usage Bubble\0"
-            VALUE "ProductVersion",   "0.6.21\0"
+            VALUE "ProductName",      "WIDGET CLAUDE CODEX\0"
+            VALUE "ProductVersion",   "0.6.22\0"
         END
     END
     BLOCK "VarFileInfo"

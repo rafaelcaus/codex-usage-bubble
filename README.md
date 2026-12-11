@@ -1,4 +1,4 @@
-# CODEX + CLAUDE Widget para Windows
+# WIDGET CLAUDE CODEX para Windows
 
 Widget flutuante com duas bolhas identificadas: **CODEX** e **CLAUDE**.
 Cada pessoa consulta suas próprias contas, autenticadas pelos CLIs oficiais.
@@ -24,6 +24,8 @@ Botão direito na bolha → **Abrir configurações → Informações**:
 As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mantém o nome e o anel.
 
 Em **Ver detalhes do consumo**, Codex e Claude Code mostram a entrada sem cache, a entrada reutilizada do cache, a saída e o total bruto registrado no dia. O Claude Code mostra a gravação de cache à parte. Essa parcela entra no cartão porque corresponde a entrada processada. O percentual da cota da conta é exibido separadamente.
+
+Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Sessões remotas sem registros neste PC ficam fora desses totais.
 
 ## Atualizações automáticas
 
@@ -62,5 +64,5 @@ A Clipoos documenta a consulta `https://clipoos.online/usage`. O formato da resp
 
 A janela reúne **Geral**, **Informações** e **Contas**. Use **Salvar** para aplicar as escolhas ou **Cancelar** para descartar a edição. O menu curto mantém atualizar dados, detalhes, modo compacto e atualizar aplicativo. Recursos antigos continuam em Mais opções.
 
-O Claude usa as credenciais locais do Claude Code, incluindo perfis com `CLAUDE_CONFIG_DIR`. Login no site/aplicativo não substitui login no Claude Code. Falhas de autenticação do computador de outra pessoa exigem diagnóstico local; não são resolvidas copiando credenciais do autor.
+Em **Oficial**, o widget lê a cota da sessão aberta no Claude Desktop pelo Windows. No modo Code, a cota de 5 horas pode ser lida pelo indicador da conversa. Abra **Uso** para atualizar a amostra semanal. O horário da última leitura aparece nos detalhes. Em instalações sem o Desktop, a consulta também pode usar o login local do Claude Code. Falhas de autenticação do computador de outra pessoa exigem diagnóstico local; não são resolvidas copiando credenciais do autor.
 Na v0.6.20, instalações anteriores recebem uma migração única que ativa a checagem automática a cada hora, inclusive se antes estava diária ou desativada. Depois disso o usuário pode escolher outra frequência nas configurações. A versão antiga precisa primeiro receber essa atualização; se estava no modo manual, use Atualizar aplicativo uma vez. O widget precisa estar aberto e conectado à internet.

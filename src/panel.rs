@@ -28,7 +28,11 @@ const PANEL_H_LOGICAL: i32 = 264;
 const CODEX_PANEL_H_LOGICAL: i32 = 356;
 const CLAUDE_PANEL_H_LOGICAL: i32 = 294;
 const PADDING_LOGICAL: i32 = 14;
-const ROW_GAP_LOGICAL: i32 = 8;
+const HEADER_GAP_LOGICAL: i32 = 24;
+const QUOTA_STEP_LOGICAL: i32 = 30;
+const DETAILS_GAP_LOGICAL: i32 = 4;
+const DETAIL_STEP_LOGICAL: i32 = 22;
+const DETAIL_HEIGHT_LOGICAL: i32 = 18;
 const LABEL_W_LOGICAL: i32 = 28;
 const RIGHT_TEXT_W_LOGICAL: i32 = 200;
 const BAR_HEIGHT_LOGICAL: i32 = 14;
@@ -42,6 +46,7 @@ pub struct PanelData {
     pub budget_text: String,
     pub pace_text: String,
     pub tokens_today_text: String,
+    pub cycle_lines: Vec<String>,
     pub credits_count_text:String,
     pub credits_expiry_text:String,
     pub is_dark: bool,
@@ -50,6 +55,7 @@ pub struct PanelData {
 
 struct PanelState {
     hwnd: HWND,
+    anchor: RECT,
     data: PanelData,
 }
 
@@ -120,7 +126,7 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
     }
     let dpi = unsafe { GetDpiForWindow(anchor_hwnd).max(96) };
     let panel_w = scale_to_dpi(PANEL_W_LOGICAL, dpi);
-    let panel_h = scale_to_dpi(panel_height_logical(data.model), dpi);
+    let panel_h = panel_height(&data, dpi);
     let (x, y) = place_near(anchor_rect, panel_w, panel_h);
 
     let existing_hwnd = lock_state().as_ref().map(|p| p.hwnd);
@@ -136,11 +142,7 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
 
     {
         let mut guard = lock_state();
-        if let Some(p) = guard.as_mut() {
-            p.data = data;
-        } else {
-            *guard = Some(PanelState { hwnd, data });
-        }
+        *guard = Some(PanelState { hwnd, anchor: anchor_rect, data });
     }
 
     unsafe {
@@ -159,12 +161,40 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
     }
 }
 
-fn panel_height_logical(model: ProviderId) -> i32 {
-    match model {
+fn panel_height(data: &PanelData, dpi: u32) -> i32 {
+    let base = match data.model {
         ProviderId::ChatGpt => CODEX_PANEL_H_LOGICAL,
         ProviderId::Claude => CLAUDE_PANEL_H_LOGICAL,
         ProviderId::OpenCodeGo => PANEL_H_LOGICAL,
-    }
+    };
+    let line_count = detail_lines(data).count().max(1) as i32;
+    let detail_bottom = details_top(data.windows.displayed().len(), dpi)
+        + (line_count - 1) * scale_to_dpi(DETAIL_STEP_LOGICAL, dpi)
+        + scale_to_dpi(DETAIL_HEIGHT_LOGICAL, dpi);
+    scale_to_dpi(base, dpi).max(detail_bottom + scale_to_dpi(PADDING_LOGICAL, dpi))
+}
+
+fn details_top(quota_count: usize, dpi: u32) -> i32 {
+    scale_to_dpi(PADDING_LOGICAL, dpi)
+        + scale_to_dpi(HEADER_GAP_LOGICAL, dpi)
+        + quota_count.max(1) as i32 * scale_to_dpi(QUOTA_STEP_LOGICAL, dpi)
+        + scale_to_dpi(DETAILS_GAP_LOGICAL, dpi)
+}
+
+fn detail_lines(data: &PanelData) -> impl Iterator<Item = &str> {
+    std::iter::once(&data.tokens_today_text)
+        .chain(&data.cycle_lines)
+        .chain(&data.token_breakdown)
+        .chain([
+            &data.reset_text,
+            &data.budget_text,
+            &data.pace_text,
+            &data.tokens_text,
+            &data.credits_count_text,
+            &data.credits_expiry_text,
+        ])
+        .map(String::as_str)
+        .filter(|line| !line.is_empty())
 }
 
 fn create_panel_window(x: i32, y: i32, w: i32, h: i32) -> Option<HWND> {
@@ -234,7 +264,7 @@ pub fn destroy() {
 
 /// Refresh the panel's data (called from app when poll cycle completes).
 pub fn refresh_data(data: PanelData) {
-    let hwnd_opt = {
+    let (hwnd, anchor, height) = {
         let mut guard = lock_state();
         let Some(p) = guard.as_mut() else {
             return;
@@ -243,13 +273,21 @@ pub fn refresh_data(data: PanelData) {
             // Showing a different model right now — caller can decide whether to swap.
             return;
         }
+        let dpi = unsafe { GetDpiForWindow(p.hwnd).max(96) };
+        let height = panel_height(&data, dpi);
         p.data = data;
-        Some(p.hwnd)
+        (p.hwnd, p.anchor, height)
     };
-    if let Some(hwnd) = hwnd_opt {
-        unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() && rect.bottom - rect.top != height {
+            let width = rect.right - rect.left;
+            let (x, y) = place_near(anchor, width, height);
+            let _ = SetWindowPos(
+                hwnd, HWND::default(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
+        let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
@@ -349,7 +387,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
         let bar_x = scaled(PADDING_LOGICAL) + scaled(LABEL_W_LOGICAL) + scaled(4);
         let bar_w =
             rc.right - bar_x - scaled(PADDING_LOGICAL) - scaled(RIGHT_TEXT_W_LOGICAL) - scaled(4);
-        let row1_y = scaled(PADDING_LOGICAL) + scaled(24);
+        let row1_y = scaled(PADDING_LOGICAL) + scaled(HEADER_GAP_LOGICAL);
 
         let windows=data.windows.displayed();
         let mut next_y=row1_y;
@@ -359,27 +397,16 @@ fn paint(hwnd: HWND, hdc: HDC) {
             let accent=crate::usage_color::bar_fill_color(data.model,data.is_dark,window.utilization);
             draw_row(hdc,&label,scaled(PADDING_LOGICAL),next_y,bar_x,bar_w,
                 scaled(BAR_HEIGHT_LOGICAL),window.utilization,&text,text_color,track,accent,dpi);
-            next_y+=scaled(30);
+            next_y+=scaled(QUOTA_STEP_LOGICAL);
         }
         if windows.is_empty() {
             draw_text(hdc,"Cota indisponível",text_color,scaled(PADDING_LOGICAL),next_y,
                 rc.right-scaled(2*PADDING_LOGICAL),scaled(18),false,dpi);
-            next_y+=scaled(30);
         }
         let text_w = rc.right - 2 * scaled(PADDING_LOGICAL);
-        let mut line_y = next_y + scaled(4);
-        let line_step = scaled(22);
-        let lines = std::iter::once(&data.tokens_today_text)
-            .chain(&data.token_breakdown)
-            .chain([
-                &data.reset_text,
-                &data.budget_text,
-                &data.pace_text,
-                &data.tokens_text,
-                &data.credits_count_text,
-                &data.credits_expiry_text,
-            ]);
-        for line in lines.filter(|line| !line.is_empty()) {
+        let mut line_y = details_top(windows.len(), dpi);
+        let line_step = scaled(DETAIL_STEP_LOGICAL);
+        for line in detail_lines(&data) {
             draw_text(
                 hdc,
                 line,
@@ -387,7 +414,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 scaled(PADDING_LOGICAL),
                 line_y,
                 text_w,
-                scaled(18),
+                scaled(DETAIL_HEIGHT_LOGICAL),
                 false,
                 dpi,
             );
@@ -535,6 +562,7 @@ fn clone_data() -> Option<PanelData> {
         budget_text: p.data.budget_text.clone(),
         pace_text: p.data.pace_text.clone(),
         tokens_today_text: p.data.tokens_today_text.clone(),
+        cycle_lines: p.data.cycle_lines.clone(),
         credits_count_text:p.data.credits_count_text.clone(),credits_expiry_text:p.data.credits_expiry_text.clone(),
         is_dark: p.data.is_dark,
         strings: p.data.strings.clone(),
@@ -542,31 +570,35 @@ fn clone_data() -> Option<PanelData> {
 }
 
 fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
-    // Anchor below the bubble by default; flip above if it would clip.
-    let mut x = anchor.left;
-    let mut y = anchor.bottom + 8;
-    // The virtual screen spans all monitors. Its origin is offset from
-    // the primary monitor when a secondary monitor sits left of / above
-    // the primary, so clamps must include SM_XVIRTUALSCREEN /
-    // SM_YVIRTUALSCREEN — not just the width/height of the union.
-    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-    let right = vx + vw;
-    let bottom = vy + vh;
-    if y + panel_h > bottom {
-        y = anchor.top - panel_h - 8;
+    let bounds = unsafe {
+        let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            RECT {
+                left,
+                top,
+                right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        }
+    };
+    let below = anchor.bottom + 8;
+    let y = if below + panel_h <= bounds.bottom {
+        below
+    } else {
+        anchor.top - panel_h - 8
     }
-    if y < vy {
-        y = anchor.top.max(vy);
-    }
-    if x + panel_w > right {
-        x = right - panel_w - 8;
-    }
-    if x < vx {
-        x = vx + 8;
-    }
+    .clamp(bounds.top, (bounds.bottom - panel_h).max(bounds.top));
+    let x = anchor
+        .left
+        .clamp(bounds.left, (bounds.right - panel_w).max(bounds.left));
     (x, y)
 }
 
@@ -574,22 +606,7 @@ fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
 mod preview_tests {
     use super::*;
 
-    #[test]
-    fn render_native_token_details_preview_when_requested() {
-        let Some(path) = std::env::var_os("CODEX_WIDGET_PANEL_PREVIEW") else {
-            return;
-        };
-        let model = if std::env::var("CODEX_WIDGET_PREVIEW_PROVIDER").as_deref() == Ok("claude") {
-            ProviderId::Claude
-        } else {
-            ProviderId::ChatGpt
-        };
-        let panel_h = panel_height_logical(model);
-        register_class();
-        let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, panel_h).unwrap();
-        let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-        let width = scale_to_dpi(PANEL_W_LOGICAL, dpi);
-        let height = scale_to_dpi(panel_h, dpi);
+    fn fixture(model: ProviderId) -> PanelData {
         let mut data = PanelData {
             windows: crate::usage::UsageWindows {
                 primary: crate::usage::Window {
@@ -611,6 +628,15 @@ mod preview_tests {
             budget_text: "Orçamento: 17%/dia".into(),
             pace_text: "Ritmo: 2%/h".into(),
             tokens_today_text: "Hoje neste PC (sem cache): 4.500.000 tokens".into(),
+            cycle_lines: [
+                "5h desde o reset · 123.456.789 tokens locais",
+                "Início 11/12 09:30 · 2h 42min decorridos",
+                "7d desde o reset · 123.456.789 tokens locais",
+                "Início 09/12 23:00 · 2d 13h decorridos",
+                "Cota semanal lida no Desktop em 11/12 12:12",
+            ]
+            .map(String::from)
+            .into(),
             token_breakdown: [
                 "Entrada sem cache: 4.000.000 tokens",
                 "Entrada reutilizada do cache: 190.000.000 tokens",
@@ -633,13 +659,61 @@ mod preview_tests {
             data.token_breakdown
                 .insert(1, "Gravação de cache: 800.000 tokens".into());
             data.token_breakdown[4] = "Total bruto registrado: 195.300.000 tokens".into();
+        } else {
+            data.cycle_lines.pop();
         }
-        *lock_state() = Some(PanelState { hwnd, data });
-        let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32).unwrap();
+        data
+    }
+
+    #[test]
+    fn panel_fits_cycles_between_daily_total_and_breakdown_at_all_dpis() {
+        for model in [ProviderId::ChatGpt, ProviderId::Claude] {
+            let mut data = fixture(model);
+            let lines: Vec<_> = detail_lines(&data).collect();
+            let first_breakdown = data.cycle_lines.len() + 1;
+            assert_eq!(lines[0], data.tokens_today_text);
+            assert_eq!(&lines[1..first_breakdown], data.cycle_lines);
+            assert_eq!(lines[first_breakdown], data.token_breakdown[0]);
+            let heights = [96, 120, 144, 192].map(|dpi| panel_height(&data, dpi));
+            data.cycle_lines.clear();
+            for (dpi, with_cycles) in [96, 120, 144, 192].into_iter().zip(heights) {
+                assert!(with_cycles > panel_height(&data, dpi));
+            }
+        }
+    }
+
+    #[test]
+    fn render_native_token_details_preview_when_requested() {
+        let Some(path) = std::env::var_os("CODEX_WIDGET_PANEL_PREVIEW") else {
+            return;
+        };
+        let model = if std::env::var("CODEX_WIDGET_PREVIEW_PROVIDER").as_deref() == Ok("claude") {
+            ProviderId::Claude
+        } else {
+            ProviderId::ChatGpt
+        };
+        let data = fixture(model);
+        let mut initial = fixture(model);
+        initial.cycle_lines.clear();
+        register_class();
+        let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, panel_height(&initial, 96)).unwrap();
+        let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
+        let width = scale_to_dpi(PANEL_W_LOGICAL, dpi);
+        let height = panel_height(&data, dpi);
+        let anchor = RECT { left: 0, top: 0, right: 100, bottom: 75 };
         unsafe {
             let _ = SetWindowPos(
-                hwnd, HWND::default(), 0, 0, width, height, SWP_NOACTIVATE | SWP_NOZORDER,
+                hwnd, HWND::default(), 0, 0, width, panel_height(&initial, dpi),
+                SWP_NOACTIVATE | SWP_NOZORDER,
             );
+        }
+        *lock_state() = Some(PanelState { hwnd, anchor, data: initial });
+        refresh_data(data);
+        let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32).unwrap();
+        unsafe {
+            let mut rect = RECT::default();
+            GetClientRect(hwnd, &mut rect).unwrap();
+            assert_eq!(rect.bottom, height);
             let dc = CreateCompatibleDC(None);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {

@@ -6,6 +6,7 @@
 
 pub mod anthropic;
 pub mod chatgpt;
+pub mod claude_desktop;
 pub mod headers;
 pub mod refresh;
 pub mod registry;

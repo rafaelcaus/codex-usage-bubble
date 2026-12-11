@@ -1,14 +1,11 @@
 // Anti-aliased tray badge rendering.
 //
-// We draw a filled circle + percentage-sweep ring with tiny-skia, then
-// hand the resulting BGRA pixmap to Win32 as an HICON via
-// `CreateIconIndirect`. The badge is intentionally text-free — the
-// floating bubble already shows the exact percentage; the tray badge
-// is just a coarse colour-and-fill indicator.
+// The widget mark sits inside a square quota border. Tiny-skia renders
+// the badge before CreateIconIndirect converts it to a Win32 HICON.
 
 use std::ffi::c_void;
 
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
@@ -19,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 use crate::usage::ProviderId;
 
 const BADGE_PX: u32 = 32;
+const CODEX_CYAN: [u8; 3] = [0x49, 0xe0, 0xf5];
+const CLAUDE_ORANGE: [u8; 3] = [0xff, 0xa0, 0x6f];
 
 pub fn render_hicon(kind: ProviderId, percent: Option<f64>) -> HICON {
     let pixmap = render_pixmap(kind, percent);
@@ -27,88 +26,92 @@ pub fn render_hicon(kind: ProviderId, percent: Option<f64>) -> HICON {
 
 fn render_pixmap(kind: ProviderId, percent: Option<f64>) -> Pixmap {
     let mut pixmap = Pixmap::new(BADGE_PX, BADGE_PX).expect("32×32 pixmap");
-    pixmap.fill(tiny_skia::Color::TRANSPARENT);
-
-    let cx = BADGE_PX as f32 / 2.0;
-    let cy = BADGE_PX as f32 / 2.0;
-    let outer = (BADGE_PX as f32 / 2.0) - 1.0;
-    let inner = outer * 0.62;
-
-    // Filled inner disk in the model's base tint.
     let base = base_color(kind);
-    {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(base[0], base[1], base[2], 255);
-        paint.anti_alias = true;
-        let mut pb = PathBuilder::new();
-        pb.push_circle(cx, cy, inner);
-        if let Some(path) = pb.finish() {
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
+    let mut background = Paint::default();
+    background.set_color_rgba8(base[0], base[1], base[2], 255);
+    pixmap.fill_rect(
+        Rect::from_xywh(0.0, 0.0, BADGE_PX as f32, BADGE_PX as f32).unwrap(),
+        &background,
+        Transform::identity(),
+        None,
+    );
 
-    // Track ring (the unused portion of the quota).
-    {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(0x3a, 0x3a, 0x3a, 255);
-        paint.anti_alias = true;
-        let mut stroke = Stroke::default();
-        stroke.width = outer - inner - 1.0;
-        let mut pb = PathBuilder::new();
-        pb.push_circle(cx, cy, (inner + outer) / 2.0);
-        if let Some(path) = pb.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-    }
-
-    // Active sweep — percentage of ring filled in usage colour.
+    draw_quota_border(&mut pixmap, [0x55, 0x5b, 0x66], 1.0);
     if let Some(p) = percent {
-        let sweep = (p.clamp(0.0, 100.0) / 100.0) as f32;
-        if sweep > 0.0 {
-            let fill = usage_color(kind, p);
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(fill[0], fill[1], fill[2], 255);
-            paint.anti_alias = true;
-            let mut stroke = Stroke::default();
-            stroke.width = outer - inner - 1.0;
-            stroke.line_cap = tiny_skia::LineCap::Round;
+        draw_quota_border(&mut pixmap, usage_color(kind, p), (p / 100.0) as f32);
+    }
 
-            let pb_path = build_arc(cx, cy, (inner + outer) / 2.0, sweep);
-            if let Some(path) = pb_path {
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-        }
+    if matches!(kind, ProviderId::Claude | ProviderId::ChatGpt) {
+        let center = BADGE_PX as f32 / 2.0;
+        draw_widget_mark(&mut pixmap, kind, center, center);
     }
 
     pixmap
 }
 
-fn build_arc(cx: f32, cy: f32, radius: f32, sweep_fraction: f32) -> Option<tiny_skia::Path> {
-    // tiny-skia 0.11 lacks a direct arc primitive. Approximate by sampling
-    // points along the circumference from the 12 o'clock position clockwise.
-    let segments = (sweep_fraction * 64.0).ceil() as usize;
-    let segments = segments.max(1);
-    let mut pb = PathBuilder::new();
-    let start_angle: f32 = -std::f32::consts::FRAC_PI_2;
-    let total = sweep_fraction * std::f32::consts::TAU;
-    for i in 0..=segments {
-        let t = i as f32 / segments as f32;
-        let a = start_angle + t * total;
-        let x = cx + a.cos() * radius;
-        let y = cy + a.sin() * radius;
-        if i == 0 {
-            pb.move_to(x, y);
-        } else {
-            pb.line_to(x, y);
+fn draw_widget_mark(pixmap: &mut Pixmap, kind: ProviderId, cx: f32, cy: f32) {
+    // The longer bar identifies the provider even when both icons are visible.
+    for (color, y, active) in [
+        (CODEX_CYAN, cy - 4.5, kind == ProviderId::ChatGpt),
+        (CLAUDE_ORANGE, cy + 4.5, kind == ProviderId::Claude),
+    ] {
+        let half_width = if active { 8.5 } else { 5.4 };
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color[0], color[1], color[2], 255);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: if active { 5.0 } else { 4.0 },
+            line_cap: tiny_skia::LineCap::Round,
+            ..Stroke::default()
+        };
+        let mut builder = PathBuilder::new();
+        builder.move_to(cx - half_width, y);
+        builder.line_to(cx + half_width, y);
+        if let Some(path) = builder.finish() {
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
-    pb.finish()
+}
+
+fn draw_quota_border(pixmap: &mut Pixmap, color: [u8; 3], fraction: f32) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    if !fraction.is_finite() || fraction == 0.0 {
+        return;
+    }
+
+    let low = 1.0;
+    let high = BADGE_PX as f32 - low;
+    let mid = BADGE_PX as f32 / 2.0;
+    let points = [
+        (mid, low),
+        (high, low),
+        (high, high),
+        (low, high),
+        (low, low),
+        (mid, low),
+    ];
+    let mut remaining = fraction * 4.0 * (high - low);
+    let mut path = PathBuilder::new();
+    path.move_to(mid, low);
+    for edge in points.windows(2) {
+        let [(x, y), (next_x, next_y)] = [edge[0], edge[1]];
+        let length = (next_x - x).abs() + (next_y - y).abs();
+        let progress = (remaining / length).min(1.0);
+        path.line_to(x + (next_x - x) * progress, y + (next_y - y) * progress);
+        remaining -= length;
+        if remaining <= 0.0 {
+            break;
+        }
+    }
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], 255);
+    let stroke = Stroke {
+        width: 2.0,
+        ..Stroke::default()
+    };
+    if let Some(path) = path.finish() {
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
 }
 
 fn base_color(kind: ProviderId) -> [u8; 3] {
@@ -123,7 +126,7 @@ fn base_color(kind: ProviderId) -> [u8; 3] {
     }
 }
 
-/// Sweep-ring fill color for the tray badge. The badge inner disk is always
+/// Quota border color for the tray badge. The badge background is always
 /// dark regardless of system theme, so we pass `is_dark = true` to keep the
 /// ring readable (Codex sweep stays white instead of charcoal).
 fn usage_color(kind: ProviderId, percent: f64) -> [u8; 3] {
@@ -204,5 +207,30 @@ fn pixmap_to_hicon(pixmap: &Pixmap) -> Option<HICON> {
         let _ = DeleteObject(color_bmp);
         let _ = DeleteObject(mask_bmp);
         hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_mark_identifies_each_provider_without_hiding_quota() {
+        let codex = render_pixmap(ProviderId::ChatGpt, None);
+        let claude = render_pixmap(ProviderId::Claude, None);
+        let used = render_pixmap(ProviderId::ChatGpt, Some(100.0));
+
+        for badge in [&codex, &claude, &used] {
+            let cyan = badge.pixel(16, 11).unwrap();
+            let orange = badge.pixel(16, 20).unwrap();
+            assert_eq!([cyan.red(), cyan.green(), cyan.blue()], CODEX_CYAN);
+            assert_eq!([orange.red(), orange.green(), orange.blue()], CLAUDE_ORANGE);
+            for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
+                assert_eq!(badge.pixel(x, y).unwrap().alpha(), 255);
+            }
+        }
+
+        assert_ne!(codex.pixel(7, 11), claude.pixel(7, 11));
+        assert_ne!(codex.pixel(16, 0), used.pixel(16, 0));
     }
 }

@@ -1,4 +1,4 @@
-<# Instala CODEX + CLAUDE sem administrador e sem login no GitHub.
+<# Instala WIDGET CLAUDE CODEX sem administrador e sem login no GitHub.
    Execute pelo Instalar Widget.cmd do ZIP oficial. Nao baixa CLIs nem faz login.
 #>
 param([switch]$ValidateOnly)
@@ -38,7 +38,8 @@ try {
     $stamp=Get-Date -Format 'yyyyMMdd-HHmmss'
     # Preserve this PC's existing ChatGPT lifecycle supervisor if present.
     $supervisor=Get-ScheduledTask -TaskName 'Codex Bubble - acompanhar ChatGPT' -ErrorAction SilentlyContinue
-    if ($supervisor) {Stop-ScheduledTask -TaskName $supervisor.TaskName}
+    $supervisorActive=$supervisor -and $supervisor.State -ne 'Disabled'
+    if ($supervisorActive) {Stop-ScheduledTask -TaskName $supervisor.TaskName}
     try {
         if (Test-Path -LiteralPath $target) {Copy-Item -LiteralPath $target -Destination ($target+'.bak-'+$stamp)}
         Get-Process -Name 'claude-code-usage-bubble' -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $target} | Stop-Process
@@ -57,16 +58,29 @@ try {
             if (!$cur.PSObject.Properties[$setting.Key]) {$cur|Add-Member -NotePropertyName $setting.Key -NotePropertyValue $setting.Value}
         }
         $cur|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $cfg -Encoding UTF8
-        if (!$supervisor) {
+        if (!$supervisorActive) {
             New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ClaudeCodeUsageBubble' -Value ('"'+$target+'"') -PropertyType String -Force|Out-Null
             Start-Process -FilePath $target -WindowStyle Hidden
         }
         $shell=New-Object -ComObject WScript.Shell
-        $shortcut=$shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'CODEX e CLAUDE Widget.lnk'))
-        $shortcut.TargetPath=$target;$shortcut.WorkingDirectory=$dir;$shortcut.Save()
-        Write-Host 'Instalado: CODEX + CLAUDE. Atualizacoes automaticas a cada hora ativas.' -ForegroundColor Green
+        foreach ($location in @('Desktop','Programs')) {
+            $folder=[Environment]::GetFolderPath($location)
+            if (!$folder) {continue}
+            $shortcutPath=Join-Path $folder 'WIDGET CLAUDE CODEX.lnk'
+            $legacyShortcut=Join-Path $folder 'CODEX e CLAUDE Widget.lnk'
+            if (!(Test-Path -LiteralPath $shortcutPath) -and (Test-Path -LiteralPath $legacyShortcut) -and
+                $shell.CreateShortcut($legacyShortcut).TargetPath -eq $target) {
+                Rename-Item -LiteralPath $legacyShortcut -NewName 'WIDGET CLAUDE CODEX.lnk'
+            }
+            $shortcut=$shell.CreateShortcut($shortcutPath)
+            $shortcut.TargetPath=$target
+            $shortcut.WorkingDirectory=$dir
+            $shortcut.IconLocation="$target,0"
+            $shortcut.Save()
+        }
+        Write-Host 'Instalado: WIDGET CLAUDE CODEX. Atualizacoes automaticas a cada hora ativas.' -ForegroundColor Green
         Write-Host 'Cada pessoa usa suas proprias contas. Se necessario, instale os CLIs oficiais e faca login com codex login e claude.'
         Write-Host 'Botao direito > Abrir configuracoes > Informacoes: escolha o que mostrar.'
         Write-Host 'Sem login no GitHub; sem permissao de escrita no repositorio.'
-    } finally {if($supervisor){Start-ScheduledTask -TaskName $supervisor.TaskName}}
+    } finally {if($supervisorActive){Start-ScheduledTask -TaskName $supervisor.TaskName}}
 } finally {if($tempDownload -and (Test-Path -LiteralPath $tempDownload)){Remove-Item -LiteralPath $tempDownload}}
