@@ -9,25 +9,76 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{SetScrollInfo, EM_SETLIMITTEXT};
+use windows::Win32::UI::Controls::{
+    SetScrollInfo, SetWindowTheme, DRAWITEMSTRUCT, EM_SETLIMITTEXT, MEASUREITEMSTRUCT,
+    ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "CodexClaudeWidgetSettings";
 const SAVE: u16 = 1;
 const CANCEL: u16 = 2;
 const UPDATE: u16 = 3;
-const API_HELP: u16 = 4;
 const NAV: u16 = 1000;
-const PROVIDER: u16 = 300;
-const SOURCE: u16 = 301;
-const URL: u16 = 302;
-const KEY: u16 = 303;
-const USED: u16 = 304;
-const LIMIT: u16 = 305;
-const RESET: u16 = 306;
-const PERIOD: u16 = 307;
-const UNITS: u16 = 308;
-const HEADER: u16 = 309;
+const PAGE_ACCOUNTS: i32 = 2;
+const API_PAGE: i32 = 3;
+const ACCOUNT_BASE: u16 = 300;
+const ACCOUNT_STRIDE: u16 = 20;
+const ACCOUNT_END: u16 = ACCOUNT_BASE + 2 * ACCOUNT_STRIDE - 1;
+const OFFICIAL: u16 = 0;
+const API_MODE: u16 = 1;
+const API_HELP: u16 = 2;
+const URL: u16 = 3;
+const KEY: u16 = 4;
+const USED: u16 = 5;
+const LIMIT: u16 = 6;
+const RESET: u16 = 7;
+const PERIOD: u16 = 8;
+const UNITS: u16 = 9;
+const HEADER: u16 = 10;
+const ACCOUNTS: [(ProviderId, &str); 2] = [(ProviderId::ChatGpt, "Codex"), (ProviderId::Claude, "Claude")];
+const WIDTH: i32 = 496;
+const HEIGHT: i32 = 416;
+const HEADER_BOTTOM: i32 = 77;
+const CONTENT_TOP: i32 = 83;
+const API_TOP: i32 = 153;
+const API_SECTION_HEIGHT: i32 = 183;
+const FOOTER: i32 = 40;
+const TAB_BUTTON: WINDOW_STYLE = WINDOW_STYLE(WS_TABSTOP.0 | BS_OWNERDRAW as u32);
+const BACKGROUND: COLORREF = rgb(23, 25, 28);
+const CHROME: COLORREF = rgb(29, 31, 35);
+const SURFACE: COLORREF = rgb(38, 41, 46);
+const SELECTED: COLORREF = rgb(41, 53, 54);
+const BORDER: COLORREF = rgb(65, 70, 76);
+const TEXT: COLORREF = rgb(235, 238, 241);
+const ACCENT: COLORREF = rgb(161, 201, 193);
+const ACCENT_INK: COLORREF = rgb(23, 37, 35);
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+fn account_id(index: usize, item: u16) -> u16 {
+    ACCOUNT_BASE + index as u16 * ACCOUNT_STRIDE + item
+}
+
+fn account_button(id: u16) -> Option<(usize, Source)> {
+    if !(ACCOUNT_BASE..=ACCOUNT_END).contains(&id) {
+        return None;
+    }
+    let relative = id - ACCOUNT_BASE;
+    let index = usize::from(relative / ACCOUNT_STRIDE);
+    let source = match relative % ACCOUNT_STRIDE {
+        OFFICIAL => Source::Subscription,
+        API_MODE => Source::ExternalApi,
+        _ => return None,
+    };
+    Some((index, source))
+}
+
 const SIZES: [i32; 6] = [80, 110, 130, 160, 200, 240];
 const POLLS: [u32; 4] = [60000, 300000, 900000, 3600000];
 const UPDATES: [Option<u64>; 4] = [Some(86400), Some(3600), Some(604800), None];
@@ -44,6 +95,7 @@ struct Control {
     h: i32,
     page: i32,
     kind: u8,
+    font_index: usize,
 }
 struct Dialog {
     hwnd: HWND,
@@ -54,9 +106,7 @@ struct Dialog {
     startup: bool,
     page: i32,
     offset: i32,
-    api_index: usize,
-    api: [ApiConfig; 2],
-    keys: [String; 2],
+    sources: [Source; 2],
     apply: fn(Settings, bool),
     action: fn(u32, HWND),
 }
@@ -95,9 +145,86 @@ fn font(height: i32, weight: i32) -> HFONT {
         )
     }
 }
+fn fonts(dpi: u32) -> [HFONT; 3] {
+    [
+        font(scale(13, dpi), 400),
+        font(scale(14, dpi), 600),
+        font(scale(20, dpi), 600),
+    ]
+}
 pub fn route_message(msg: &MSG) -> bool {
     let hwnd = lock().as_ref().map(|s| s.hwnd);
-    hwnd.is_some_and(|h| unsafe { IsDialogMessageW(h, msg).as_bool() })
+    hwnd.is_some_and(|h| unsafe {
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_TAB.0 as usize {
+            let focus = GetFocus();
+            let reverse = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if let Some(next) = reveal_hidden_tab_target(h, focus, reverse) {
+                let _ = SetFocus(next);
+                return true;
+            }
+        }
+        IsDialogMessageW(h, msg).as_bool()
+    })
+}
+
+fn control_on_page(control: Control, page: i32, sources: [Source; 2]) -> bool {
+    if control.page < 0 || control.page == page {
+        return true;
+    }
+    page == PAGE_ACCOUNTS
+        && sources
+            .get(control.page.wrapping_sub(API_PAGE) as usize)
+            .is_some_and(|source| *source == Source::ExternalApi)
+}
+
+fn logical_y(control: Control, sources: [Source; 2]) -> i32 {
+    if control.page == API_PAGE + 1 && sources[0] == Source::ExternalApi {
+        return control.y + API_SECTION_HEIGHT;
+    }
+    control.y
+}
+
+fn viewport_top(page: i32) -> i32 {
+    if page == PAGE_ACCOUNTS { API_TOP } else { CONTENT_TOP }
+}
+
+fn reveal_hidden_tab_target(h: HWND, focus: HWND, reverse: bool) -> Option<HWND> {
+    let mut client = RECT::default();
+    unsafe {
+        GetClientRect(h, &mut client).ok()?;
+    }
+    let (next, is_combo) = {
+        let guard = lock();
+        let dialog = guard.as_ref()?;
+        let tabs: Vec<_> = dialog
+            .controls
+            .iter()
+            .copied()
+            .filter(|c| control_on_page(*c, dialog.page, dialog.sources))
+            .filter(|c| unsafe {
+                GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_TABSTOP.0 != 0
+            })
+            .collect();
+        let index = tabs.iter().position(|c| c.hwnd == focus)?;
+        let step = if reverse { tabs.len() - 1 } else { 1 };
+        (tabs[(index + step) % tabs.len()], tabs[index].kind == 3)
+    };
+    unsafe {
+        let dropdown_open =
+            is_combo && SendMessageW(focus, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 != 0;
+        if dropdown_open || GetWindowLongW(next.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 {
+            return None;
+        }
+    }
+    if let Some(dialog) = lock().as_mut() {
+        let top = scale(logical_y(next, dialog.sources), dialog.dpi);
+        let bottom = top + scale(next.h, dialog.dpi);
+        let first = scale(viewport_top(dialog.page), dialog.dpi);
+        let last = client.bottom - scale(FOOTER, dialog.dpi);
+        dialog.offset = dialog.offset.max(bottom - last).min(top - first);
+    }
+    layout(h);
+    Some(next.hwnd)
 }
 pub fn show(settings: Settings, startup: bool, apply: fn(Settings, bool), action: fn(u32, HWND)) {
     let existing = lock().as_ref().map(|s| s.hwnd);
@@ -130,7 +257,6 @@ fn create(
             lpfnWndProc: Some(proc),
             hInstance: HINSTANCE(module.0),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
         };
@@ -144,8 +270,8 @@ fn create(
         };
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let _ = GetMonitorInfoW(monitor, &mut work);
-        let w = scale(700, dpi);
-        let h = scale(720, dpi).min((work.rcWork.bottom - work.rcWork.top - 24).max(360));
+        let w = scale(WIDTH, dpi);
+        let h = scale(HEIGHT, dpi).min((work.rcWork.bottom - work.rcWork.top - 24).max(360));
         let x = work.rcWork.left + ((work.rcWork.right - work.rcWork.left - w) / 2).max(0);
         let y = work.rcWork.top + ((work.rcWork.bottom - work.rcWork.top - h) / 2).max(0);
         let class = wide(CLASS);
@@ -173,28 +299,34 @@ fn create(
             (&round as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             std::mem::size_of_val(&round) as u32,
         );
+        let dark = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const BOOL).cast(),
+            std::mem::size_of_val(&dark) as u32,
+        );
+        let theme = wide("DarkMode_Explorer");
+        let _ = SetWindowTheme(hwnd, PCWSTR(theme.as_ptr()), PCWSTR::null());
         let api = [settings.codex_api.clone(), settings.claude_api.clone()];
+        let sources = [api[0].source, api[1].source];
         *lock() = Some(Dialog {
             hwnd,
             controls: Vec::new(),
-            fonts: [
-                font(scale(14, dpi), 400),
-                font(scale(16, dpi), 600),
-                font(scale(25, dpi), 700),
-            ],
+            fonts: fonts(dpi),
             dpi,
             settings,
             startup,
             page: 0,
             offset: 0,
-            api_index: 0,
-            api,
-            keys: Default::default(),
+            sources,
             apply,
             action,
         });
         build(hwnd);
-        load_api(hwnd, 0);
+        for (index, config) in api.iter().enumerate() {
+            load_api(hwnd, index, config);
+        }
         layout(hwnd);
         Some(hwnd)
     }
@@ -240,6 +372,10 @@ fn child(
             None,
         )
         .unwrap_or_default();
+        if class != "STATIC" {
+            let theme = wide("DarkMode_Explorer");
+            let _ = SetWindowTheme(control, PCWSTR(theme.as_ptr()), PCWSTR::null());
+        }
         SendMessageW(control, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
         if let Some(s) = lock().as_mut() {
             s.controls.push(Control {
@@ -250,6 +386,7 @@ fn child(
                 h,
                 page,
                 kind,
+                font_index,
             });
         }
         control
@@ -265,13 +402,13 @@ fn label(h: HWND, t: &str, x: i32, y: i32, w: i32, page: i32, bold: bool) {
         x,
         y,
         w,
-        24,
+        18,
         page,
         0,
         if bold { 1 } else { 0 },
     );
 }
-fn check(h: HWND, t: &str, id: u16, x: i32, y: i32, page: i32, on: bool) {
+fn check(h: HWND, t: &str, id: u16, x: i32, y: i32, w: i32, page: i32, on: bool) {
     let c = child(
         h,
         "BUTTON",
@@ -280,8 +417,8 @@ fn check(h: HWND, t: &str, id: u16, x: i32, y: i32, page: i32, on: bool) {
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
         x,
         y,
-        440,
-        26,
+        w,
+        23,
         page,
         0,
         0,
@@ -296,11 +433,13 @@ fn combo(h: HWND, id: u16, values: &[&str], index: usize, x: i32, y: i32, w: i32
         "COMBOBOX",
         "",
         id,
-        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+        WS_TABSTOP
+            | WS_VSCROLL
+            | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32),
         x,
         y,
         w,
-        26,
+        22,
         page,
         3,
         0,
@@ -313,7 +452,7 @@ fn combo(h: HWND, id: u16, values: &[&str], index: usize, x: i32, y: i32, w: i32
         SendMessageW(c, CB_SETCURSEL, WPARAM(index), LPARAM(0));
     }
 }
-fn edit(h: HWND, id: u16, x: i32, y: i32, w: i32, password: bool) {
+fn edit(h: HWND, id: u16, x: i32, y: i32, w: i32, page: i32, password: bool) {
     let c = child(
         h,
         "EDIT",
@@ -324,8 +463,8 @@ fn edit(h: HWND, id: u16, x: i32, y: i32, w: i32, password: bool) {
         x,
         y,
         w,
-        26,
-        2,
+        22,
+        page,
         0,
         0,
     );
@@ -344,328 +483,129 @@ fn build(h: HWND) {
         .map(|s| (s.settings.clone(), s.startup))
         .unwrap();
     child(
-        h,
-        "STATIC",
-        "Seu widget, do seu jeito",
-        0,
-        WINDOW_STYLE(0),
-        22,
-        16,
-        600,
-        35,
-        -1,
-        1,
-        2,
+        h, "STATIC", "Configurações", 0, WINDOW_STYLE(0), 20, 12, 420, 27, -1, 1, 2,
     );
-    child(
-        h,
-        "STATIC",
-        "Escolha o que aparece e de onde vêm os limites.",
-        0,
-        WINDOW_STYLE(0),
-        24,
-        53,
-        620,
-        22,
-        -1,
-        1,
-        0,
-    );
-    for (i, t) in ["Geral", "Informações", "Contas e APIs"].iter().enumerate() {
+    for (i, title) in ["Geral", "Informações", "Contas"].into_iter().enumerate() {
         child(
-            h,
-            "BUTTON",
-            t,
-            NAV + i as u16,
-            WS_TABSTOP,
-            20,
-            98 + i as i32 * 44,
-            155,
-            34,
-            -1,
-            1,
-            0,
+            h, "BUTTON", title, NAV + i as u16, TAB_BUTTON,
+            20 + i as i32 * 104, 43, 98, 25, -1, 1, 0,
         );
     }
-    label(h, "Serviços", 202, 96, 440, 0, true);
-    check(h, "Mostrar CODEX", 110, 202, 128, 0, s.show_codex);
-    check(h, "Mostrar CLAUDE", 111, 202, 158, 0, s.show_claude_code);
-    label(h, "Aparência e início", 202, 204, 440, 0, true);
-    check(h, "Widget visível", 112, 202, 236, 0, s.widget_visible);
+
+    label(h, "Exibição", 20, 93, 436, 0, true);
+    check(h, "Mostrar Codex", 110, 20, 119, 202, 0, s.show_codex);
+    check(h, "Mostrar Claude", 111, 241, 119, 208, 0, s.show_claude_code);
+    check(h, "Widget visível", 112, 20, 145, 202, 0, s.widget_visible);
+    check(h, "Modo compacto", 113, 241, 145, 208, 0, s.compact_mode);
     check(
-        h,
-        "Modo compacto (somente anel)",
-        113,
-        202,
-        266,
-        0,
-        s.compact_mode,
+        h, "Aparecer só sobre o ChatGPT", 114, 20, 171, 211, 0, s.only_over_chatgpt,
     );
-    check(
-        h,
-        "Aparecer somente sobre o ChatGPT",
-        114,
-        202,
-        296,
-        0,
-        s.only_over_chatgpt,
-    );
-    check(h, "Iniciar com o Windows", 115, 202, 326, 0, startup);
-    label(h, "Tamanho", 202, 374, 155, 0, false);
+    check(h, "Iniciar com o Windows", 115, 241, 171, 208, 0, startup);
+    label(h, "Tamanho", 20, 208, 136, 0, false);
     combo(
-        h,
-        160,
-        &[
-            "Pequeno · 80",
-            "110",
-            "Padrão · 130",
-            "160",
-            "200",
-            "Grande · 240",
-        ],
-        SIZES
-            .iter()
-            .position(|n| *n == s.bubble_size_logical)
-            .unwrap_or(2),
-        368,
-        370,
-        260,
-        0,
+        h, 160, &["Pequeno · 80", "110", "Padrão · 130", "160", "200", "Grande · 240"],
+        SIZES.iter().position(|n| *n == s.bubble_size_logical).unwrap_or(2),
+        20, 226, 136, 0,
     );
-    label(h, "Consultar consumo", 202, 419, 155, 0, false);
+    label(h, "Consulta da cota", 168, 208, 136, 0, false);
     combo(
-        h,
-        161,
-        &[
-            "A cada minuto",
-            "A cada 5 minutos",
-            "A cada 15 minutos",
-            "A cada hora",
-        ],
-        POLLS
-            .iter()
-            .position(|n| *n == s.poll_interval_ms)
-            .unwrap_or(0),
-        368,
-        415,
-        260,
-        0,
+        h, 161, &["1 minuto", "5 minutos", "15 minutos", "1 hora"],
+        POLLS.iter().position(|n| *n == s.poll_interval_ms).unwrap_or(0),
+        168, 226, 136, 0,
     );
-    label(h, "Atualizar aplicativo", 202, 464, 160, 0, false);
+    label(h, "Atualização do widget", 316, 208, 140, 0, false);
     combo(
-        h,
-        162,
-        &[
-            "Automaticamente · diário",
-            "Automaticamente · a cada hora",
-            "Automaticamente · semanal",
-            "Somente manual",
-        ],
-        UPDATES
-            .iter()
-            .position(|n| *n == s.update_check_interval_secs)
-            .unwrap_or(0),
-        368,
-        460,
-        260,
-        0,
+        h, 162, &["Diária", "A cada hora", "Semanal", "Somente manual"],
+        UPDATES.iter().position(|n| *n == s.update_check_interval_secs).unwrap_or(0),
+        316, 226, 140, 0,
     );
     child(
-        h,
-        "BUTTON",
-        "Buscar atualização agora",
-        UPDATE,
-        WS_TABSTOP,
-        202,
-        510,
-        235,
-        32,
-        0,
-        0,
-        0,
+        h, "BUTTON", "Buscar atualização", UPDATE, TAB_BUTTON,
+        20, 267, 144, 26, 0, 0, 0,
     );
-    label(h, "Informações no cartão", 202, 96, 440, 1, true);
-    for (i, t) in [
+
+    label(h, "No cartão e nos detalhes", 20, 93, 436, 1, true);
+    for (i, title) in [
         "Quando o limite renova",
-        "Segundo limite (se o serviço informar)",
-        "Uso de hoje / consumo da fonte",
-        "Média de 7 dias (assinatura Codex)",
-        "Resets disponíveis (assinatura Codex)",
+        "Segundo limite, quando disponível",
+        "Uso de hoje sem cache ou consumo da fonte",
+        "Média bruta de 7 dias nos detalhes do Codex",
+        "Resets disponíveis do Codex",
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
         check(
-            h,
-            t,
-            120 + i as u16,
-            202,
-            140 + i as i32 * 42,
-            1,
+            h, title, 120 + i as u16, 20, 119 + i as i32 * 27, 436, 1,
             s.visible_sections & (1 << i) != 0,
         );
     }
-    label(
-        h,
-        "As escolhas não interrompem a coleta do histórico.",
-        202,
-        380,
-        455,
-        1,
-        false,
-    );
-    label(
-        h,
-        "Dados não fornecidos pelo serviço não são inventados.",
-        202,
-        410,
-        455,
-        1,
-        false,
-    );
-    label(h, "Conta e fonte dos limites", 202, 96, 440, 2, true);
-    combo(h, PROVIDER, &["CODEX", "CLAUDE"], 0, 202, 128, 160, 2);
-    combo(
-        h,
-        SOURCE,
-        &["Automático", "Assinatura do serviço", "API externa"],
-        0,
-        373,
-        128,
-        255,
-        2,
-    );
-    label(
-        h,
-        "URL HTTPS de consulta de consumo (somente GET)",
-        202,
-        172,
-        460,
-        2,
-        false,
-    );
-    edit(h, URL, 202, 198, 426, false);
-    label(
-        h,
-        "Chave da API · vazia mantém a chave desta URL",
-        202,
-        238,
-        460,
-        2,
-        false,
-    );
-    edit(h, KEY, 202, 264, 426, true);
-    label(h, "Autenticação", 202, 306, 160, 2, false);
-    combo(
-        h,
-        HEADER,
-        &["Bearer · Authorization", "x-api-key", "Sem autenticação"],
-        0,
-        373,
-        301,
-        255,
-        2,
-    );
-    label(h, "Caminho JSON: consumo usado", 202, 346, 455, 2, false);
-    edit(h, USED, 202, 372, 426, false);
-    label(h, "Caminho JSON: limite total", 202, 412, 455, 2, false);
-    edit(h, LIMIT, 202, 438, 426, false);
-    label(
-        h,
-        "Caminho JSON: data de renovação (opcional)",
-        202,
-        478,
-        455,
-        2,
-        false,
-    );
-    edit(h, RESET, 202, 504, 426, false);
-    label(h, "Período informado", 202, 548, 160, 2, false);
-    combo(
-        h,
-        PERIOD,
-        &["Não informado", "Diário", "Semanal", "30 dias"],
-        0,
-        373,
-        544,
-        255,
-        2,
-    );
-    label(h, "Unidade da cota", 202, 590, 160, 2, false);
-    combo(
-        h,
-        UNITS,
-        &["Tokens", "Créditos", "Requisições"],
-        0,
-        373,
-        586,
-        255,
-        2,
+
+    for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
+        let y = 87 + index as i32 * 31;
+        child(
+            h, "STATIC", name, 0, WINDOW_STYLE(0),
+            20, y + 5, 180, 19, PAGE_ACCOUNTS, 1, 1,
+        );
+        for (choice, title, x, width) in [(OFFICIAL, "Oficial", 320, 76), (API_MODE, "API", 398, 58)] {
+            child(
+                h, "BUTTON", &format!("{title} — {name}"), account_id(index, choice), TAB_BUTTON,
+                x, y, width, 24, PAGE_ACCOUNTS, 1, 0,
+            );
+        }
+    }
+    for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
+        build_api_fields(h, index, name);
+    }
+
+    child(
+        h, "BUTTON", "Cancelar", CANCEL, TAB_BUTTON, 286, 0, 78, 27, -1, 2, 0,
     );
     child(
-        h,
-        "BUTTON",
-        "Como configurar uma API / Clipoos",
-        API_HELP,
-        WS_TABSTOP,
-        202,
-        634,
-        340,
-        32,
-        2,
-        0,
-        0,
-    );
-    label(
-        h,
-        "Chave protegida pelo Windows e vinculada a esta URL.",
-        202,
-        680,
-        455,
-        2,
-        false,
-    );
-    label(
-        h,
-        "Sem integração configurada, a API não usa a cota Free.",
-        202,
-        710,
-        455,
-        2,
-        false,
-    );
-    child(
-        h,
-        "STATIC",
-        "As alterações só valem ao salvar.",
-        0,
-        WINDOW_STYLE(0),
-        22,
-        18,
-        300,
-        24,
-        -1,
-        2,
-        0,
-    );
-    child(
-        h,
-        "BUTTON",
-        "Salvar alterações",
-        SAVE,
-        WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-        365,
-        12,
-        165,
-        34,
-        -1,
-        2,
-        0,
-    );
-    child(
-        h, "BUTTON", "Cancelar", CANCEL, WS_TABSTOP, 542, 12, 100, 34, -1, 2, 0,
+        h, "BUTTON", "Salvar", SAVE, TAB_BUTTON, 374, 0, 82, 27, -1, 2, 1,
     );
 }
+
+fn build_api_fields(h: HWND, index: usize, name: &str) {
+    let page = API_PAGE + index as i32;
+    let y = API_TOP;
+    let field = |item| account_id(index, item);
+
+    label(h, &format!("API do {name}"), 20, y + 5, 315, page, true);
+    child(
+        h, "BUTTON", "Ajuda", field(API_HELP), TAB_BUTTON,
+        397, y + 2, 59, 21, page, 0, 0,
+    );
+    label(h, "URL HTTPS de consumo", 20, y + 25, 436, page, false);
+    edit(h, field(URL), 20, y + 40, 436, page, false);
+
+    label(h, "Autenticação", 20, y + 65, 205, page, false);
+    combo(
+        h, field(HEADER), &["Bearer · Authorization", "x-api-key", "Sem autenticação"],
+        0, 20, y + 80, 205, page,
+    );
+    label(h, "Chave da URL", 238, y + 65, 218, page, false);
+    edit(h, field(KEY), 238, y + 80, 218, page, true);
+
+    label(h, "Uso (caminho JSON)", 20, y + 105, 205, page, false);
+    label(h, "Limite (caminho JSON)", 238, y + 105, 218, page, false);
+    edit(h, field(USED), 20, y + 120, 205, page, false);
+    edit(h, field(LIMIT), 238, y + 120, 218, page, false);
+
+    label(h, "Renovação (JSON opcional)", 20, y + 145, 205, page, false);
+    label(h, "Período", 238, y + 145, 102, page, false);
+    label(h, "Unidade", 352, y + 145, 104, page, false);
+    edit(h, field(RESET), 20, y + 160, 205, page, false);
+    combo(
+        h, field(PERIOD), &["Nenhum", "Diário", "Semanal", "30 dias"],
+        0, 238, y + 160, 102, page,
+    );
+    combo(
+        h, field(UNITS), &["Tokens", "Créditos", "Requisições"],
+        0, 352, y + 160, 104, page,
+    );
+}
+
 fn get(h: HWND, id: u16) -> HWND {
     unsafe { GetDlgItem(h, id as i32).unwrap_or_default() }
 }
@@ -698,94 +638,107 @@ fn select(h: HWND, id: u16, index: usize) {
 fn checked(h: HWND, id: u16) -> bool {
     unsafe { SendMessageW(get(h, id), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
 }
-fn capture_api(h: HWND) {
-    let index = lock().as_ref().map(|s| s.api_index).unwrap_or(0);
-    let c = ApiConfig {
-        source: match selected(h, SOURCE) {
-            1 => Source::Subscription,
-            2 => Source::ExternalApi,
-            _ => Source::Auto,
-        },
-        url: text(h, URL).trim().to_string(),
-        used_pointer: text(h, USED).trim().to_string(),
-        limit_pointer: text(h, LIMIT).trim().to_string(),
-        reset_pointer: text(h, RESET).trim().to_string(),
-        period_secs: PERIODS[selected(h, PERIOD).min(3)],
-        units: UNITS_VALUES[selected(h, UNITS).min(2)].into(),
-        header: HEADERS[selected(h, HEADER).min(2)].into(),
-    };
-    let key = text(h, KEY);
-    if let Some(s) = lock().as_mut() {
-        s.api[index] = c;
-        s.keys[index] = key;
+fn capture_api(h: HWND, index: usize, source: Source) -> ApiConfig {
+    let field = |item| account_id(index, item);
+    ApiConfig {
+        source,
+        url: text(h, field(URL)).trim().to_string(),
+        used_pointer: text(h, field(USED)).trim().to_string(),
+        limit_pointer: text(h, field(LIMIT)).trim().to_string(),
+        reset_pointer: text(h, field(RESET)).trim().to_string(),
+        period_secs: PERIODS[selected(h, field(PERIOD)).min(3)],
+        units: UNITS_VALUES[selected(h, field(UNITS)).min(2)].into(),
+        header: HEADERS[selected(h, field(HEADER)).min(2)].into(),
     }
 }
-fn load_api(h: HWND, index: usize) {
-    let data = {
-        let mut guard = lock();
-        let Some(s) = guard.as_mut() else { return };
-        s.api_index = index;
-        (s.api[index].clone(), s.keys[index].clone())
-    };
-    let (c, key) = data;
-    select(
-        h,
-        SOURCE,
-        match c.source {
-            Source::Auto => 0,
-            Source::Subscription => 1,
-            Source::ExternalApi => 2,
-        },
-    );
+
+fn load_api(h: HWND, index: usize, config: &ApiConfig) {
+    let field = |item| account_id(index, item);
     for (id, value) in [
-        (URL, c.url),
-        (USED, c.used_pointer),
-        (LIMIT, c.limit_pointer),
-        (RESET, c.reset_pointer),
-        (KEY, key),
+        (URL, &config.url),
+        (USED, &config.used_pointer),
+        (LIMIT, &config.limit_pointer),
+        (RESET, &config.reset_pointer),
     ] {
-        set_text(h, id, &value);
+        set_text(h, field(id), value);
     }
     select(
-        h,
-        PERIOD,
-        PERIODS
-            .iter()
-            .position(|n| *n == c.period_secs)
-            .unwrap_or(0),
+        h, field(PERIOD), PERIODS.iter().position(|n| *n == config.period_secs).unwrap_or(0),
     );
     select(
-        h,
-        UNITS,
-        UNITS_VALUES.iter().position(|n| *n == c.units).unwrap_or(0),
+        h, field(UNITS), UNITS_VALUES.iter().position(|n| *n == config.units).unwrap_or(0),
     );
     select(
-        h,
-        HEADER,
-        HEADERS.iter().position(|n| *n == c.header).unwrap_or(0),
+        h, field(HEADER), HEADERS.iter().position(|n| *n == config.header).unwrap_or(0),
     );
 }
+
+fn choose_source(h: HWND, index: usize, source: Source) {
+    if let Some(s) = lock().as_mut() {
+        s.sources[index] = source;
+        s.offset = if index == 1
+            && source == Source::ExternalApi
+            && s.sources[0] == Source::ExternalApi
+        {
+            scale(API_SECTION_HEIGHT, s.dpi)
+        } else {
+            0
+        };
+    }
+    resize_for_page(h);
+}
+
+fn resize_for_page(h: HWND) {
+    let (page, sources, dpi) = {
+        let guard = lock();
+        let Some(s) = guard.as_ref() else { return };
+        (s.page, s.sources, s.dpi)
+    };
+    let logical_height = match page {
+        1 => 350,
+        PAGE_ACCOUNTS if sources == [Source::Subscription; 2] => 244,
+        _ => HEIGHT,
+    };
+    unsafe {
+        let mut rect = RECT::default();
+        let mut work = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetWindowRect(h, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut work).as_bool()
+        {
+            let area = work.rcWork;
+            let height = scale(logical_height, dpi).min(area.bottom - area.top - 12);
+            if height > 0 && height != rect.bottom - rect.top {
+                let top = rect.top.clamp(area.top, area.bottom - height);
+                let _ = SetWindowPos(
+                    h, None, rect.left, top, rect.right - rect.left, height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    layout(h);
+}
+
 fn layout(h: HWND) {
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(h, &mut client);
     }
-    let (controls, dpi, page, offset, max) = {
+    let (controls, dpi, page, offset, max, sources) = {
         let mut guard = lock();
         let Some(s) = guard.as_mut() else { return };
-        let bottom = scale(
-            if s.page == 2 {
-                752
-            } else if s.page == 0 {
-                558
-            } else {
-                450
-            },
-            s.dpi,
-        );
-        let max = (bottom - (client.bottom - scale(76, s.dpi))).max(0);
+        let external = s.sources.iter().filter(|source| **source == Source::ExternalApi).count();
+        let bottom = match s.page {
+            0 => 300,
+            1 => 255,
+            _ => API_TOP + external as i32 * API_SECTION_HEIGHT,
+        };
+        let max = (scale(bottom + FOOTER, s.dpi) - client.bottom).max(0);
         s.offset = s.offset.clamp(0, max);
-        (s.controls.clone(), s.dpi, s.page, s.offset, max)
+        (s.controls.clone(), s.dpi, s.page, s.offset, max, s.sources)
     };
     let info = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -798,27 +751,34 @@ fn layout(h: HWND) {
     };
     unsafe {
         SetScrollInfo(h, SB_VERT, &info, true);
+        let _ = GetClientRect(h, &mut client);
     }
+    let nominal_width = scale(WIDTH - 16, dpi);
+    let horizontal = |n| scale(n, dpi) * client.right.min(nominal_width) / nominal_width;
     for c in controls {
         let y = if c.kind == 2 {
-            client.bottom - scale(62 - c.y, dpi)
+            client.bottom - scale(35 - c.y, dpi)
         } else {
-            scale(c.y, dpi) - if c.kind == 1 { 0 } else { offset }
+            scale(logical_y(c, sources), dpi) - if c.kind == 1 { 0 } else { offset }
         };
-        let visible = (c.page < 0 || c.page == page)
+        let visible = control_on_page(c, page, sources)
             && (c.kind == 1
                 || c.kind == 2
-                || (y >= scale(84, dpi) && y + scale(c.h, dpi) <= client.bottom - scale(74, dpi)));
+                || (y >= scale(viewport_top(page), dpi)
+                    && y + scale(c.h, dpi) <= client.bottom - scale(FOOTER, dpi)));
         unsafe {
             let _ = MoveWindow(
                 c.hwnd,
-                scale(c.x, dpi),
+                horizontal(c.x),
                 y,
-                scale(c.w, dpi),
+                horizontal(c.w),
                 scale(if c.kind == 3 { 180 } else { c.h }, dpi),
                 true,
             );
             let _ = ShowWindow(c.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            if c.kind == 1 {
+                let _ = InvalidateRect(c.hwnd, None, true);
+            }
         }
     }
     unsafe {
@@ -838,42 +798,39 @@ fn error(h: HWND, message: &str) {
     }
 }
 fn save(h: HWND) {
-    capture_api(h);
-    let (mut s, startup, api, keys, apply) = {
+    let (mut s, sources, apply) = {
         let guard = lock();
         let Some(d) = guard.as_ref() else { return };
-        (
-            d.settings.clone(),
-            checked(h, 115),
-            d.api.clone(),
-            d.keys.clone(),
-            d.apply,
-        )
+        (d.settings.clone(), d.sources, d.apply)
     };
-    for c in &api {
-        if let Err(e) = crate::external_usage::validate(c) {
-            error(h, &e);
-            return;
+    let startup = checked(h, 115);
+    let api = std::array::from_fn::<_, 2, _>(|index| capture_api(h, index, sources[index]));
+    let mut keys = [String::new(), String::new()];
+    for (index, (provider, name)) in ACCOUNTS.iter().enumerate() {
+        let config = &api[index];
+        if config.source == Source::ExternalApi {
+            if let Err(e) = crate::external_usage::validate(config) {
+                error(h, &format!("{name}: {e}"));
+                return;
+            }
+            if config.header != "none" {
+                keys[index] = text(h, account_id(index, KEY));
+                if keys[index].is_empty() {
+                    if !crate::external_usage::has_key(*provider, config) {
+                        error(h, &format!("{name}: informe a chave desta URL ou selecione Sem autenticação."));
+                        return;
+                    }
+                } else if let Err(e) = crate::external_usage::validate_key(&keys[index]) {
+                    error(h, &format!("{name}: {e}"));
+                    return;
+                }
+            }
         }
     }
-    for (i,c) in api.iter().enumerate() {
-        let id=if i==0 {ProviderId::ChatGpt}else{ProviderId::Claude};
-        if c.source==Source::ExternalApi && c.header!="none" && keys[i].is_empty() && !crate::external_usage::has_key(id,c) {
-            error(h,"Informe a chave de autenticação para esta URL ou selecione Sem autenticação."); return;
-        }
-    }
-    for (i, c) in api.iter().enumerate() {
-        if c.source == Source::ExternalApi && !keys[i].is_empty() {
-            if let Err(e) = crate::external_usage::save_key(
-                if i == 0 {
-                    ProviderId::ChatGpt
-                } else {
-                    ProviderId::Claude
-                },
-                c,
-                &keys[i],
-            ) {
-                error(h, &e);
+    for (index, (provider, name)) in ACCOUNTS.iter().enumerate() {
+        if !keys[index].is_empty() {
+            if let Err(e) = crate::external_usage::save_key(*provider, &api[index], &keys[index]) {
+                error(h, &format!("{name}: {e}"));
                 return;
             }
         }
@@ -896,11 +853,182 @@ fn save(h: HWND) {
         let _ = DestroyWindow(h);
     }
 }
+unsafe fn dialog_background(h: HWND, dc: HDC) {
+    let dpi = lock().as_ref().map(|s| s.dpi).unwrap_or(96);
+    let mut rect = RECT::default();
+    let _ = GetClientRect(h, &mut rect);
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    SetDCBrushColor(dc, BACKGROUND);
+    FillRect(dc, &rect, brush);
+    let header = RECT { bottom: scale(HEADER_BOTTOM, dpi), ..rect };
+    let footer = RECT { top: rect.bottom - scale(FOOTER, dpi), ..rect };
+    SetDCBrushColor(dc, CHROME);
+    FillRect(dc, &header, brush);
+    FillRect(dc, &footer, brush);
+    SetDCBrushColor(dc, BORDER);
+    for y in [header.bottom - 1, footer.top] {
+        FillRect(dc, &RECT { top: y, bottom: y + 1, ..rect }, brush);
+    }
+    if lock().as_ref().is_some_and(|dialog| dialog.page == PAGE_ACCOUNTS) {
+        let margin = scale(20, dpi);
+        for y in [115, 147] {
+            let y = scale(y, dpi);
+            FillRect(
+                dc,
+                &RECT { left: margin, top: y, right: rect.right - margin, bottom: y + 1 },
+                brush,
+            );
+        }
+    }
+}
+
+unsafe fn paint_button(h: HWND, item: &DRAWITEMSTRUCT, dpi: u32) {
+    let id = item.CtlID as u16;
+    let account = account_button(id);
+    let active = lock().as_ref().is_some_and(|s| {
+        id == NAV + s.page as u16 || account.is_some_and(|(index, source)| s.sources[index] == source)
+    });
+    let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
+    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let primary = id == SAVE;
+    let (fill, ink) = match (primary, active || pressed) {
+        (true, true) => (rgb(186, 217, 211), ACCENT_INK),
+        (true, false) => (ACCENT, ACCENT_INK),
+        (false, true) => (SELECTED, ACCENT),
+        (false, false) => (SURFACE, TEXT),
+    };
+    let edge = if active || focus || primary { ACCENT } else { BORDER };
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    let chrome = id == SAVE || id == CANCEL || (NAV..=NAV + 2).contains(&id);
+    SetDCBrushColor(item.hDC, if chrome { CHROME } else { BACKGROUND });
+    FillRect(item.hDC, &item.rcItem, brush);
+    let old_brush = SelectObject(item.hDC, GetStockObject(DC_BRUSH));
+    let old_pen = SelectObject(item.hDC, GetStockObject(DC_PEN));
+    SetDCBrushColor(item.hDC, fill);
+    SetDCPenColor(item.hDC, edge);
+    let r = item.rcItem;
+    let radius = scale(6, dpi);
+    let _ = RoundRect(item.hDC, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(item.hDC, old_pen);
+    SelectObject(item.hDC, old_brush);
+    let title = match account {
+        Some((_, Source::Subscription)) => "Oficial".to_owned(),
+        Some((_, Source::ExternalApi)) => "API".to_owned(),
+        None => text(h, id),
+    };
+    let mut label = wide(&title);
+    let mut bounds = RECT { left: r.left + 4, right: r.right - 4, ..r };
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, ink);
+    DrawTextW(
+        item.hDC,
+        &mut label,
+        &mut bounds,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if focus {
+        let bounds = RECT {
+            left: r.left + 3,
+            top: r.top + 3,
+            right: r.right - 3,
+            bottom: r.bottom - 3,
+        };
+        let _ = DrawFocusRect(item.hDC, &bounds);
+    }
+}
+
+unsafe fn paint_combo(item: &DRAWITEMSTRUCT, dpi: u32) {
+    let highlighted = item.itemState.0 & ODS_SELECTED.0 != 0
+        && item.itemState.0 & ODS_COMBOBOXEDIT.0 == 0;
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    SetDCBrushColor(item.hDC, if highlighted { SELECTED } else { SURFACE });
+    FillRect(item.hDC, &item.rcItem, brush);
+    if item.itemID == u32::MAX {
+        return;
+    }
+    let index = WPARAM(item.itemID as usize);
+    let len = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, index, LPARAM(0)).0;
+    if len < 0 {
+        return;
+    }
+    let mut label = vec![0u16; len as usize + 1];
+    SendMessageW(item.hwndItem, CB_GETLBTEXT, index, LPARAM(label.as_mut_ptr() as isize));
+    let padding = scale(8, dpi);
+    let mut bounds = RECT {
+        left: item.rcItem.left + padding,
+        right: item.rcItem.right - padding / 2,
+        ..item.rcItem
+    };
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, if highlighted { ACCENT } else { TEXT });
+    DrawTextW(
+        item.hDC,
+        &mut label,
+        &mut bounds,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if item.itemState.0 & ODS_FOCUS.0 != 0 {
+        let _ = DrawFocusRect(item.hDC, &item.rcItem);
+    }
+}
+
+unsafe fn apply_dpi(h: HWND, dpi: u32, bounds: &RECT) {
+    let (controls, previous, current) = {
+        let mut guard = lock();
+        let Some(s) = guard.as_mut() else { return };
+        if dpi == s.dpi {
+            return;
+        }
+        s.offset = (s.offset * dpi as i32) / s.dpi as i32;
+        s.dpi = dpi;
+        let updated = fonts(dpi);
+        (s.controls.clone(), std::mem::replace(&mut s.fonts, updated), updated)
+    };
+    for c in controls {
+        SendMessageW(c.hwnd, WM_SETFONT, WPARAM(current[c.font_index].0 as usize), LPARAM(1));
+        if c.kind == 3 {
+            let height = LPARAM(scale(19, dpi) as isize);
+            SendMessageW(c.hwnd, CB_SETITEMHEIGHT, WPARAM(0), height);
+            SendMessageW(c.hwnd, CB_SETITEMHEIGHT, WPARAM(usize::MAX), height);
+        }
+    }
+    for font in previous {
+        let _ = DeleteObject(font);
+    }
+    let mut work = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = MonitorFromRect(bounds, MONITOR_DEFAULTTONEAREST);
+    let mut bounds = *bounds;
+    if GetMonitorInfoW(monitor, &mut work).as_bool() {
+        let area = work.rcWork;
+        let w = (bounds.right - bounds.left).min(area.right - area.left);
+        let h = (bounds.bottom - bounds.top).min(area.bottom - area.top);
+        bounds.left = bounds.left.clamp(area.left, area.right - w);
+        bounds.top = bounds.top.clamp(area.top, area.bottom - h);
+        bounds.right = bounds.left + w;
+        bounds.bottom = bounds.top + h;
+    }
+    let _ = SetWindowPos(
+        h, None, bounds.left, bounds.top, bounds.right - bounds.left,
+        bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+unsafe fn api_help(h: HWND) {
+    let body = wide(
+        "Informe uma URL HTTPS que devolve o consumo com GET. Use os caminhos JSON fornecidos pelo serviço para localizar uso e limite, como /quota/used.\n\nA chave fica protegida pelo Windows e vinculada a esta URL. Deixe-a vazia para manter uma chave já salva.",
+    );
+    let title = wide("Configurar API externa");
+    MessageBoxW(h, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONINFORMATION);
+}
+
 unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
+        DM_GETDEFID => LRESULT(((DC_HASDEFID << 16) | (SAVE as u32)) as isize),
         WM_COMMAND => {
             let id = (w.0 & 0xffff) as u16;
-            let notification = ((w.0 >> 16) & 0xffff) as u16;
             match id {
                 SAVE => save(h),
                 CANCEL => {
@@ -912,26 +1040,19 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                         action(42, h);
                     }
                 }
-                API_HELP => {
-                    let body=wide("A URL deve ser uma consulta GET de consumo, não uma URL de geração de respostas.\n\nClipoos documenta https://clipoos.online/usage. Os campos JSON de consumo e limite precisam ser confirmados pelo relatório do fornecedor; não são adivinhados. Exemplo de caminho JSON: /quota/used.\n\nA chave é exclusiva desta URL e fica protegida pelo Windows. Nunca cole tokens ChatGPT/Claude para autenticar um gateway.\n\nAutomático identifica configurações externas, mas não calcula limites de uma API sem integração. Escolha Assinatura se deseja consultar a conta oficial separadamente.");
-                    let title = wide("Contas, APIs e gateways");
-                    MessageBoxW(
-                        h,
-                        PCWSTR(body.as_ptr()),
-                        PCWSTR(title.as_ptr()),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
+                ACCOUNT_BASE..=ACCOUNT_END => {
+                    if let Some((index, source)) = account_button(id) {
+                        choose_source(h, index, source);
+                    } else if (id - ACCOUNT_BASE) % ACCOUNT_STRIDE == API_HELP {
+                        api_help(h);
+                    }
                 }
                 NAV..=1002 => {
                     if let Some(s) = lock().as_mut() {
                         s.page = (id - NAV) as i32;
                         s.offset = 0;
                     }
-                    layout(h);
-                }
-                PROVIDER if notification == 1 => {
-                    capture_api(h);
-                    load_api(h, selected(h, PROVIDER).min(1));
+                    resize_for_page(h);
                 }
                 _ => {}
             }
@@ -971,11 +1092,50 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
             layout(h);
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+        WM_DPICHANGED => {
+            apply_dpi(h, (w.0 & 0xffff) as u32, &*(l.0 as *const RECT));
+            LRESULT(0)
+        }
+        WM_ERASEBKGND | WM_PRINTCLIENT => {
+            dialog_background(h, HDC(w.0 as *mut _));
+            LRESULT(1)
+        }
+        WM_MEASUREITEM => {
+            let item = &mut *(l.0 as *mut MEASUREITEMSTRUCT);
+            if item.CtlType == ODT_COMBOBOX {
+                let dpi = lock().as_ref().map(|s| s.dpi).unwrap_or(96);
+                item.itemHeight = scale(19, dpi) as u32;
+                return LRESULT(1);
+            }
+            DefWindowProcW(h, message, w, l)
+        }
+        WM_DRAWITEM => {
+            let item = &*(l.0 as *const DRAWITEMSTRUCT);
+            let dpi = lock().as_ref().map(|s| s.dpi).unwrap_or(96);
+            match item.CtlType {
+                ODT_BUTTON => paint_button(h, item, dpi),
+                ODT_COMBOBOX => paint_combo(item, dpi),
+                _ => return DefWindowProcW(h, message, w, l),
+            }
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = HDC(w.0 as *mut _);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x003e3020));
-            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+            let control = HWND(l.0 as *mut _);
+            let surface = matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+            let fill = if surface {
+                SURFACE
+            } else {
+                let header = lock().as_ref().is_some_and(|s| {
+                    s.controls.iter().any(|c| c.hwnd == control && c.page < 0 && c.kind == 1)
+                });
+                if header { CHROME } else { BACKGROUND }
+            };
+            SetBkMode(dc, if surface { OPAQUE } else { TRANSPARENT });
+            SetBkColor(dc, fill);
+            SetDCBrushColor(dc, fill);
+            SetTextColor(dc, TEXT);
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
         }
         WM_CLOSE => {
             let _ = DestroyWindow(h);
@@ -998,12 +1158,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static APPLIED: AtomicUsize = AtomicUsize::new(0);
+    static TEST_DIALOG: Mutex<()> = Mutex::new(());
     fn apply(s: Settings, _: bool) {
         APPLIED.store(usize::from(s.visible_sections) + 100, Ordering::SeqCst);
     }
     fn action(_: u32, _: HWND) {}
     #[test]
     fn native_drafts_save_and_cancel_are_distinct() {
+        let _serial = TEST_DIALOG.lock().unwrap();
         let h = create(Settings::default(), false, apply, action).unwrap();
         unsafe {
             SendMessageW(get(h, 120), BM_SETCHECK, WPARAM(0), LPARAM(0));
@@ -1017,5 +1179,123 @@ mod tests {
         }
         assert_eq!(APPLIED.load(Ordering::SeqCst), 130);
         assert!(lock().is_none());
+    }
+
+    fn command(h: HWND, id: u16) {
+        unsafe { SendMessageW(h, WM_COMMAND, WPARAM(id as usize), LPARAM(0)); }
+    }
+
+    fn control_shown(h: HWND, id: u16) -> bool {
+        let style = unsafe { GetWindowLongW(get(h, id), GWL_STYLE) } as u32;
+        style & WS_VISIBLE.0 != 0
+    }
+
+    #[test]
+    fn both_account_selectors_stay_visible_and_api_drafts_belong_to_each_account() {
+        let _serial = TEST_DIALOG.lock().unwrap();
+        let mut settings = Settings::default();
+        settings.codex_api.source = Source::Subscription;
+        settings.claude_api.source = Source::Subscription;
+        let h = create(settings, false, apply, action).unwrap();
+
+        capture_preview(h, "widget-compacto-geral.png");
+        command(h, NAV + 1);
+        capture_preview(h, "widget-compacto-informacoes.png");
+        command(h, NAV + PAGE_ACCOUNTS as u16);
+        let codex = |item| account_id(0, item);
+        let claude = |item| account_id(1, item);
+        for id in [codex(OFFICIAL), codex(API_MODE), claude(OFFICIAL), claude(API_MODE)] {
+            assert!(control_shown(h, id));
+        }
+        assert!(!control_shown(h, codex(URL)));
+        assert!(!control_shown(h, claude(URL)));
+        capture_preview(h, "widget-compacto-contas-oficiais.png");
+
+        command(h, codex(API_MODE));
+        assert!(control_shown(h, codex(URL)));
+        assert!(!control_shown(h, claude(URL)));
+        let codex_url = "https://codex-uso.exemplo.test/limites";
+        let claude_url = "https://claude-uso.exemplo.test/limites";
+        set_text(h, codex(URL), codex_url);
+        set_text(h, codex(USED), "/uso");
+        set_text(h, codex(LIMIT), "/limite");
+        capture_preview(h, "widget-compacto-contas-api.png");
+
+        command(h, claude(API_MODE));
+        assert!(control_shown(h, claude(URL)));
+        assert!(!control_shown(h, codex(URL)));
+        assert!(control_shown(h, codex(OFFICIAL)));
+        assert!(control_shown(h, claude(OFFICIAL)));
+        assert!(text(h, claude(URL)).is_empty());
+        set_text(h, claude(URL), claude_url);
+        capture_preview(h, "widget-compacto-duas-apis.png");
+        assert_eq!(text(h, codex(URL)), codex_url);
+        assert_eq!(text(h, codex(USED)), "/uso");
+        assert_eq!(text(h, codex(LIMIT)), "/limite");
+
+        let next = reveal_hidden_tab_target(h, get(h, claude(API_MODE)), false);
+        assert_eq!(next, Some(get(h, codex(API_HELP))));
+        assert!(control_shown(h, codex(API_HELP)));
+        assert!(control_shown(h, claude(API_MODE)));
+        assert!(control_shown(h, SAVE));
+        assert!(control_shown(h, CANCEL));
+
+        command(h, codex(OFFICIAL));
+        assert!(!control_shown(h, codex(URL)));
+        assert!(control_shown(h, claude(URL)));
+        assert_eq!(text(h, claude(URL)), claude_url);
+        capture_preview(h, "widget-compacto-claude-api.png");
+        command(h, claude(OFFICIAL));
+        assert!(!control_shown(h, claude(KEY)));
+        command(h, CANCEL);
+        assert!(lock().is_none());
+    }
+
+    fn capture_preview(h: HWND, name: &str) {
+        let Some(dir) = std::env::var_os("CODEX_WIDGET_PREFERENCES_PREVIEW_DIR") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(dir).join(name);
+        unsafe {
+            let mut size = RECT::default();
+            GetClientRect(h, &mut size).unwrap();
+            let (width, height) = (size.right - size.left, size.bottom - size.top);
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let previous = SelectObject(dc, bitmap);
+            if !IsWindowVisible(h).as_bool() {
+                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+            let _ = RedrawWindow(
+                h, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+            let _ = DwmFlush();
+            let displayed = GetDC(h);
+            BitBlt(dc, 0, 0, width, height, displayed, 0, 0, SRCCOPY).unwrap();
+            ReleaseDC(h, displayed);
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize);
+            let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32).unwrap();
+            for (pixel, rgba) in pixels.chunks_exact(4).zip(pixmap.data_mut().chunks_exact_mut(4)) {
+                rgba.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            pixmap.save_png(path).unwrap();
+        }
     }
 }

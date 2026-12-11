@@ -1,0 +1,571 @@
+//! Daily activity from local Claude Code project transcripts (desktop and CLI).
+//! Reads only the fields needed for usage and never persists transcript data.
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl TokenUsage {
+    pub fn without_cache(self) -> u64 {
+        self.input
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.output)
+    }
+
+    pub fn gross(self) -> u64 {
+        self.without_cache().saturating_add(self.cache_read)
+    }
+
+    fn from_record(usage: &Value) -> Option<Self> {
+        let counts = Self {
+            input: usage.get("input_tokens")?.as_u64()?,
+            cache_creation: usage.get("cache_creation_input_tokens")?.as_u64()?,
+            cache_read: usage.get("cache_read_input_tokens")?.as_u64()?,
+            output: usage.get("output_tokens")?.as_u64()?,
+        };
+        counts.checked_gross()?;
+        Some(counts)
+    }
+
+    fn checked_gross(self) -> Option<u64> {
+        self.input
+            .checked_add(self.cache_creation)?
+            .checked_add(self.cache_read)?
+            .checked_add(self.output)
+    }
+
+    fn checked_add(self, other: Self) -> Option<Self> {
+        self.checked_gross()?.checked_add(other.checked_gross()?)?;
+        Some(Self {
+            input: self.input + other.input,
+            cache_creation: self.cache_creation + other.cache_creation,
+            cache_read: self.cache_read + other.cache_read,
+            output: self.output + other.output,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub totals: Option<TokenUsage>,
+    day: Option<NaiveDate>,
+    at: Option<Instant>,
+}
+
+fn cell() -> &'static Mutex<Snapshot> {
+    static SNAPSHOT: OnceLock<Mutex<Snapshot>> = OnceLock::new();
+    SNAPSHOT.get_or_init(|| Mutex::new(Snapshot::default()))
+}
+
+fn projects_root() -> Option<PathBuf> {
+    // https://code.claude.com/docs/en/how-claude-code-works#work-with-sessions
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+        .map(|config| config.join("projects"))
+}
+
+pub fn latest() -> Snapshot {
+    let snapshot = cell().lock().expect("Claude usage snapshot poisoned");
+    if snapshot.day == Some(Local::now().date_naive())
+        && snapshot
+            .at
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(30))
+    {
+        snapshot.clone()
+    } else {
+        Snapshot::default()
+    }
+}
+
+pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let root = projects_root();
+        let mut counter = Counter::default();
+        crate::local_usage::sample_on_schedule(first_sample, || {
+            log::debug!("local token scan started for Claude");
+            let day = Local::now().date_naive();
+            let totals = root
+                .as_ref()
+                .and_then(|root| counter.poll(root, day).ok().flatten());
+            *cell().lock().expect("Claude usage snapshot poisoned") = Snapshot {
+                totals,
+                day: Some(day),
+                at: Some(Instant::now()),
+            };
+            on_sample();
+        });
+    });
+}
+
+pub fn diagnose() -> io::Result<()> {
+    let root =
+        projects_root().ok_or_else(|| io::Error::other("Claude project directory unavailable"))?;
+    let day = Local::now().date_naive();
+    let started = Instant::now();
+    let totals = Counter::default().poll(&root, day)?;
+    let scan_ms = started.elapsed().as_millis();
+    if let Some(totals) = totals {
+        println!(
+            "day={day} local_tokens={} without_cache={} input={} cache_creation={} cache_read={} output={} scan_ms={scan_ms}",
+            totals.gross(), totals.without_cache(), totals.input, totals.cache_creation, totals.cache_read, totals.output
+        );
+    } else {
+        println!("day={day} token_breakdown=unavailable scan_ms={scan_ms}");
+    }
+    Ok(())
+}
+
+struct Observation {
+    at: Option<i64>,
+    request: Option<String>,
+    message: Option<String>,
+    totals: Option<TokenUsage>,
+}
+
+impl Observation {
+    fn from_line(line: &str) -> Option<Self> {
+        if !line.contains("\"assistant\"") {
+            return None;
+        }
+        let record: Value = serde_json::from_str(line).ok()?;
+        if record.get("type")?.as_str()? != "assistant" {
+            return None;
+        }
+        let message = record.get("message")?;
+        if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+            return None;
+        }
+        let request = record.get("requestId").and_then(nonempty_id);
+        let message_id = message.get("id").and_then(nonempty_id);
+        let usage = message.get("usage");
+        if request.is_none() && message_id.is_none() && usage.is_none() {
+            return None;
+        }
+        let at = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+            .map(|at| at.timestamp_millis());
+        Some(Self {
+            at,
+            request,
+            message: message_id,
+            totals: usage.and_then(TokenUsage::from_record),
+        })
+    }
+}
+
+fn nonempty_id(id: &Value) -> Option<String> {
+    id.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+#[derive(Default)]
+struct Transcript {
+    offset: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    len: u64,
+    observations: Vec<Observation>,
+}
+
+impl Transcript {
+    fn scan(&mut self, path: &Path) -> io::Result<bool> {
+        let metadata = fs::metadata(path)?;
+        let (modified, created, len) = (
+            metadata.modified().ok(),
+            metadata.created().ok(),
+            metadata.len(),
+        );
+        if (len, modified, created) == (self.len, self.modified, self.created) {
+            return Ok(false);
+        }
+        if len <= self.len || created != self.created {
+            *self = Self::default();
+        }
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::new(file.take(len.saturating_sub(self.offset)));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes = reader.read_line(&mut line)?;
+            if bytes == 0 || !line.ends_with('\n') {
+                break;
+            }
+            self.offset += bytes as u64;
+            if let Some(observation) = Observation::from_line(&line) {
+                self.observations.push(observation);
+            }
+        }
+        (self.len, self.modified, self.created) = (len, modified, created);
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum RequestKey<'a> {
+    Request(&'a str),
+    Message(&'a str),
+}
+
+struct RequestUsage {
+    first_at: i64,
+    best: Option<(i64, TokenUsage)>,
+    best_conflicts: bool,
+    incomplete_at: Option<i64>,
+}
+
+impl RequestUsage {
+    fn add(&mut self, at: i64, totals: Option<TokenUsage>) {
+        self.first_at = self.first_at.min(at);
+        if let Some(totals) = totals {
+            // A request can appear across multiple streamed parts and copied
+            // transcripts. Use the largest cumulative output once.
+            let order = self
+                .best
+                .map_or(Ordering::Greater, |(previous_at, previous)| {
+                    (totals.output, at).cmp(&(previous.output, previous_at))
+                });
+            match order {
+                Ordering::Greater => {
+                    self.best = Some((at, totals));
+                    self.best_conflicts = false;
+                }
+                Ordering::Equal => {
+                    self.best_conflicts |=
+                        self.best.is_some_and(|(_, previous)| previous != totals);
+                }
+                Ordering::Less => {}
+            }
+        } else {
+            self.incomplete_at = Some(self.incomplete_at.map_or(at, |previous| previous.max(at)));
+        }
+    }
+
+    fn totals(&self) -> Option<TokenUsage> {
+        let (at, totals) = self.best?;
+        (!self.best_conflicts && self.incomplete_at.is_none_or(|incomplete| incomplete <= at))
+            .then_some(totals)
+    }
+}
+
+#[derive(Default)]
+struct Counter {
+    transcripts: HashMap<PathBuf, Transcript>,
+    cached: Option<(NaiveDate, Option<TokenUsage>)>,
+}
+
+impl Counter {
+    fn poll(&mut self, root: &Path, day: NaiveDate) -> io::Result<Option<TokenUsage>> {
+        let previous = self.cached.take();
+        let mut paths = HashSet::new();
+        collect_transcripts(root, &mut paths, 0)?;
+        let count = self.transcripts.len();
+        self.transcripts.retain(|path, _| paths.contains(path));
+        let mut changed = self.transcripts.len() != count;
+        for path in paths {
+            changed |= self
+                .transcripts
+                .entry(path.clone())
+                .or_default()
+                .scan(&path)?;
+        }
+        let totals = match previous {
+            Some((previous_day, totals)) if !changed && previous_day == day => totals,
+            _ => {
+                let start = local_midnight(day);
+                let end = day.succ_opt().and_then(local_midnight);
+                start
+                    .zip(end)
+                    .and_then(|(start, end)| self.summarize(start, end))
+            }
+        };
+        self.cached = Some((day, totals));
+        Ok(totals)
+    }
+
+    fn summarize(&self, start: i64, end: i64) -> Option<TokenUsage> {
+        // Join formats where one copy includes only the assistant message ID.
+        let mut aliases = HashMap::new();
+        for observation in self
+            .transcripts
+            .values()
+            .flat_map(|file| &file.observations)
+        {
+            if let (Some(message), Some(request)) = (
+                observation.message.as_deref(),
+                observation.request.as_deref(),
+            ) {
+                aliases
+                    .entry(message)
+                    .and_modify(|seen| {
+                        if *seen != Some(request) {
+                            *seen = None;
+                        }
+                    })
+                    .or_insert(Some(request));
+            }
+        }
+        let window = start..end;
+        let mut requests = HashMap::new();
+        let mut has_usage_data = false;
+        for transcript in self.transcripts.values() {
+            let recent_file = transcript
+                .modified
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .and_then(|modified| i64::try_from(modified.as_millis()).ok())
+                .is_none_or(|modified| modified >= start);
+            for observation in &transcript.observations {
+                let Some(at) = observation.at else {
+                    if recent_file {
+                        return None;
+                    }
+                    continue;
+                };
+                let key = if let Some(request) = observation.request.as_deref() {
+                    Some(RequestKey::Request(request))
+                } else if let Some(message) = observation.message.as_deref() {
+                    match aliases.get(message).copied() {
+                        Some(request) => request.map(RequestKey::Request),
+                        None => Some(RequestKey::Message(message)),
+                    }
+                } else {
+                    None
+                };
+                let Some(key) = key else {
+                    if window.contains(&at) {
+                        return None;
+                    }
+                    continue;
+                };
+                has_usage_data |= observation.totals.is_some();
+                if at >= end {
+                    continue;
+                }
+                requests
+                    .entry(key)
+                    .or_insert(RequestUsage {
+                        first_at: at,
+                        best: None,
+                        best_conflicts: false,
+                        incomplete_at: None,
+                    })
+                    .add(at, observation.totals);
+            }
+        }
+        if !has_usage_data {
+            return None;
+        }
+        requests
+            .values()
+            .filter(|request| window.contains(&request.first_at))
+            .try_fold(TokenUsage::default(), |sum, request| {
+                sum.checked_add(request.totals()?)
+            })
+    }
+}
+
+fn local_midnight(day: NaiveDate) -> Option<i64> {
+    Local
+        .from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
+        .earliest()
+        .map(|at| at.timestamp_millis())
+}
+
+fn collect_transcripts(root: &Path, paths: &mut HashSet<PathBuf>, depth: u8) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() && depth < 5 {
+            collect_transcripts(&path, paths, depth + 1)?;
+        } else if kind.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+        {
+            paths.insert(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn event(at: i64, request: Option<&str>, message: &str, output: u64) -> Value {
+        serde_json::json!({
+            "type": "assistant",
+            "timestamp": DateTime::from_timestamp_millis(at).unwrap().to_rfc3339(),
+            "requestId": request,
+            "message": {
+                "id": message,
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 7,
+                    "cache_read_input_tokens": 90,
+                    "output_tokens": output
+                }
+            }
+        })
+    }
+
+    fn observations(events: &[Value]) -> Transcript {
+        Transcript {
+            observations: events
+                .iter()
+                .filter_map(|event| Observation::from_line(&event.to_string()))
+                .collect(),
+            ..Transcript::default()
+        }
+    }
+
+    #[test]
+    fn deduplicates_stream_parts_clones_and_message_only_records() {
+        let mut counter = Counter::default();
+        let mut refined = event(108, None, "msg", 10);
+        refined["message"]["usage"]["cache_read_input_tokens"] = 91.into();
+        counter.transcripts.insert(
+            "first".into(),
+            observations(&[
+                event(90, Some("old"), "old-msg", 11),
+                event(105, Some("request"), "msg", 2),
+                event(107, None, "msg", 10),
+                refined,
+                event(200, Some("future"), "future-msg", 100),
+            ]),
+        );
+        counter.transcripts.insert(
+            "second".into(),
+            observations(&[
+                event(109, Some("request"), "msg", 2),
+                event(110, None, "distinct", 3),
+                event(111, None, "distinct", 3),
+                event(112, None, "old-msg", 11),
+            ]),
+        );
+        let totals = counter.summarize(100, 200).unwrap();
+        assert_eq!(
+            totals,
+            TokenUsage {
+                input: 4,
+                cache_creation: 14,
+                cache_read: 181,
+                output: 13
+            }
+        );
+        assert_eq!(totals.without_cache(), 31);
+        assert_eq!(totals.gross(), 212);
+    }
+
+    #[test]
+    fn conflicting_final_usage_at_the_same_time_is_incomplete() {
+        let mut counter = Counter::default();
+        let settled = event(107, Some("request"), "msg", 10);
+        let mut conflicting = settled.clone();
+        conflicting["message"]["usage"]["cache_read_input_tokens"] = 91.into();
+        counter
+            .transcripts
+            .insert("first".into(), observations(&[settled, conflicting]));
+        assert_eq!(counter.summarize(100, 200), None);
+        counter.transcripts.insert(
+            "second".into(),
+            observations(&[event(108, Some("request"), "msg", 10)]),
+        );
+        assert_eq!(counter.summarize(100, 200).unwrap().cache_read, 90);
+    }
+
+    #[test]
+    fn reports_incomplete_current_usage_until_a_complete_copy_is_available() {
+        let mut counter = Counter::default();
+        assert_eq!(counter.summarize(100, 200), None);
+
+        let previous = event(95, None, "previous", 11);
+        let mut incomplete = event(105, Some("request"), "msg", 10);
+        incomplete["message"]["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_read_input_tokens");
+        counter.transcripts.insert(
+            "first".into(),
+            observations(&[
+                previous.clone(),
+                event(104, Some("request"), "msg", 8),
+                incomplete.clone(),
+            ]),
+        );
+        assert_eq!(counter.summarize(100, 200), None);
+
+        let mut synthetic = event(110, None, "synthetic", 100);
+        synthetic["message"]["model"] = "<synthetic>".into();
+        counter.transcripts.insert(
+            "first".into(),
+            observations(&[
+                previous,
+                incomplete,
+                event(109, Some("request"), "msg", 13),
+                synthetic,
+            ]),
+        );
+        assert_eq!(counter.summarize(100, 200).unwrap().output, 13);
+    }
+
+    #[test]
+    fn polls_nested_subagent_files_and_only_reads_complete_new_lines() {
+        let root = std::env::temp_dir().join(format!("widget-claude-usage-{}", std::process::id()));
+        let subagents = root.join("project").join("session").join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let path = subagents.join("agent.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let day = Local::now().date_naive();
+        let start = local_midnight(day).unwrap();
+        writeln!(file, "{}", event(start - 1, None, "old", 5)).unwrap();
+        write!(file, "{}", event(start + 1, None, "new", 12)).unwrap();
+        file.flush().unwrap();
+
+        let mut counter = Counter::default();
+        assert_eq!(
+            counter.poll(&root, day).unwrap(),
+            Some(TokenUsage::default())
+        );
+        writeln!(file).unwrap();
+        file.flush().unwrap();
+        assert_eq!(
+            counter.poll(&root, day).unwrap().unwrap().without_cache(),
+            21
+        );
+        assert_eq!(
+            counter.poll(&root, day).unwrap().unwrap().without_cache(),
+            21
+        );
+        assert_eq!(
+            counter.poll(&root, day.succ_opt().unwrap()).unwrap(),
+            Some(TokenUsage::default())
+        );
+
+        drop(file);
+        fs::remove_file(path).unwrap();
+        assert_eq!(counter.poll(&root, day).unwrap(), None);
+        fs::remove_dir(subagents).unwrap();
+        fs::remove_dir(root.join("project").join("session")).unwrap();
+        fs::remove_dir(root.join("project")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

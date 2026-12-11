@@ -6,6 +6,7 @@
 
 // Original infrastructure.
 mod appserver;
+mod claude_local_usage;
 mod codex_tokens;
 mod creds;
 mod diag;
@@ -34,6 +35,13 @@ fn main() {
     if args.iter().any(|a| a == "--diagnose-local-usage") {
         if let Err(e) = local_usage::diagnose() {
             eprintln!("Local token reading failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--diagnose-claude-local-usage") {
+        if let Err(e) = claude_local_usage::diagnose() {
+            eprintln!("Claude Code local token reading failed: {e}");
             std::process::exit(1);
         }
         return;

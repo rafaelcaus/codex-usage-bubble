@@ -66,6 +66,7 @@ pub(crate) fn parse_claude_json(content: &str) -> Result<super::Token, super::Er
     let access_token = oauth
         .get("accessToken")
         .and_then(|v| v.as_str())
+        .filter(|token| !token.trim().is_empty())
         .ok_or(super::Error::MissingField("accessToken"))?
         .to_string();
     let expires_at_unix_ms = oauth.get("expiresAt").and_then(|v| v.as_i64());
@@ -74,4 +75,23 @@ pub(crate) fn parse_claude_json(content: &str) -> Result<super::Token, super::Er
         expires_at_unix_ms,
         account_id: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_metadata_without_a_token_does_not_authorize_a_quota_request() {
+        for oauth in [
+            serde_json::json!({"subscriptionType": "pro"}),
+            serde_json::json!({"subscriptionType": "pro", "accessToken": " "}),
+        ] {
+            let credential = serde_json::json!({"claudeAiOauth": oauth}).to_string();
+            assert!(matches!(
+                parse_claude_json(&credential),
+                Err(crate::creds::Error::MissingField("accessToken"))
+            ));
+        }
+    }
 }

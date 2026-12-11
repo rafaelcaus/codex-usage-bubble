@@ -25,6 +25,8 @@ const CLASS_NAME: &str = "ClaudeCodeUsageBubblePanel";
 // detail lines (5h row removed: Pro plan = weekly credits only).
 const PANEL_W_LOGICAL: i32 = 380;
 const PANEL_H_LOGICAL: i32 = 264;
+const CODEX_PANEL_H_LOGICAL: i32 = 356;
+const CLAUDE_PANEL_H_LOGICAL: i32 = 294;
 const PADDING_LOGICAL: i32 = 14;
 const ROW_GAP_LOGICAL: i32 = 8;
 const LABEL_W_LOGICAL: i32 = 28;
@@ -36,6 +38,7 @@ pub struct PanelData {
     pub model: ProviderId,
     pub reset_text: String,
     pub tokens_text: String,
+    pub token_breakdown: Vec<String>,
     pub budget_text: String,
     pub pace_text: String,
     pub tokens_today_text: String,
@@ -117,7 +120,7 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
     }
     let dpi = unsafe { GetDpiForWindow(anchor_hwnd).max(96) };
     let panel_w = scale_to_dpi(PANEL_W_LOGICAL, dpi);
-    let panel_h = scale_to_dpi(PANEL_H_LOGICAL, dpi);
+    let panel_h = scale_to_dpi(panel_height_logical(data.model), dpi);
     let (x, y) = place_near(anchor_rect, panel_w, panel_h);
 
     let existing_hwnd = lock_state().as_ref().map(|p| p.hwnd);
@@ -153,6 +156,14 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
         let _ = InvalidateRect(hwnd, None, true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn panel_height_logical(model: ProviderId) -> i32 {
+    match model {
+        ProviderId::ChatGpt => CODEX_PANEL_H_LOGICAL,
+        ProviderId::Claude => CLAUDE_PANEL_H_LOGICAL,
+        ProviderId::OpenCodeGo => PANEL_H_LOGICAL,
     }
 }
 
@@ -358,15 +369,17 @@ fn paint(hwnd: HWND, hdc: HDC) {
         let text_w = rc.right - 2 * scaled(PADDING_LOGICAL);
         let mut line_y = next_y + scaled(4);
         let line_step = scaled(22);
-        for line in [
-            &data.reset_text,
-            &data.budget_text,
-            &data.pace_text,
-            &data.tokens_text,
-            &data.tokens_today_text,
-            &data.credits_count_text,
-            &data.credits_expiry_text,
-        ] {
+        let lines = std::iter::once(&data.tokens_today_text)
+            .chain(&data.token_breakdown)
+            .chain([
+                &data.reset_text,
+                &data.budget_text,
+                &data.pace_text,
+                &data.tokens_text,
+                &data.credits_count_text,
+                &data.credits_expiry_text,
+            ]);
+        for line in lines.filter(|line| !line.is_empty()) {
             draw_text(
                 hdc,
                 line,
@@ -518,6 +531,7 @@ fn clone_data() -> Option<PanelData> {
         windows: p.data.windows,
         reset_text: p.data.reset_text.clone(),
         tokens_text: p.data.tokens_text.clone(),
+        token_breakdown: p.data.token_breakdown.clone(),
         budget_text: p.data.budget_text.clone(),
         pace_text: p.data.pace_text.clone(),
         tokens_today_text: p.data.tokens_today_text.clone(),
@@ -554,4 +568,104 @@ fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
         x = vx + 8;
     }
     (x, y)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn render_native_token_details_preview_when_requested() {
+        let Some(path) = std::env::var_os("CODEX_WIDGET_PANEL_PREVIEW") else {
+            return;
+        };
+        let model = if std::env::var("CODEX_WIDGET_PREVIEW_PROVIDER").as_deref() == Ok("claude") {
+            ProviderId::Claude
+        } else {
+            ProviderId::ChatGpt
+        };
+        let panel_h = panel_height_logical(model);
+        register_class();
+        let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, panel_h).unwrap();
+        let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
+        let width = scale_to_dpi(PANEL_W_LOGICAL, dpi);
+        let height = scale_to_dpi(panel_h, dpi);
+        let mut data = PanelData {
+            windows: crate::usage::UsageWindows {
+                primary: crate::usage::Window {
+                    reported: true,
+                    utilization: 27.0,
+                    duration_secs: Some(18_000),
+                    ..Default::default()
+                },
+                secondary: crate::usage::Window {
+                    reported: true,
+                    utilization: 52.0,
+                    duration_secs: Some(604_800),
+                    ..Default::default()
+                },
+            },
+            model,
+            reset_text: "Falta para resetar: 2h 30min".into(),
+            tokens_text: "Média bruta da conta 03/12–09/12: 123.456.789 tokens/dia".into(),
+            budget_text: "Orçamento: 17%/dia".into(),
+            pace_text: "Ritmo: 2%/h".into(),
+            tokens_today_text: "Hoje neste PC (sem cache): 4.500.000 tokens".into(),
+            token_breakdown: [
+                "Entrada sem cache: 4.000.000 tokens",
+                "Entrada reutilizada do cache: 190.000.000 tokens",
+                "Saída: 500.000 tokens",
+                "Total bruto registrado: 194.500.000 tokens",
+            ]
+            .map(String::from)
+            .into(),
+            credits_count_text: "Resets disponíveis: 2".into(),
+            credits_expiry_text: "Validade: 15/12 18:00".into(),
+            is_dark: true,
+            strings: crate::i18n::I18n::load().strings().clone(),
+        };
+        if model == ProviderId::Claude {
+            data.tokens_text.clear();
+            data.pace_text.clear();
+            data.credits_count_text.clear();
+            data.credits_expiry_text.clear();
+            data.tokens_today_text = "Hoje neste PC (sem cache): 5.300.000 tokens".into();
+            data.token_breakdown
+                .insert(1, "Gravação de cache: 800.000 tokens".into());
+            data.token_breakdown[4] = "Total bruto registrado: 195.300.000 tokens".into();
+        }
+        *lock_state() = Some(PanelState { hwnd, data });
+        let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32).unwrap();
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd, HWND::default(), 0, 0, width, height, SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let previous = SelectObject(dc, bmp);
+            paint(hwnd, dc);
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize);
+            for (pixel, rgba) in pixels.chunks_exact(4).zip(pixmap.data_mut().chunks_exact_mut(4)) {
+                rgba.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+        }
+        destroy();
+        pixmap.save_png(path).unwrap();
+    }
 }

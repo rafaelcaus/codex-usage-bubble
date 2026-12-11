@@ -37,10 +37,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY
+          $assets = @('target/release/claude-code-usage-bubble.exe', 'dist/Codex-Claude-Widget-Windows.zip')
+          $releaseJson = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,assets
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --title $env:RELEASE_TAG --generate-notes
+            gh release create $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY --title $env:RELEASE_TAG --generate-notes --verify-tag
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+            return
           }
-          gh release upload $env:RELEASE_TAG target/release/claude-code-usage-bubble.exe dist/Codex-Claude-Widget-Windows.zip --repo $env:GITHUB_REPOSITORY --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'Asset upload failed' }
+          $release = $releaseJson | ConvertFrom-Json
+          if ($release.isDraft) {
+            gh release upload $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Draft asset upload failed' }
+            gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false
+            if ($LASTEXITCODE -ne 0) { throw 'Draft publication failed' }
+          } else {
+            $missing = @($assets | Where-Object { [IO.Path]::GetFileName($_) -notin $release.assets.name })
+            if ($missing.Count -gt 0) {
+              gh release upload $env:RELEASE_TAG @missing --repo $env:GITHUB_REPOSITORY
+              if ($LASTEXITCODE -ne 0) { throw 'Missing asset upload failed' }
+            }
+          }

@@ -13,8 +13,83 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct Snapshot {
     pub day: Option<NaiveDate>,
     pub tokens: Option<u64>,
+    pub breakdown: Option<TokenBreakdown>,
     at: Option<Instant>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenBreakdown {
+    pub uncached_input: u64,
+    pub cached_input: u64,
+    pub output: u64,
+}
+
+impl TokenBreakdown {
+    pub fn without_cache(self) -> u64 {
+        self.uncached_input.saturating_add(self.output)
+    }
+
+    fn checked_sub(self, previous: Self) -> Option<Self> {
+        Some(Self {
+            uncached_input: self.uncached_input.checked_sub(previous.uncached_input)?,
+            cached_input: self.cached_input.checked_sub(previous.cached_input)?,
+            output: self.output.checked_sub(previous.output)?,
+        })
+    }
+
+    fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            uncached_input: self.uncached_input.checked_add(other.uncached_input)?,
+            cached_input: self.cached_input.checked_add(other.cached_input)?,
+            output: self.output.checked_add(other.output)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TokenUsage {
+    tokens: u64,
+    breakdown: Option<TokenBreakdown>,
+}
+
+impl Default for TokenUsage {
+    fn default() -> Self {
+        Self {
+            tokens: 0,
+            breakdown: Some(TokenBreakdown::default()),
+        }
+    }
+}
+
+impl TokenUsage {
+    fn from_record(usage: &serde_json::Value) -> Option<Self> {
+        let tokens = usage.get("total_tokens")?.as_u64()?;
+        let breakdown = (|| {
+            let input = usage.get("input_tokens")?.as_u64()?;
+            let cached_input = usage.get("cached_input_tokens")?.as_u64()?;
+            let output = usage.get("output_tokens")?.as_u64()?;
+            if input.checked_add(output)? != tokens {
+                return None;
+            }
+            Some(TokenBreakdown {
+                uncached_input: input.checked_sub(cached_input)?,
+                cached_input,
+                output,
+            })
+        })();
+        Some(Self { tokens, breakdown })
+    }
+
+    fn add(&mut self, other: Self) {
+        self.breakdown = self
+            .tokens
+            .checked_add(other.tokens)
+            .and_then(|_| self.breakdown.zip(other.breakdown))
+            .and_then(|(a, b)| a.checked_add(b));
+        self.tokens = self.tokens.saturating_add(other.tokens);
+    }
+}
+
 fn cell() -> &'static Mutex<Snapshot> {
     static CELL: OnceLock<Mutex<Snapshot>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(Snapshot::default()))
@@ -32,22 +107,45 @@ pub fn latest() -> Snapshot {
         s
     }
 }
-pub fn start() {
-    std::thread::spawn(|| {
+const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+
+fn next_sample_at(first_sample: Instant, now: Instant) -> Instant {
+    let elapsed = now.saturating_duration_since(first_sample);
+    let phase = Duration::new(
+        elapsed.as_secs() % SAMPLE_PERIOD.as_secs(),
+        elapsed.subsec_nanos(),
+    );
+    now + (SAMPLE_PERIOD - phase)
+}
+
+/// Keeps each reader on its own sampling phase, even after a slow scan.
+pub(crate) fn sample_on_schedule(first_sample: Instant, mut sample: impl FnMut()) {
+    let mut scheduled = first_sample;
+    loop {
+        std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
+        sample();
+        scheduled = next_sample_at(first_sample, Instant::now());
+    }
+}
+
+pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
         let root = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|p| p.join(".codex")));
         let mut counter = Counter::default();
-        loop {
+        sample_on_schedule(first_sample, || {
+            log::debug!("local token scan started for Codex");
             let day = Local::now().date_naive();
-            let tokens = root.as_ref().and_then(|p| counter.poll(p, day).ok());
+            let usage = root.as_ref().and_then(|p| counter.poll(p, day).ok());
             *cell().lock().expect("local usage snapshot poisoned") = Snapshot {
                 day: Some(day),
-                tokens,
+                tokens: usage.map(|usage| usage.tokens),
+                breakdown: usage.and_then(|usage| usage.breakdown),
                 at: Some(Instant::now()),
             };
-            std::thread::sleep(Duration::from_secs(5));
-        }
+            on_sample();
+        });
     });
 }
 
@@ -61,11 +159,23 @@ pub fn diagnose() -> std::io::Result<()> {
     for sample in 0..4 {
         let started = Instant::now();
         let day = Local::now().date_naive();
-        let tokens = counter.poll(&root, day)?;
+        let usage = counter.poll(&root, day)?;
+        let tokens = usage.tokens;
         println!(
             "day={day} local_tokens={tokens} scan_ms={}",
             started.elapsed().as_millis()
         );
+        if let Some(breakdown) = usage.breakdown {
+            println!(
+                "without_cache={} uncached_input={} output={} cached_input={}",
+                breakdown.without_cache(),
+                breakdown.uncached_input,
+                breakdown.output,
+                breakdown.cached_input
+            );
+        } else {
+            println!("token_breakdown=unavailable");
+        }
         if sample < 3 {
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -75,8 +185,8 @@ pub fn diagnose() -> std::io::Result<()> {
 
 #[derive(Default)]
 struct Accumulator {
-    high_water: Option<u64>,
-    sum: u64,
+    high_water: Option<TokenUsage>,
+    sum: TokenUsage,
     session_id: Option<String>,
     created_at: Option<i64>,
 }
@@ -105,25 +215,68 @@ impl Accumulator {
         if self.created_at.is_some_and(|created| ts < created) {
             return;
         }
-        let Some(total) = v
-            .pointer("/payload/info/total_token_usage/total_tokens")
-            .and_then(|n| n.as_u64())
+        let Some(info) = v.pointer("/payload/info") else {
+            return;
+        };
+        let Some(total) = info
+            .get("total_token_usage")
+            .and_then(TokenUsage::from_record)
         else {
             return;
         };
+        let last = info
+            .get("last_token_usage")
+            .and_then(TokenUsage::from_record);
         let delta = match self.high_water {
-            Some(previous) => total.saturating_sub(previous),
+            Some(previous) if total.tokens < previous.tokens => return,
+            Some(previous) if total.tokens == previous.tokens => {
+                if previous.breakdown.is_none() && total.breakdown.is_some() {
+                    self.high_water = Some(total);
+                }
+                return;
+            }
+            Some(previous) => {
+                let tokens = total.tokens - previous.tokens;
+                let breakdown = match (total.breakdown, previous.breakdown) {
+                    (Some(current), Some(previous)) => current.checked_sub(previous),
+                    // A fully described request can account for the entire delta.
+                    _ => last
+                        .filter(|last| last.tokens == tokens)
+                        .and_then(|last| last.breakdown),
+                };
+                TokenUsage { tokens, breakdown }
+            }
             // A partial/resumed log may start with lifetime history. Only
             // its last recorded request is attributable without a baseline.
-            None => v
-                .pointer("/payload/info/last_token_usage/total_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0)
-                .min(total),
+            None => match last {
+                Some(mut last) if last.tokens <= total.tokens => {
+                    if total
+                        .breakdown
+                        .zip(last.breakdown)
+                        .is_some_and(|(total, last)| total.checked_sub(last).is_none())
+                    {
+                        last.breakdown = None;
+                    }
+                    last
+                }
+                Some(_) => TokenUsage {
+                    tokens: total.tokens,
+                    breakdown: None,
+                },
+                None => TokenUsage {
+                    tokens: 0,
+                    breakdown: None,
+                },
+            },
         };
-        self.high_water = Some(self.high_water.unwrap_or(0).max(total));
-        if ts >= start && ts < end {
-            self.sum = self.sum.saturating_add(delta);
+        self.high_water = Some(total);
+        // A first positive total without an attributable request can hide
+        // activity in this window, even when the legacy gross delta is zero.
+        if ts >= start
+            && ts < end
+            && (delta.tokens > 0 || total.tokens > 0 && delta.breakdown.is_none())
+        {
+            self.sum.add(delta);
         }
     }
 }
@@ -174,7 +327,7 @@ struct Counter {
     files: HashMap<PathBuf, FileState>,
 }
 impl Counter {
-    fn poll(&mut self, root: &Path, day: NaiveDate) -> std::io::Result<u64> {
+    fn poll(&mut self, root: &Path, day: NaiveDate) -> std::io::Result<TokenUsage> {
         let midnight = |d: NaiveDate| {
             Local
                 .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
@@ -195,7 +348,7 @@ impl Counter {
             collect(&archived, &mut paths, 0)?;
         }
         self.files.retain(|path, _| paths.contains(path));
-        let mut sessions: HashMap<String, u64> = HashMap::new();
+        let mut sessions: HashMap<String, TokenUsage> = HashMap::new();
         for path in paths {
             let state = self.files.entry(path.clone()).or_default();
             state.scan(&path, start, end)?;
@@ -205,14 +358,25 @@ impl Counter {
                 .clone()
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             // Moving/copying an archived session must not count it twice.
+            let candidate = state.count.sum;
             sessions
                 .entry(key)
-                .and_modify(|sum| *sum = (*sum).max(state.count.sum))
-                .or_insert(state.count.sum);
+                .and_modify(|selected| {
+                    if candidate.tokens > selected.tokens {
+                        *selected = candidate;
+                    } else if candidate.tokens == selected.tokens
+                        && candidate.breakdown != selected.breakdown
+                    {
+                        selected.breakdown = None;
+                    }
+                })
+                .or_insert(candidate);
         }
-        Ok(sessions
-            .values()
-            .fold(0_u64, |sum, n| sum.saturating_add(*n)))
+        let mut sum = TokenUsage::default();
+        for usage in sessions.into_values() {
+            sum.add(usage);
+        }
+        Ok(sum)
     }
 }
 fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) -> std::io::Result<()> {
@@ -235,6 +399,22 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_scans_skip_missed_intervals_without_losing_their_phase() {
+        let codex = Instant::now();
+        let claude = codex + Duration::from_secs(2);
+        let after_slow_scan = codex + Duration::from_millis(16_750);
+        assert_eq!(
+            next_sample_at(codex, after_slow_scan),
+            codex + Duration::from_secs(20)
+        );
+        assert_eq!(
+            next_sample_at(claude, after_slow_scan),
+            codex + Duration::from_secs(17)
+        );
+        assert_eq!(next_sample_at(claude, claude), claude + SAMPLE_PERIOD);
+    }
     fn event(ts: i64, total: u64, last: u64) -> serde_json::Value {
         serde_json::json!({"timestamp":chrono::DateTime::from_timestamp(ts,0).unwrap().to_rfc3339(),
             "type":"event_msg","payload":{"type":"token_count","info":{
@@ -250,20 +430,120 @@ mod tests {
         a.ingest(&event(104, 1080, 30), 100, 200);
         a.ingest(&event(105, 1120, 20), 100, 200);
         a.ingest(&event(200, 1200, 80), 100, 200);
-        assert_eq!(a.sum, 120);
+        assert_eq!(a.sum.tokens, 120);
+        assert_eq!(a.sum.breakdown, None);
     }
     #[test]
     fn first_record_does_not_import_lifetime_and_fork_ignores_copied_history() {
         let mut a = Accumulator::default();
         a.ingest(&event(101, 10000, 10), 100, 200);
-        assert_eq!(a.sum, 10);
+        assert_eq!(a.sum.tokens, 10);
         let mut fork = Accumulator {
             created_at: Some(110),
             ..Default::default()
         };
         fork.ingest(&event(105, 10000, 900), 100, 200);
         fork.ingest(&event(111, 10020, 20), 100, 200);
-        assert_eq!(fork.sum, 20);
+        assert_eq!(fork.sum.tokens, 20);
+    }
+
+    fn described_event(ts: i64, sum: [u64; 3], last: [u64; 3]) -> serde_json::Value {
+        fn usage([uncached, cached, output]: [u64; 3]) -> serde_json::Value {
+            serde_json::json!({
+                "input_tokens": uncached + cached,
+                "cached_input_tokens": cached,
+                "output_tokens": output,
+                "total_tokens": uncached + cached + output
+            })
+        }
+        let mut value = event(ts, 0, 0);
+        value["payload"]["info"]["total_token_usage"] = usage(sum);
+        value["payload"]["info"]["last_token_usage"] = usage(last);
+        value
+    }
+
+    #[test]
+    fn splits_daily_deltas_without_counting_cache_twice() {
+        let mut count = Accumulator::default();
+        for event in [
+            described_event(99, [40, 50, 10], [40, 50, 10]),
+            described_event(101, [44, 62, 14], [4, 12, 4]),
+            described_event(102, [44, 62, 14], [4, 12, 4]),
+            described_event(103, [41, 55, 12], [1, 5, 2]),
+            described_event(104, [50, 72, 18], [6, 10, 4]),
+            described_event(200, [52, 87, 21], [2, 15, 3]),
+        ] {
+            count.ingest(&event, 100, 200);
+        }
+        let breakdown = count.sum.breakdown.unwrap();
+        assert_eq!(count.sum.tokens, 40);
+        assert_eq!(
+            breakdown,
+            TokenBreakdown {
+                uncached_input: 10,
+                cached_input: 22,
+                output: 8
+            }
+        );
+        assert_eq!(breakdown.without_cache(), 18);
+    }
+
+    #[test]
+    fn partial_log_counts_only_the_last_request_and_requires_a_complete_split() {
+        let mut count = Accumulator::default();
+        count.ingest(&described_event(101, [50, 900, 23], [4, 8, 3]), 100, 200);
+        assert_eq!(count.sum.tokens, 15);
+        assert_eq!(count.sum.breakdown.unwrap().without_cache(), 7);
+
+        let mut invalid = described_event(103, [60, 930, 24], [2, 5, 1]);
+        invalid["payload"]["info"]["total_token_usage"]["cached_input_tokens"] = 1_000.into();
+        count.ingest(&invalid, 100, 200);
+        assert_eq!(count.sum.tokens, 56);
+        assert_eq!(count.sum.breakdown, None);
+
+        let mut contradictory = Accumulator::default();
+        contradictory.ingest(&described_event(101, [4, 100, 7], [5, 8, 3]), 100, 200);
+        assert_eq!(contradictory.sum.tokens, 16);
+        assert_eq!(contradictory.sum.breakdown, None);
+    }
+
+    #[test]
+    fn first_positive_total_inside_window_without_a_valid_last_request_is_incomplete() {
+        for missing_or_invalid_last in [
+            serde_json::Value::Null,
+            serde_json::json!({"total_tokens": 0}),
+        ] {
+            let mut first = described_event(101, [4, 100, 7], [4, 100, 7]);
+            first["payload"]["info"]["last_token_usage"] = missing_or_invalid_last;
+            let mut count = Accumulator::default();
+            count.ingest(&first, 100, 200);
+            assert_eq!(count.sum.tokens, 0);
+            assert_eq!(count.sum.breakdown, None);
+
+            count.ingest(&described_event(102, [6, 115, 10], [2, 15, 3]), 100, 200);
+            assert_eq!(count.sum.tokens, 20);
+            assert_eq!(count.sum.breakdown, None);
+        }
+    }
+
+    #[test]
+    fn first_positive_total_before_window_is_only_a_baseline_without_a_last_request() {
+        let mut first = described_event(99, [4, 100, 7], [4, 100, 7]);
+        first["payload"]["info"]["last_token_usage"] = serde_json::Value::Null;
+        let mut count = Accumulator::default();
+        count.ingest(&first, 100, 200);
+        count.ingest(&described_event(102, [6, 115, 10], [2, 15, 3]), 100, 200);
+        assert_eq!(count.sum.tokens, 20);
+        assert_eq!(count.sum.breakdown.unwrap().without_cache(), 5);
+    }
+
+    #[test]
+    fn complete_last_request_can_account_for_a_delta_after_a_legacy_baseline() {
+        let mut count = Accumulator::default();
+        count.ingest(&event(99, 100, 100), 100, 200);
+        count.ingest(&described_event(101, [44, 62, 14], [4, 12, 4]), 100, 200);
+        assert_eq!(count.sum.tokens, 20);
+        assert_eq!(count.sum.breakdown.unwrap().without_cache(), 8);
     }
     #[test]
     fn counter_deduplicates_archives_and_invalidates_day_cache() {
@@ -288,17 +568,22 @@ mod tests {
         let log = format!(
             "{}\n{}\n{}\n{}\n",
             header,
-            event(start - 1, 100, 100),
-            event(start + 1, 130, 30),
-            event(next + 1, 140, 10)
+            described_event(start - 1, [40, 50, 10], [40, 50, 10]),
+            described_event(start + 1, [44, 72, 14], [4, 22, 4]),
+            described_event(next + 1, [48, 74, 18], [4, 2, 4])
         );
         let a = sessions.join("a.jsonl");
         let b = archives.join("b.jsonl");
         fs::write(&a, &log).unwrap();
         fs::write(&b, &log).unwrap();
         let mut counter = Counter::default();
-        assert_eq!(counter.poll(&root, day).unwrap(), 30);
-        assert_eq!(counter.poll(&root, day.succ_opt().unwrap()).unwrap(), 10);
+        let usage = counter.poll(&root, day).unwrap();
+        assert_eq!(usage.tokens, 30);
+        assert_eq!(usage.breakdown.unwrap().cached_input, 22);
+        assert_eq!(usage.breakdown.unwrap().without_cache(), 8);
+        let next_usage = counter.poll(&root, day.succ_opt().unwrap()).unwrap();
+        assert_eq!(next_usage.tokens, 10);
+        assert_eq!(next_usage.breakdown.unwrap().cached_input, 2);
         fs::remove_file(a).unwrap();
         fs::remove_file(b).unwrap();
         fs::remove_dir(sessions).unwrap();
@@ -317,17 +602,17 @@ mod tests {
         file.flush().unwrap();
         let mut state = FileState::default();
         state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum, 0);
+        assert_eq!(state.count.sum.tokens, 0);
         writeln!(file).unwrap();
         file.flush().unwrap();
         state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum, 20);
+        assert_eq!(state.count.sum.tokens, 20);
         state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum, 20);
+        assert_eq!(state.count.sum.tokens, 20);
         writeln!(file, "{}", event(102, 140, 20)).unwrap();
         file.flush().unwrap();
         state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum, 40);
+        assert_eq!(state.count.sum.tokens, 40);
         drop(file);
         fs::remove_file(path).unwrap();
     }

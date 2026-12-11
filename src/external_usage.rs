@@ -12,7 +12,7 @@ use windows::Win32::Security::Credentials::*;
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     #[default]
-    Auto,
+    #[serde(alias = "auto")]
     Subscription,
     ExternalApi,
 }
@@ -31,7 +31,7 @@ pub struct ApiConfig {
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
-            source: Source::Auto,
+            source: Source::Subscription,
             url: String::new(),
             used_pointer: String::new(),
             limit_pointer: String::new(),
@@ -95,11 +95,15 @@ fn target(id: ProviderId, c: &ApiConfig) -> String {
     let hash = Sha256::digest(c.url.as_bytes());
     format!("CodexClaudeWidget/External/{}/{:x}", id.slug(), hash)
 }
-pub fn save_key(id: ProviderId, c: &ApiConfig, key: &str) -> Result<(), String> {
-    validate_url(&c.url)?;
+pub fn validate_key(key: &str) -> Result<(), String> {
     if key.is_empty() || key.len() > 2560 || key.chars().any(char::is_whitespace) {
         return Err("Chave vazia, grande demais ou inválida.".into());
     }
+    Ok(())
+}
+pub fn save_key(id: ProviderId, c: &ApiConfig, key: &str) -> Result<(), String> {
+    validate_url(&c.url)?;
+    validate_key(key)?;
     let mut name = crate::os::to_utf16_nul(&target(id, c));
     let mut bytes = key.as_bytes().to_vec();
     let credential = CREDENTIALW {
@@ -170,87 +174,11 @@ pub fn latest(id: ProviderId) -> Reading {
 }
 pub fn configure(s: &crate::settings::Settings) {
     let flags = [
-        select_external(&s.codex_api, ProviderId::ChatGpt),
-        select_external(&s.claude_api, ProviderId::Claude),
+        s.codex_api.source == Source::ExternalApi,
+        s.claude_api.source == Source::ExternalApi,
     ];
     let mut state = cell().lock().unwrap_or_else(|e| e.into_inner());
     state.external = flags;
-}
-fn select_external(c: &ApiConfig, id: ProviderId) -> bool {
-    match c.source {
-        Source::ExternalApi => true,
-        Source::Subscription => false,
-        Source::Auto => {
-            if id == ProviderId::Claude {
-                let settings =
-                    crate::creds::local_fs::config_root().map(|p| p.join("settings.json"));
-                let value = settings
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                let base = std::env::var("ANTHROPIC_BASE_URL").ok().or_else(|| {
-                    value
-                        .as_ref()?
-                        .pointer("/env/ANTHROPIC_BASE_URL")?
-                        .as_str()
-                        .map(str::to_owned)
-                });
-                base.is_some_and(|u| {
-                    !u.trim().is_empty() && !official_origin(&u, "api.anthropic.com")
-                }) || [
-                    "CLAUDE_CODE_USE_BEDROCK",
-                    "CLAUDE_CODE_USE_VERTEX",
-                    "CLAUDE_CODE_USE_FOUNDRY",
-                    "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_AUTH_TOKEN",
-                ]
-                .iter()
-                .any(|k| {
-                    std::env::var(k).is_ok_and(|v| !v.is_empty())
-                        || value
-                            .as_ref()
-                            .and_then(|v| v.get("env"))
-                            .and_then(|v| v.get(*k))
-                            .and_then(Value::as_str)
-                            .is_some_and(|v| !v.is_empty())
-                })
-            } else {
-                let path = std::env::var_os("CODEX_HOME")
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| dirs::home_dir().map(|p| p.join(".codex")));
-                let text = path.and_then(|p| std::fs::read_to_string(p.join("config.toml")).ok());
-                let malformed = text.as_ref().is_some_and(|s| toml::from_str::<toml::Value>(s).is_err());
-                let value = text.and_then(|s| toml::from_str::<toml::Value>(&s).ok());
-                malformed || codex_custom(value.as_ref())
-                    || std::env::var("OPENAI_BASE_URL")
-                        .is_ok_and(|u| !u.is_empty() && !official_origin(&u, "api.openai.com"))
-            }
-        }
-    }
-}
-fn official_origin(url: &str, host: &str) -> bool {
-    url.strip_prefix("https://")
-        .and_then(|s| s.split('/').next())
-        .is_some_and(|h| h.eq_ignore_ascii_case(host))
-}
-fn codex_custom(v: Option<&toml::Value>) -> bool {
-    let Some(v) = v else { return false };
-    let profile = v
-        .get("profile")
-        .and_then(|v| v.as_str())
-        .and_then(|p| v.get("profiles")?.get(p));
-    let provider = profile
-        .and_then(|v| v.get("model_provider"))
-        .or_else(|| v.get("model_provider"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("openai");
-    if provider != "openai" {
-        return true;
-    }
-    v.get("model_providers")
-        .and_then(|v| v.get(provider))
-        .and_then(|v| v.get("base_url"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !official_origin(s, "api.openai.com"))
 }
 pub fn poll(
     http: &crate::net::Client,
@@ -260,7 +188,7 @@ pub fn poll(
     let i = index(id);
     cell().lock().unwrap_or_else(|e| e.into_inner()).readings[i] = Reading::default();
     if c.source != Source::ExternalApi {
-        return Err(Error::BadResponse("API/gateway detectado. Configure a consulta de consumo em Configurações > Contas e APIs.".into()));
+        return Err(Error::BadResponse("Selecione a fonte API em Contas.".into()));
     }
     validate(c).map_err(Error::BadResponse)?;
     let mut request = http
@@ -269,7 +197,7 @@ pub fn poll(
         .header("Accept", "application/json");
     if c.header != "none" {
         let k = key(id, c).ok_or_else(|| {
-            Error::BadResponse("Cadastre a chave desta URL em Contas e APIs.".into())
+            Error::BadResponse("Cadastre a chave desta URL em Contas.".into())
         })?;
         if k.contains(['\r', '\n']) {
             return Err(Error::BadResponse("Chave inválida.".into()));
@@ -399,11 +327,21 @@ mod tests {
         assert!(validate_url("https://clipoos.online/usage").is_ok());
     }
     #[test]
-    fn selected_profile_overrides_top_level_provider() {
-        let v: toml::Value = toml::from_str(
-            "profile='work'\nmodel_provider='openai'\n[profiles.work]\nmodel_provider='gateway'",
-        )
+    fn official_is_the_default_and_reads_legacy_automatic_settings() {
+        let legacy: ApiConfig = serde_json::from_value(serde_json::json!({
+            "source": "auto",
+            "url": "https://gateway.example/usage",
+        }))
         .unwrap();
-        assert!(codex_custom(Some(&v)));
+        assert_eq!(legacy.source, Source::Subscription);
+        assert_eq!(legacy.url, "https://gateway.example/usage");
+        assert_eq!(serde_json::to_value(legacy).unwrap()["source"], "subscription");
+
+        let external: ApiConfig = serde_json::from_value(serde_json::json!({
+            "source": "external_api",
+        }))
+        .unwrap();
+        assert_eq!(external.source, Source::ExternalApi);
+        assert_eq!(ApiConfig::default().source, Source::Subscription);
     }
 }

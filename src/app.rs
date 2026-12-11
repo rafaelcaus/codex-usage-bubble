@@ -46,7 +46,8 @@ const TIMER_POLL: usize = 1;
 const TIMER_COUNTDOWN: usize = 2;
 const TIMER_RESET_POLL: usize = 3;
 const TIMER_UPDATE_CHECK: usize = 4;
-const TIMER_LOCAL_USAGE: usize = 5;
+const WM_APP_LOCAL_TOKENS_UPDATED: u32 = 0x8005;
+const CLAUDE_SAMPLE_OFFSET: Duration = Duration::from_secs(2);
 
 const APP_MUTEX_NAME: &str = r"Global\ClaudeCodeUsageBubble";
 const STARTUP_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -140,19 +141,17 @@ struct ProviderUiState {
     secondary_text: String,
     /// Fork: "Falta para resetar: 6d 3h" (weekly window, precise).
     reset_text: String,
-    /// Completed seven-day account average, including its date range.
+    /// Gross seven-day account average, displayed only in the details.
     tokens_text: String,
+    token_breakdown: Vec<String>,
     /// Fork: daily budget "%/dia" from exact remaining time.
     budget_text: String,
     /// Fork: burn-rate projection line.
     pace_text: String,
-    /// Fork: tokens since local midnight.
+    /// Today's local uncached input plus output, for the tray and details.
     tokens_today_text: String,
-    /// Exact local token count, so every recorded increase is visible.
     today_micro: String,
-    /// Local date and explicit machine scope for the bubble.
     today_title: String,
-    average_micro: String,
     credits_title: String,
     credits_value: String,
     credits_count_text: String,
@@ -289,10 +288,18 @@ pub fn run(args: crate::AppArgs) {
     // Fork: account data worker (daily tokens via app-server). Independent
     // thread with its own 60s loop; the UI only reads its last snapshot.
     crate::appserver::start();
-    crate::local_usage::start();
-    unsafe {
-        SetTimer(msg_hwnd, TIMER_LOCAL_USAGE, 5_000, None);
-    }
+    let sample_start = Instant::now();
+    let usage_hwnd = SendHwnd::from_hwnd(msg_hwnd);
+    let on_usage_sample = move || unsafe {
+        let _ = PostMessageW(
+            usage_hwnd.to_hwnd(),
+            WM_APP_LOCAL_TOKENS_UPDATED,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    };
+    crate::local_usage::start(sample_start, on_usage_sample);
+    crate::claude_local_usage::start(sample_start + CLAUDE_SAMPLE_OFFSET, on_usage_sample);
     // Fork (Rafael): push the persisted focus-follow flag into the bubble
     // module so the 0.35s foreground check enforces it from the first tick.
     bubble::set_only_over_chatgpt(
@@ -403,7 +410,6 @@ fn spawn_bubble(kind: ProviderId, settings: &Settings, is_dark: bool) {
         weekly_resets_at: None,
         today_text: String::new(),
         today_title: String::new(),
-        average_text: String::new(),
         credits_title: String::new(),
         credits_text: String::new(),
         quota_label: "Cota".into(),
@@ -415,6 +421,10 @@ fn spawn_bubble(kind: ProviderId, settings: &Settings, is_dark: bool) {
     if hwnd != HWND::default() {
         if let Some(s) = lock_state().as_mut() {
             s.bubbles.insert(kind, SendHwnd::from_hwnd(hwnd));
+            s.snapshots.entry(kind).or_insert_with(|| ProviderUiState {
+                status_note: "…".into(),
+                ..ProviderUiState::default()
+            });
         }
     }
 }
@@ -432,6 +442,10 @@ unsafe extern "system" fn msg_wnd_proc(
         WM_APP_RESCHEDULE_UPDATES => { schedule_update_check_timer(hwnd); LRESULT(0) }
         WM_APP_USAGE_UPDATED => {
             propagate_to_ui();
+            LRESULT(0)
+        }
+        WM_APP_LOCAL_TOKENS_UPDATED => {
+            refresh_countdowns();
             LRESULT(0)
         }
         WM_APP_UPDATE_APPLIED => {
@@ -479,6 +493,7 @@ fn toggle_section(section: u16) {
         .map(|s| s.settings.visible_sections)
         .unwrap_or(31);
     bubble::set_visible_sections(mask);
+    refresh_countdowns();
 }
 fn toggle_compact_mode() {
     update_settings(|s| s.settings.compact_mode = !s.settings.compact_mode);
@@ -555,7 +570,7 @@ fn on_menu_command(id: u32, _owner_hwnd: HWND) {
 fn on_timer(hwnd: HWND, id: usize) {
     match id {
         TIMER_POLL | TIMER_RESET_POLL => spawn_poll_thread(),
-        TIMER_COUNTDOWN | TIMER_LOCAL_USAGE => refresh_countdowns(),
+        TIMER_COUNTDOWN => refresh_countdowns(),
         TIMER_UPDATE_CHECK => {
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
@@ -690,10 +705,21 @@ fn apply_results(
                     let entry = state.snapshots.entry(id).or_default();
                     entry.windows = UsageWindows::default();
                     entry.status_note = if crate::external_usage::is_external(id) {
-                        "Ver configurações da API".into()
+                        "Confira a fonte em Contas"
                     } else {
-                        "Verifique login e conexão".into()
-                    };
+                        match (&e, id) {
+                            (
+                                usage::Error::NoCredentials
+                                | usage::Error::Creds(crate::creds::Error::MissingField(_)),
+                                ProviderId::Claude,
+                            ) => "Login do Claude Code indisponível",
+                            (usage::Error::NoCredentials, ProviderId::ChatGpt) => {
+                                "Login do Codex indisponível"
+                            }
+                            _ => "Verifique login e conexão",
+                        }
+                    }
+                    .into();
                     entry.primary_text = "…".into();
                     entry.secondary_text = "…".into();
                 }
@@ -743,12 +769,15 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         .map(|w| i18n::format_window_remaining(w, strings))
         .unwrap_or_default();
     let cd = i18n::format_precise_countdown(first.and_then(|w| w.resets_at), strings);
-    entry.reset_text = if cd.is_empty() {
+    entry.reset_text = if displayed.is_empty() && !entry.status_note.is_empty() {
+        entry.status_note.clone()
+    } else if cd.is_empty() {
         format!("{}: -", strings.reset_prefix)
     } else {
         format!("{}: {}", strings.reset_prefix, cd)
     };
     entry.tokens_text.clear();
+    entry.token_breakdown.clear();
 
     // Daily budget: remaining % spread over the exact days left.
     entry.budget_text = match weekly
@@ -811,34 +840,18 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
             "Indisponível".into()
         };
         entry.tokens_today_text = entry.today_micro.clone();
-        entry.average_micro = "Não fornecida pela API".into();
-        entry.tokens_text = entry.average_micro.clone();
+        entry.tokens_text = "Média não fornecida pela API".into();
         entry.credits_title = "Resets da API:".into();
         entry.credits_value = "Não informado".into();
         entry.credits_count_text = entry.credits_value.clone();
         entry.credits_expiry_text.clear();
         entry.budget_text.clear();
         entry.pace_text.clear();
-        if !entry.status_note.is_empty() {
-            entry.reset_text = entry.status_note.clone();
-        }
         return;
     }
     if id == ProviderId::ChatGpt {
         let today = chrono::Local::now().date_naive();
-        let local = crate::local_usage::latest();
-        entry.today_title = format!("Hoje {} neste PC:", today.format("%d/%m"));
-        if let Some(n) = local.tokens {
-            entry.tokens_today_text = format!(
-                "Hoje neste PC: {} tokens",
-                crate::codex_tokens::format_tokens(n)
-            );
-            // Full integer: activity remains visible even below 0.1 million.
-            entry.today_micro = format!("{} tokens", crate::codex_tokens::format_tokens(n));
-        } else {
-            entry.today_micro = "Indisponível".into();
-            entry.tokens_today_text = "Hoje neste PC: leitura indisponível".into();
-        }
+        apply_local_token_usage(entry, crate::local_usage::latest());
         let credits = crate::reset_credits::latest();
         entry.credits_title = credits.title;
         entry.credits_value = credits.value;
@@ -848,27 +861,82 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         let from = today - chrono::Duration::days(7);
         let to = today - chrono::Duration::days(1);
         if let Some(n) = api.average_previous_week(today) {
-            entry.average_micro = format!("{} tokens/dia", crate::codex_tokens::format_tokens(n));
             entry.tokens_text = format!(
-                "Média da conta {}-{}: {}/dia",
+                "Média bruta da conta {}–{}: {} tokens/dia",
                 from.format("%d/%m"),
                 to.format("%d/%m"),
                 crate::codex_tokens::format_tokens(n)
             );
         } else {
-            entry.average_micro = "Indisponível".into();
-            entry.tokens_text = "Média da conta (7 dias): dados incompletos".into();
+            entry.tokens_text = "Média bruta da conta (7 dias): dados incompletos".into();
         }
     } else {
-        entry.today_micro.clear();
-        entry.today_title.clear();
-        entry.average_micro.clear();
         entry.credits_title.clear();
         entry.credits_value.clear();
         entry.credits_count_text.clear();
         entry.credits_expiry_text.clear();
-        entry.tokens_today_text = format!("{}: -", strings.tokens_today_prefix);
+        if id == ProviderId::Claude {
+            apply_claude_token_usage(entry, crate::claude_local_usage::latest().totals);
+        } else {
+            entry.today_micro.clear();
+            entry.today_title.clear();
+            entry.tokens_today_text = format!("{}: -", strings.tokens_today_prefix);
+        }
     };
+}
+
+fn set_daily_token_amount(entry: &mut ProviderUiState, amount: Option<u64>) {
+    entry.today_title = "Hoje sem cache:".into();
+    entry.today_micro = amount
+        .map(|count| format!("{} tokens", crate::codex_tokens::format_tokens(count)))
+        .unwrap_or_else(|| "Indisponível".into());
+    entry.tokens_today_text = format!("Hoje neste PC (sem cache): {}", entry.today_micro);
+}
+
+fn apply_local_token_usage(entry: &mut ProviderUiState, local: crate::local_usage::Snapshot) {
+    use crate::codex_tokens::format_tokens;
+
+    set_daily_token_amount(entry, local.breakdown.map(|usage| usage.without_cache()));
+    entry.token_breakdown = if let Some(usage) = local.breakdown {
+        [
+            ("Entrada sem cache", usage.uncached_input),
+            ("Entrada reutilizada do cache", usage.cached_input),
+            ("Saída", usage.output),
+        ]
+        .into_iter()
+        .map(|(label, count)| format!("{label}: {} tokens", format_tokens(count)))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(total) = local.tokens {
+        entry
+            .token_breakdown
+            .push(format!("Total bruto registrado: {} tokens", format_tokens(total)));
+    }
+}
+
+fn apply_claude_token_usage(
+    entry: &mut ProviderUiState,
+    usage: Option<crate::claude_local_usage::TokenUsage>,
+) {
+    use crate::codex_tokens::format_tokens;
+
+    set_daily_token_amount(entry, usage.map(|usage| usage.without_cache()));
+    entry.token_breakdown = usage
+        .map(|usage| {
+            [
+                ("Entrada sem cache", usage.input),
+                ("Gravação de cache", usage.cache_creation),
+                ("Entrada reutilizada do cache", usage.cache_read),
+                ("Saída", usage.output),
+                ("Total bruto registrado", usage.gross()),
+            ]
+            .into_iter()
+            .map(|(label, count)| format!("{label}: {} tokens", format_tokens(count)))
+            .collect()
+        })
+        .unwrap_or_default();
 }
 
 fn refresh_countdowns() {
@@ -928,7 +996,7 @@ fn propagate_to_ui() {
         );
         if let Some(e) = entry {
             log::info!(
-                "detail data: reset='{}' budget='{}' pace='{}' tokens='{}' today='{}' micro='{}'",
+                "detail data {kind:?}: reset='{}' budget='{}' pace='{}' tokens='{}' today='{}' micro='{}'",
                 e.reset_text,
                 e.budget_text,
                 e.pace_text,
@@ -947,7 +1015,6 @@ fn propagate_to_ui() {
             weekly_resets_at,
             entry.map(|s| s.today_micro.clone()).unwrap_or_default(),
             entry.map(|s| s.today_title.clone()).unwrap_or_default(),
-            entry.map(|s| s.average_micro.clone()).unwrap_or_default(),
             first_label,
             second_label,
             duration_secs,
@@ -990,7 +1057,12 @@ fn build_panel_data(model: ProviderId) -> PanelData {
         model,
         windows: provider_state.windows,
         reset_text: provider_state.reset_text,
-        tokens_text: provider_state.tokens_text,
+        tokens_text: panel_token_average(
+            model,
+            s.settings.visible_sections,
+            provider_state.tokens_text,
+        ),
+        token_breakdown: provider_state.token_breakdown,
         budget_text: provider_state.budget_text,
         pace_text: provider_state.pace_text,
         tokens_today_text: provider_state.tokens_today_text,
@@ -1006,7 +1078,12 @@ fn build_panel_data_from(snap: &UiSnapshot, model: ProviderId, p: &ProviderUiSta
         model,
         windows: p.windows,
         reset_text: p.reset_text.clone(),
-        tokens_text: p.tokens_text.clone(),
+        tokens_text: panel_token_average(
+            model,
+            snap.settings.visible_sections,
+            p.tokens_text.clone(),
+        ),
+        token_breakdown: p.token_breakdown.clone(),
         budget_text: p.budget_text.clone(),
         pace_text: p.pace_text.clone(),
         tokens_today_text: p.tokens_today_text.clone(),
@@ -1017,6 +1094,13 @@ fn build_panel_data_from(snap: &UiSnapshot, model: ProviderId, p: &ProviderUiSta
     }
 }
 
+fn panel_token_average(model: ProviderId, visible_sections: u8, text: String) -> String {
+    if model == ProviderId::ChatGpt && visible_sections & (1 << 3) == 0 {
+        return String::new();
+    }
+    text
+}
+
 fn placeholder_panel(model: ProviderId) -> PanelData {
     let strings = i18n::I18n::load().strings().clone();
     PanelData {
@@ -1024,6 +1108,7 @@ fn placeholder_panel(model: ProviderId) -> PanelData {
         windows: UsageWindows::default(),
         reset_text: String::new(),
         tokens_text: String::new(),
+        token_breakdown: Vec::new(),
         budget_text: String::new(),
         pace_text: String::new(),
         tokens_today_text: String::new(),
@@ -1409,8 +1494,8 @@ fn build_advanced_menu(snap: &ContextMenuSnapshot, startup_enabled: bool) -> Opt
     for (bit, label) in [
         "Quando renova",
         "Segundo limite (se disponível)",
-        "Uso de hoje em tokens (Codex)",
-        "Média de 7 dias (Codex)",
+        "Uso de hoje sem cache",
+        "Média bruta de 7 dias nos detalhes (Codex)",
         "Resets disponíveis (Codex)",
     ]
     .iter()
@@ -2430,5 +2515,76 @@ mod update_timer_dispatch_tests {
             // DestroyWindow posts quit; do not leak that message to another native test.
             let _=PeekMessageW(&mut msg,HWND::default(),WM_QUIT,WM_QUIT,PM_REMOVE);
         }
+    }
+}
+#[cfg(test)]
+mod local_token_display_tests {
+    use super::*;
+
+    #[test]
+    fn claude_card_counts_fresh_input_cache_writes_and_output() {
+        let mut entry = ProviderUiState::default();
+        apply_claude_token_usage(
+            &mut entry,
+            Some(crate::claude_local_usage::TokenUsage {
+                input: 1_000,
+                cache_creation: 4_000,
+                cache_read: 95_000,
+                output: 500,
+            }),
+        );
+        assert_eq!(entry.today_micro, "5.500 tokens");
+        assert_eq!(
+            entry.token_breakdown,
+            [
+                "Entrada sem cache: 1.000 tokens",
+                "Gravação de cache: 4.000 tokens",
+                "Entrada reutilizada do cache: 95.000 tokens",
+                "Saída: 500 tokens",
+                "Total bruto registrado: 100.500 tokens",
+            ]
+        );
+
+        apply_claude_token_usage(&mut entry, None);
+        assert_eq!(entry.today_micro, "Indisponível");
+        assert!(entry.token_breakdown.is_empty());
+    }
+
+    #[test]
+    fn card_excludes_cache_and_details_show_the_full_composition() {
+        let mut entry = ProviderUiState::default();
+        let mut local = crate::local_usage::Snapshot::default();
+        local.tokens = Some(1_000_000);
+        local.breakdown = Some(crate::local_usage::TokenBreakdown {
+            uncached_input: 12_000,
+            cached_input: 985_000,
+            output: 3_000,
+        });
+
+        apply_local_token_usage(&mut entry, local.clone());
+
+        assert_eq!(entry.today_micro, "15.000 tokens");
+        assert_eq!(
+            entry.tokens_today_text,
+            "Hoje neste PC (sem cache): 15.000 tokens"
+        );
+        assert_eq!(
+            entry.token_breakdown,
+            [
+                "Entrada sem cache: 12.000 tokens",
+                "Entrada reutilizada do cache: 985.000 tokens",
+                "Saída: 3.000 tokens",
+                "Total bruto registrado: 1.000.000 tokens",
+            ]
+        );
+
+        local.breakdown = None;
+        apply_local_token_usage(&mut entry, local);
+
+        assert_eq!(entry.today_micro, "Indisponível");
+        assert_eq!(
+            entry.token_breakdown,
+            ["Total bruto registrado: 1.000.000 tokens"]
+        );
     }
 }

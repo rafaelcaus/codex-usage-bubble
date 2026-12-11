@@ -85,7 +85,6 @@ pub struct BubbleConfig {
     pub weekly_resets_at: Option<SystemTime>,
     pub today_text: String,
     pub today_title: String,
-    pub average_text: String,
     pub credits_title: String,
     pub credits_text: String,
     pub quota_label: String,
@@ -98,8 +97,8 @@ pub struct BubbleConfig {
 /// Fork (Rafael): minimal vertical card — ring + ONE countdown caption.
 /// Height is computed from the exact same content math as the layout below
 /// (in logical units), so the window always fits its content at any DPI.
-fn bubble_height_logical(width_logical: i32, dual: bool, credits: bool, compact: bool) -> i32 {
-    bubble_content_height_logical(width_logical, dual, credits, compact) + 2 * SHADOW_MARGIN_LOGICAL
+fn bubble_height_logical(width_logical: i32, dual: bool, model: ProviderId, compact: bool) -> i32 {
+    bubble_content_height_logical(width_logical, dual, model, compact) + 2 * SHADOW_MARGIN_LOGICAL
 }
 
 static VISIBLE_SECTIONS: AtomicU8 = AtomicU8::new(31);
@@ -116,24 +115,24 @@ pub fn set_visible_sections(mask: u8) {
 fn bubble_content_height_logical(
     width_logical: i32,
     dual: bool,
-    credits: bool,
+    model: ProviderId,
     compact: bool,
 ) -> i32 {
     content_height(
         width_logical,
         dual,
-        credits,
+        model,
         compact,
         VISIBLE_SECTIONS.load(Ordering::Relaxed),
     )
 }
-fn content_height(width_logical: i32, dual: bool, credits: bool, compact: bool, mask: u8) -> i32 {
+fn content_height(width_logical: i32, dual: bool, model: ProviderId, compact: bool, mask: u8) -> i32 {
     let pad = width_logical * 6 / 100;
     let ring = width_logical - 2 * pad;
     let big = (ring * 24 / 100).max(4);
     let small = ((big * 40) / 100).max(3);
     let g1 = (ring * 8 / 100).max(2);
-    // Renewal, optional second quota, local activity and account average.
+    // Renewal, optional second quota, local activity and resets.
     let th = small + 2;
     let vh = small + 5;
     let header = (width_logical * 14 / 100).max(12) + 4;
@@ -142,9 +141,8 @@ fn content_height(width_logical: i32, dual: bool, credits: bool, compact: bool, 
     }
     let rows = i32::from(mask & 1 != 0)
         + i32::from(dual && mask & 2 != 0)
-        + i32::from(credits && mask & 4 != 0)
-        + i32::from(credits && mask & 8 != 0)
-        + i32::from(credits && mask & 16 != 0);
+        + i32::from(ProviderId::LIVE_USAGE.contains(&model) && mask & 4 != 0)
+        + i32::from(model == ProviderId::ChatGpt && mask & 16 != 0);
     header + pad + ring + g1 + rows * (th + 2 + vh + 4) + pad + 4 + 22
 }
 
@@ -223,7 +221,7 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
         bubble_height_logical(
             initial_size_logical,
             config.weekly_pct.is_some(),
-            config.model == ProviderId::ChatGpt,
+            config.model,
             config.compact,
         ),
         dpi_for_create,
@@ -296,7 +294,6 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
             weekly_resets_at: config.weekly_resets_at,
             today_text: config.today_text,
             today_title: config.today_title,
-            average_text: config.average_text,
             credits_title: config.credits_title,
             credits_text: config.credits_text,
             quota_label: config.quota_label,
@@ -390,13 +387,13 @@ pub fn set_compact(hwnd: HWND, compact: bool) {
             b.size_logical,
             b.dpi,
             b.weekly_pct.is_some(),
-            b.model == ProviderId::ChatGpt,
+            b.model,
         )
     };
-    let (width, dpi, dual, credits) = geometry;
+    let (width, dpi, dual, model) = geometry;
     unsafe {
         let w = scale_to_dpi(width + 2 * SHADOW_MARGIN_LOGICAL, dpi);
-        let h = scale_to_dpi(bubble_height_logical(width, dual, credits, compact), dpi);
+        let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact), dpi);
         let _ = SetWindowPos(
             hwnd,
             HWND::default(),
@@ -434,7 +431,7 @@ pub fn is_toggle_point(hwnd: HWND, point: POINT) -> bool {
         b.dpi,
         HDC::default(),
         b.weekly_pct.is_some(),
-        b.model == ProviderId::ChatGpt,
+        b.model,
         b.compact,
     );
     toggle_hit(&layout, point)
@@ -494,7 +491,6 @@ pub fn update_data(
     weekly_resets_at: Option<SystemTime>,
     today_text: String,
     today_title: String,
-    average_text: String,
     quota_label: String,
     secondary_label: String,
     quota_duration_secs: Option<u64>,
@@ -515,28 +511,19 @@ pub fn update_data(
         b.weekly_resets_at = weekly_resets_at;
         b.today_text = today_text;
         b.today_title = today_title;
-        b.average_text = average_text;
         b.credits_title = credits_title;
         b.credits_text = credits_text;
         b.quota_label = quota_label;
         b.secondary_label = secondary_label;
         b.quota_duration_secs = quota_duration_secs;
-        changed.then_some((b.size_logical, b.dpi, b.weekly_pct.is_some()))
+        changed.then_some((b.size_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact))
     };
-    if let Some((width, dpi, dual)) = resize {
+    if let Some((width, dpi, dual, model, compact)) = resize {
         unsafe {
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
             let w = scale_to_dpi(width + 2 * SHADOW_MARGIN_LOGICAL, dpi);
-            let h = scale_to_dpi(
-                bubble_height_logical(
-                    width,
-                    dual,
-                    model(hwnd) == Some(ProviderId::ChatGpt),
-                    is_compact(hwnd),
-                ),
-                dpi,
-            );
+            let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact), dpi);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -686,7 +673,6 @@ struct BubbleState {
     weekly_resets_at: Option<SystemTime>,
     today_text: String,
     today_title: String,
-    average_text: String,
     credits_title: String,
     credits_text: String,
     quota_label: String,
@@ -942,7 +928,7 @@ fn resize_step(hwnd: HWND, delta: i32) {
 }
 
 pub fn set_size_logical(hwnd: HWND, size_logical: i32) {
-    let (new_logical, dpi, dual) = {
+    let (new_logical, dpi, dual, provider, compact) = {
         let mut bubbles = lock_bubbles();
         let Some(b) = bubbles.get_mut(&(hwnd.0 as isize)) else {
             return;
@@ -952,18 +938,10 @@ pub fn set_size_logical(hwnd: HWND, size_logical: i32) {
             return;
         }
         b.size_logical = new_logical;
-        (new_logical, b.dpi, b.weekly_pct.is_some())
+        (new_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact)
     };
     let width_px = scale_to_dpi(new_logical, dpi) + 2 * scale_to_dpi(SHADOW_MARGIN_LOGICAL, dpi);
-    let height_px = scale_to_dpi(
-        bubble_height_logical(
-            new_logical,
-            dual,
-            model(hwnd) == Some(ProviderId::ChatGpt),
-            is_compact(hwnd),
-        ),
-        dpi,
-    );
+    let height_px = scale_to_dpi(bubble_height_logical(new_logical, dual, provider, compact), dpi);
     let mut r = RECT::default();
     unsafe {
         let _ = GetWindowRect(hwnd, &mut r);
@@ -1714,8 +1692,6 @@ struct BubbleLayout {
     secondary_value_rect: RECT,
     today_title_rect: RECT,
     today_value_rect: RECT,
-    average_title_rect: RECT,
-    average_value_rect: RECT,
     credits_title_rect: RECT,
     credits_value_rect: RECT,
     toggle_rect: RECT,
@@ -1730,7 +1706,7 @@ fn compute_bubble_layout(
     dpi: u32,
     mem_dc: HDC,
     dual: bool,
-    credits: bool,
+    model: ProviderId,
     compact: bool,
 ) -> BubbleLayout {
     layout_with_sections(
@@ -1738,7 +1714,7 @@ fn compute_bubble_layout(
         dpi,
         mem_dc,
         dual,
-        credits,
+        model,
         compact,
         VISIBLE_SECTIONS.load(Ordering::Relaxed),
     )
@@ -1748,7 +1724,7 @@ fn layout_with_sections(
     dpi: u32,
     mem_dc: HDC,
     dual: bool,
-    credits: bool,
+    model: ProviderId,
     compact: bool,
     mask: u8,
 ) -> BubbleLayout {
@@ -1756,7 +1732,7 @@ fn layout_with_sections(
     // around so the soft drop shadow never clips at the window edge.
     let width_px = scale_to_dpi(size_logical, dpi);
     let height_px = scale_to_dpi(
-        content_height(size_logical, dual, credits, compact, mask),
+        content_height(size_logical, dual, model, compact, mask),
         dpi,
     );
     let margin_px = scale_to_dpi(SHADOW_MARGIN_LOGICAL, dpi);
@@ -1802,105 +1778,40 @@ fn layout_with_sections(
         bottom: ring_text_top + ring_text_h,
     };
 
-    // Single countdown caption below the ring (nothing else).
-    // Two title+value pairs under the ring: reset countdown, today usage.
-    // Titles use the small font; values use main+3 bold with shrink-to-fit.
+    // Optional title/value pairs below the ring use shrink-to-fit fonts.
     let title_h = small_font_px + scale_to_dpi(2, dpi);
     let value_h = main_font_px + scale_to_dpi(5, dpi);
     let ring_gap = (ring_d * 8 / 100).max(2);
     let pair_gap = scale_to_dpi(4, dpi);
     let line_gap = scale_to_dpi(2, dpi);
-    let mut ty = oy + pad + ring_d + ring_gap;
-    let mut reset_title_rect = RECT {
+    let row = RECT {
         left: ox + pad,
-        top: ty,
         right: ox + width_px - pad,
-        bottom: ty + title_h,
+        ..RECT::default()
     };
-    ty += title_h + line_gap;
-    let mut countdown_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + value_h,
-    };
-    ty += value_h + pair_gap;
-    let mut secondary_title_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + title_h,
-    };
-    let mut secondary_value_rect = RECT {
-        left: ox + pad,
-        top: ty + title_h + line_gap,
-        right: ox + width_px - pad,
-        bottom: ty + title_h + line_gap + value_h,
-    };
-    if dual {
-        ty += title_h + line_gap + value_h + pair_gap;
-    }
-    let mut today_title_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + title_h,
-    };
-    ty += title_h + line_gap;
-    let mut today_value_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + value_h,
-    };
-    ty += value_h + pair_gap;
-    let mut average_title_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + title_h,
-    };
-    ty += title_h + line_gap;
-    let mut average_value_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + value_h,
-    };
-    ty += value_h + pair_gap;
-    let mut credits_title_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + title_h,
-    };
-    ty += title_h + line_gap;
-    let mut credits_value_rect = RECT {
-        left: ox + pad,
-        top: ty,
-        right: ox + width_px - pad,
-        bottom: ty + value_h,
-    };
+    let mut reset_title_rect = row;
+    let mut countdown_rect = row;
+    let mut today_title_rect = row;
+    let mut today_value_rect = row;
+    let mut secondary_title_rect = row;
+    let mut secondary_value_rect = row;
+    let mut credits_title_rect = row;
+    let mut credits_value_rect = row;
     let mut packed_y = oy + pad + ring_d + ring_gap;
     for (visible, title, value) in [
         (mask & 1 != 0, &mut reset_title_rect, &mut countdown_rect),
+        (
+            ProviderId::LIVE_USAGE.contains(&model) && mask & 4 != 0,
+            &mut today_title_rect,
+            &mut today_value_rect,
+        ),
         (
             dual && mask & 2 != 0,
             &mut secondary_title_rect,
             &mut secondary_value_rect,
         ),
         (
-            credits && mask & 4 != 0,
-            &mut today_title_rect,
-            &mut today_value_rect,
-        ),
-        (
-            credits && mask & 8 != 0,
-            &mut average_title_rect,
-            &mut average_value_rect,
-        ),
-        (
-            credits && mask & 16 != 0,
+            model == ProviderId::ChatGpt && mask & 16 != 0,
             &mut credits_title_rect,
             &mut credits_value_rect,
         ),
@@ -1954,8 +1865,6 @@ fn layout_with_sections(
         secondary_value_rect,
         today_title_rect,
         today_value_rect,
-        average_title_rect,
-        average_value_rect,
         credits_title_rect,
         credits_value_rect,
         toggle_rect,
@@ -2311,7 +2220,6 @@ struct PaintInputs {
     weekly_resets_at: Option<SystemTime>,
     today_text: String,
     today_title: String,
-    average_text: String,
     credits_title: String,
     credits_text: String,
     quota_label: String,
@@ -2341,7 +2249,6 @@ fn render(hwnd: HWND) {
                 weekly_resets_at: b.weekly_resets_at,
                 today_text: b.today_text.clone(),
                 today_title: b.today_title.clone(),
-                average_text: b.average_text.clone(),
                 credits_title: b.credits_title.clone(),
                 credits_text: b.credits_text.clone(),
                 quota_label: b.quota_label.clone(),
@@ -2371,7 +2278,7 @@ fn render(hwnd: HWND) {
             dpi,
             mem_dc,
             inputs.weekly_pct.is_some(),
-            inputs.model == ProviderId::ChatGpt,
+            inputs.model,
             inputs.compact,
         );
 
@@ -2622,6 +2529,22 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 &layout.countdown_rect,
                 &inputs.session_text,
             );
+            draw_title_line(
+                hdc,
+                &font_name,
+                small_font,
+                muted_color,
+                &layout.today_title_rect,
+                &inputs.today_title,
+            );
+            draw_value_line(
+                hdc,
+                &font_name,
+                layout.main_font_px + 3,
+                COLORREF(0x00FFFFFF),
+                &layout.today_value_rect,
+                &inputs.today_text,
+            );
             if let Some(used) = inputs.weekly_pct {
                 draw_title_line(
                     hdc,
@@ -2649,40 +2572,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                     &renewal,
                 );
             }
-            // Local daily tokens and the completed-day account average.
-            draw_title_line(
-                hdc,
-                &font_name,
-                small_font,
-                muted_color,
-                &layout.today_title_rect,
-                &inputs.today_title,
-            );
-            draw_value_line(
-                hdc,
-                &font_name,
-                layout.main_font_px + 3,
-                COLORREF(0x00FFFFFF),
-                &layout.today_value_rect,
-                &inputs.today_text,
-            );
             if inputs.model == ProviderId::ChatGpt {
-                draw_title_line(
-                    hdc,
-                    &font_name,
-                    small_font,
-                    muted_color,
-                    &layout.average_title_rect,
-                    "Média 7d da conta:",
-                );
-                draw_value_line(
-                    hdc,
-                    &font_name,
-                    layout.main_font_px + 3,
-                    COLORREF(0x00FFFFFF),
-                    &layout.average_value_rect,
-                    &inputs.average_text,
-                );
                 draw_title_line(
                     hdc,
                     &font_name,
@@ -2820,7 +2710,6 @@ mod metric_layout_tests {
                 weekly_resets_at: None,
                 today_text: String::new(),
                 today_title: String::new(),
-                average_text: String::new(),
                 credits_title: String::new(),
                 credits_text: String::new(),
                 quota_label: "7d".into(),
@@ -2840,7 +2729,7 @@ mod metric_layout_tests {
                 b.dpi,
                 HDC::default(),
                 false,
-                true,
+                b.model,
                 b.compact,
             );
             if button {
@@ -2915,8 +2804,10 @@ mod metric_layout_tests {
     fn compact_has_only_ring_and_button_geometry_at_all_dpis() {
         for width in [50, 80, 120, 240] {
             for dpi in [96, 120, 144, 192] {
-                let compact = compute_bubble_layout(width, dpi, HDC::default(), true, true, true);
-                let expanded = compute_bubble_layout(width, dpi, HDC::default(), true, true, false);
+                let compact =
+                    compute_bubble_layout(width, dpi, HDC::default(), true, ProviderId::ChatGpt, true);
+                let expanded =
+                    compute_bubble_layout(width, dpi, HDC::default(), true, ProviderId::ChatGpt, false);
                 assert!(compact.canvas_h < expanded.canvas_h);
                 assert_eq!(compact.ring_cy, expanded.ring_cy);
                 assert!(compact.toggle_rect.top as f32 > compact.ring_cy + compact.ring_radius);
@@ -2951,32 +2842,46 @@ mod metric_layout_tests {
         for mask in 0..32 {
             for width in [50, 130, 240] {
                 for dpi in [96, 144, 192] {
-                    let l =
-                        layout_with_sections(width, dpi, HDC::default(), true, true, false, mask);
-                    let pairs = [
-                        (&l.reset_title_rect, &l.countdown_rect),
-                        (&l.secondary_title_rect, &l.secondary_value_rect),
-                        (&l.today_title_rect, &l.today_value_rect),
-                        (&l.average_title_rect, &l.average_value_rect),
-                        (&l.credits_title_rect, &l.credits_value_rect),
-                    ];
-                    let mut previous = 0;
-                    for (i, (title, value)) in pairs.iter().enumerate() {
-                        if mask & (1 << i) != 0 {
-                            assert!(title.top > previous);
-                            assert!(value.top >= title.bottom);
-                            previous = value.bottom;
-                        } else {
-                            assert_eq!(title.bottom, 0);
-                            assert_eq!(value.bottom, 0);
+                    for model in ProviderId::ALL {
+                        let l = layout_with_sections(
+                            width, dpi, HDC::default(), true, model, false, mask,
+                        );
+                        let pairs = [
+                            (mask & 1 != 0, &l.reset_title_rect, &l.countdown_rect),
+                            (
+                                mask & 4 != 0 && model != ProviderId::OpenCodeGo,
+                                &l.today_title_rect,
+                                &l.today_value_rect,
+                            ),
+                            (mask & 2 != 0, &l.secondary_title_rect, &l.secondary_value_rect),
+                            (
+                                mask & 16 != 0 && model == ProviderId::ChatGpt,
+                                &l.credits_title_rect,
+                                &l.credits_value_rect,
+                            ),
+                        ];
+                        let mut previous = 0;
+                        for (visible, title, value) in pairs {
+                            if visible {
+                                assert!(title.top > previous);
+                                assert!(value.top >= title.bottom);
+                                previous = value.bottom;
+                            } else {
+                                assert_eq!(title.bottom, 0);
+                                assert_eq!(value.bottom, 0);
+                            }
                         }
+                        assert!(l.toggle_rect.top > previous);
+                        assert_eq!(
+                            content_height(width, true, model, false, mask),
+                            content_height(width, true, model, false, mask & !8),
+                        );
+                        assert!(
+                            l.toggle_rect.bottom <= l.canvas_h - l.shadow_margin,
+                            "mask={mask} width={width} dpi={dpi} model={model:?}"
+                        );
+                        assert!(l.provider_rect.bottom < l.resta_label_rect.top);
                     }
-                    assert!(l.toggle_rect.top > previous);
-                    assert!(
-                        l.toggle_rect.bottom <= l.canvas_h - l.shadow_margin,
-                        "mask={mask} width={width} dpi={dpi}"
-                    );
-                    assert!(l.provider_rect.bottom < l.resta_label_rect.top);
                 }
             }
         }
@@ -2988,22 +2893,41 @@ mod metric_layout_tests {
         assert!(gesture_is_drag(Some((100, 100)), (100, 90)));
     }
     #[test]
-    fn three_metric_pairs_fit_at_supported_sizes_and_dpis() {
+    fn metrics_fit_at_supported_sizes_and_dpis() {
         for width in [50, 80, 120, 180, 240] {
             for dpi in [96, 120, 144, 192] {
                 for dual in [false, true] {
-                    let layout =
-                        compute_bubble_layout(width, dpi, HDC::default(), dual, true, false);
-                    assert!(layout.today_value_rect.bottom < layout.average_title_rect.top);
+                    let layout = compute_bubble_layout(
+                        width, dpi, HDC::default(), dual, ProviderId::ChatGpt, false,
+                    );
+                    assert!(layout.today_value_rect.bottom < layout.credits_title_rect.top);
                     assert!(
                         layout.toggle_rect.bottom <= layout.canvas_h - layout.shadow_margin,
                         "width={width} dpi={dpi}"
                     );
                     if dual {
-                        assert!(layout.secondary_value_rect.bottom < layout.today_title_rect.top);
+                        assert!(layout.today_value_rect.bottom < layout.secondary_title_rect.top);
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shared_rows_align_when_only_claude_reports_a_second_quota() {
+        for dpi in [96, 120, 144, 192] {
+            let codex = layout_with_sections(
+                160, dpi, HDC::default(), false, ProviderId::ChatGpt, false, 31,
+            );
+            let claude = layout_with_sections(
+                160, dpi, HDC::default(), true, ProviderId::Claude, false, 31,
+            );
+            assert_eq!(codex.reset_title_rect.top, claude.reset_title_rect.top);
+            assert_eq!(codex.countdown_rect.top, claude.countdown_rect.top);
+            assert_eq!(codex.today_title_rect.top, claude.today_title_rect.top);
+            assert_eq!(codex.today_value_rect.top, claude.today_value_rect.top);
+            assert!(claude.today_value_rect.bottom < claude.secondary_title_rect.top);
+            assert!(codex.today_value_rect.bottom < codex.credits_title_rect.top);
         }
     }
 
@@ -3020,14 +2944,14 @@ mod metric_layout_tests {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(31);
-            let layout = layout_with_sections(120, 144, dc, dual, true, compact, mask);
+            let model = if std::env::var("CODEX_WIDGET_PREVIEW_PROVIDER").as_deref() == Ok("claude") {
+                ProviderId::Claude
+            } else {
+                ProviderId::ChatGpt
+            };
+            let layout = layout_with_sections(120, 144, dc, dual, model, compact, mask);
             let inputs = PaintInputs {
-                model: if std::env::var("CODEX_WIDGET_PREVIEW_PROVIDER").as_deref() == Ok("claude")
-                {
-                    ProviderId::Claude
-                } else {
-                    ProviderId::ChatGpt
-                },
+                model,
                 session_pct: Some(64.0),
                 session_text: if dual {
                     "2 horas e 30 minutos"
@@ -3039,9 +2963,13 @@ mod metric_layout_tests {
                 weekly_pct: if dual { Some(20.0) } else { None },
                 weekly_text: "6 dias e 2 horas".into(),
                 weekly_resets_at: None,
-                today_text: "12.345.678 tokens".into(),
-                today_title: "Hoje 01/11 neste PC:".into(),
-                average_text: "23.456.789 tokens/dia".into(),
+                today_text: if model == ProviderId::Claude {
+                    "5.300.000 tokens"
+                } else {
+                    "12.345.678 tokens"
+                }
+                .into(),
+                today_title: "Hoje sem cache:".into(),
                 credits_title: "Resets: 2 disponíveis".into(),
                 credits_text: "Vence 04/11 18:00".into(),
                 quota_label: if dual { "5h" } else { "7d" }.into(),
