@@ -687,7 +687,7 @@ fn apply_results(
                     // Fork: feed the burn-rate sampler (Codex weekly only).
                     if id == ProviderId::ChatGpt && !crate::external_usage::is_external(id) {
                         if let Some(weekly) = entry.windows.weekly() {
-                            crate::samples::record(weekly.utilization);
+                            crate::samples::record(weekly.utilization, weekly.resets_at);
                             crate::history::weekly(weekly.utilization, weekly.resets_at);
                         }
                     }
@@ -781,6 +781,12 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.windows = UsageWindows::default();
         entry.status_note = "Claude Desktop indisponível".into();
     }
+    let now = SystemTime::now();
+    for window in [&mut entry.windows.primary, &mut entry.windows.secondary] {
+        if window.resets_at.is_some_and(|end| end <= now) {
+            *window = Default::default();
+        }
+    }
     let desktop_weekly_observed_at = desktop
         .filter(|windows| windows.weekly().is_some())
         .and_then(|_| crate::usage::claude_desktop::weekly_observed_at());
@@ -832,37 +838,12 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         _ => format!("{}: -", strings.budget_prefix),
     };
 
-    // Burn-rate projection from recent samples.
-    let remaining = (100.0 - weekly.map(|w| w.utilization).unwrap_or(100.0)).clamp(0.0, 100.0);
-    entry.pace_text = match crate::samples::project(remaining) {
-        crate::samples::Pace::Collecting => {
-            format!("{}: coletando dados...", strings.pace_prefix)
-        }
-        crate::samples::Pace::Idle => format!("{}: sem consumo recente", strings.pace_prefix),
-        crate::samples::Pace::Live {
-            per_hour,
-            hours_left,
-        } => {
-            let when = if hours_left >= 48.0 {
-                format!("~{}d {}h", hours_left as u64 / 24, hours_left as u64 % 24)
-            } else {
-                format!("~{}h", hours_left.round() as u64)
-            };
-            format!(
-                "{}: ~{}%/h · cota acaba em {}",
-                strings.pace_prefix,
-                crate::samples::fmt_1(per_hour),
-                when
-            )
-        }
-    };
-
+    entry.pace_text = weekly
+        .filter(|_| id == ProviderId::ChatGpt && !external)
+        .map(|window| crate::samples::projection_text(window, now, &strings.pace_prefix))
+        .unwrap_or_default();
     if weekly.is_none() {
         entry.budget_text.clear();
-        entry.pace_text.clear();
-    }
-    if id != ProviderId::ChatGpt {
-        entry.pace_text.clear();
     }
     if crate::external_usage::is_external(id) {
         let api = crate::external_usage::latest(id);
@@ -894,6 +875,12 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.credits_count_text = credits.count_text;
         entry.credits_expiry_text = credits.expiry_text;
         let api = crate::appserver::latest();
+        if let (Some((tokens, _, _)), Some(day)) = (api.daily_reading(), &api.bucket_date) {
+            entry.token_breakdown.push(format!(
+                "Conta Codex · {day} · {} brutos",
+                crate::codex_tokens::format_tokens(tokens as u64)
+            ));
+        }
         let from = today - chrono::Duration::days(7);
         let to = today - chrono::Duration::days(1);
         if let Some(n) = api.average_previous_week(today) {

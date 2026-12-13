@@ -57,21 +57,27 @@ impl DesktopState {
         if let Some(previous) = previous.as_ref() {
             // A menu left open over the reset may still display its old clock
             // label and usage. Never project that same stale row a week ahead.
-            if let Some(reset) = previous.window.resets_at.filter(|&reset| {
-                current.observed_at >= reset && previous.reset_label == current.reset_label
+            if let Some(reset) = previous.window.resets_at.filter(|_| {
+                previous.reset_label.is_some() && previous.reset_label == current.reset_label
             }) {
-                if previous.window.utilization == current.window.utilization {
-                    return;
-                }
-                // On the reset weekday a clock without a date is ambiguous.
-                // A fall in observed usage confirms the rollover.
-                if current.window.duration_secs == Some(WEEK_SECS)
-                    && current.window.resets_at.is_none()
-                    && current.window.utilization < previous.window.utilization
-                {
-                    current.window.resets_at = reset
-                        .checked_add(Duration::from_secs(WEEK_SECS))
-                        .filter(|&next| next > current.observed_at);
+                if current.observed_at < reset {
+                    // On the reset weekday the same clock stays ambiguous on
+                    // every poll, even after a confirmed rollover.
+                    current.window.resets_at.get_or_insert(reset);
+                } else {
+                    if current.window.utilization == previous.window.utilization
+                        || (current.window.resets_at.is_none()
+                            && current.window.utilization > previous.window.utilization)
+                    {
+                        return;
+                    }
+                    if current.window.duration_secs == Some(WEEK_SECS)
+                        && current.window.resets_at.is_none()
+                    {
+                        current.window.resets_at = reset
+                            .checked_add(Duration::from_secs(WEEK_SECS))
+                            .filter(|&next| next > current.observed_at);
+                    }
                 }
             }
         }
@@ -301,6 +307,7 @@ impl Automation {
             let root = self.client.ElementFromHandle(target)?;
             let targets = root.FindAll(TreeScope_Descendants, &self.targets)?;
             let mut button = None;
+            let mut weekly_button = None;
             let mut primary = Vec::new();
             let mut weekly = Vec::new();
             for index in 0..targets.Length()?.min(12) {
@@ -312,6 +319,8 @@ impl Automation {
                 if element.CurrentControlType()? == UIA_ButtonControlTypeId {
                     if let Some(value) = button_value(&name) {
                         button = Some(make_sample(value, SESSION_SECS, Some(&name), now));
+                    } else if let Some(value) = weekly_button_value(&name) {
+                        weekly_button = Some(make_sample(value, WEEK_SECS, Some(&name), now));
                     }
                     continue;
                 }
@@ -325,10 +334,13 @@ impl Automation {
                         Ok(value) => value,
                         Err(_) => continue,
                     };
-                let used = value.CurrentValue()?;
-                if !(0.0..=100.0).contains(&used) {
+                let Some(used) = range_percent(
+                    value.CurrentValue()?,
+                    value.CurrentMinimum()?,
+                    value.CurrentMaximum()?,
+                ) else {
                     continue;
-                }
+                };
                 let reset = self.find_reset(&element, &root, duration, now);
                 let sample = make_sample(used, duration, reset.as_deref(), now);
                 if duration == WEEK_SECS {
@@ -346,7 +358,7 @@ impl Automation {
                     primary.reset_label = button.reset_label;
                 }
             }
-            Ok((primary, single_sample(&weekly)))
+            Ok((primary, single_sample(&weekly).or(weekly_button)))
         }
     }
 
@@ -422,6 +434,14 @@ impl Automation {
     }
 }
 
+fn range_percent(value: f64, min: f64, max: f64) -> Option<f64> {
+    let span = max - min;
+    if !span.is_finite() || span <= 0.0 || !(min..=max).contains(&value) {
+        return None;
+    }
+    Some((value - min) * 100.0 / span)
+}
+
 fn single_sample(samples: &[Sample]) -> Option<Sample> {
     let sample = samples.first()?;
     samples
@@ -483,6 +503,24 @@ fn button_value(label: &str) -> Option<f64> {
     {
         return None;
     }
+    percentage(&name)
+}
+
+fn weekly_button_value(label: &str) -> Option<f64> {
+    let name = normalized(label);
+    let body = name
+        .strip_prefix("uso:")
+        .or_else(|| name.strip_prefix("usage:"))?
+        .trim();
+    if !(body.starts_with("semanal") && body.contains("todos os modelos")
+        || body.starts_with("weekly") && body.contains("all models"))
+    {
+        return None;
+    }
+    percentage(body)
+}
+
+fn percentage(name: &str) -> Option<f64> {
     let before = name.split_once('%')?.0;
     let number = before
         .trim_end()
@@ -598,6 +636,15 @@ mod tests {
             Some(65.5)
         );
         assert_eq!(button_value("Usage: 27% weekly"), None);
+        let weekly = "Uso: Semanal · todos os modelos: 48% e Reinicia qua., 23:00";
+        assert_eq!(weekly_button_value(weekly), Some(48.));
+        assert_eq!(button_value(weekly), None);
+        assert_eq!(
+            weekly_button_value("Usage: Weekly · all models: 45.5% and Resets Wed 11:00 PM"),
+            Some(45.5)
+        );
+        assert_eq!(weekly_button_value("Uso: Semanal · Sonnet: 75%"), None);
+        assert_eq!(weekly_button_value("Uso: Créditos de uso: 48%"), None);
         let session = Local.with_ymd_and_hms(2026, 12, 11, 12, 10, 0).single();
         let week = Local.with_ymd_and_hms(2026, 12, 16, 23, 0, 0).single();
         assert_eq!(reset_at("Redefine às 12:10", SESSION_SECS, now), session);
@@ -610,6 +657,16 @@ mod tests {
         assert_eq!(reset_at("Redefine às 08:00", SESSION_SECS, now), None);
         assert_eq!(reset_at("Reinicia qua., 23:00", SESSION_SECS, now), None);
         assert_eq!(reset_at("Redefine às 12:10", WEEK_SECS, now), None);
+    }
+
+    #[test]
+    fn progress_range_is_normalized_before_reporting_usage() {
+        assert_eq!(range_percent(0.625, 0.0, 1.0), Some(62.5));
+        assert_eq!(range_percent(62.0, 0.0, 100.0), Some(62.0));
+        assert_eq!(range_percent(15.0, 10.0, 30.0), Some(25.0));
+        assert_eq!(range_percent(2.0, 0.0, 1.0), None);
+        assert_eq!(range_percent(0.0, 0.0, 0.0), None);
+        assert_eq!(range_percent(f64::NAN, 0.0, 100.0), None);
     }
 
     #[test]
@@ -632,6 +689,11 @@ mod tests {
         assert!(DesktopState::visible(weekly.as_ref(), SystemTime::from(next), false).is_none());
         DesktopState::observe(
             &mut weekly,
+            Some(make_sample(28.0, WEEK_SECS, Some(label), next)),
+        );
+        assert!(DesktopState::visible(weekly.as_ref(), SystemTime::from(next), false).is_none());
+        DesktopState::observe(
+            &mut weekly,
             Some(make_sample(1.0, WEEK_SECS, Some(label), next)),
         );
         assert_eq!(
@@ -640,6 +702,21 @@ mod tests {
                 .window
                 .utilization,
             1.0
+        );
+        let second_poll = next + chrono::Duration::seconds(1);
+        DesktopState::observe(
+            &mut weekly,
+            Some(make_sample(2.0, WEEK_SECS, Some(label), second_poll)),
+        );
+        let after_close = second_poll + chrono::Duration::minutes(2);
+        let visible = DesktopState::visible(weekly.as_ref(), after_close.into(), false).unwrap();
+        assert_eq!(visible.window.utilization, 2.0);
+        assert_eq!(
+            visible.window.resets_at,
+            Local
+                .with_ymd_and_hms(2026, 12, 23, 23, 0, 0)
+                .single()
+                .map(SystemTime::from),
         );
     }
 }

@@ -428,7 +428,9 @@ impl Counter {
         let Some((start, end)) = start.zip(end) else {
             return Ok(None);
         };
-        self.poll_range(root, start, end)
+        // Session imports and clock skew can put records ahead of this scan.
+        // Keep daily and cycle samples on the same exclusive end convention.
+        self.poll_range(root, start, end.min(timestamp_bound(SystemTime::now())?))
     }
 
     fn poll_range(&mut self, root: &Path, start: i64, end: i64) -> io::Result<Option<Summary>> {
@@ -484,6 +486,7 @@ impl Counter {
             .transcripts
             .values()
             .flat_map(|file| &file.observations)
+            .filter(|observation| observation.at.is_some_and(|at| at < end))
         {
             if let (Some(message), Some(request)) = (
                 observation.message.as_deref(),
@@ -558,6 +561,9 @@ impl Counter {
             .filter(|request| request.in_window)
             .try_fold(Summary::default(), |mut summary, request| {
                 let mut usage = request.totals()?;
+                // Anthropic prices Haiku 5.5 by the original prompt of each
+                // request, even when only its output crosses a reset.
+                let prompt = usage.input + usage.cache_read + usage.cache_creation;
                 // A streamed response can span midnight or a quota reset. Its
                 // input and cache belong to the first observed usage only.
                 let write_1h = if let Some(previous) = request.prior_output {
@@ -573,6 +579,9 @@ impl Counter {
                 let hourly = write_1h.unwrap_or_default();
                 let model = match (write_1h, request.speed) {
                     (None, _) | (_, Some("")) => "",
+                    _ if request.model == Some("claude-haiku-5-5") && prompt > 100_000 => {
+                        "claude-haiku-5-5-long"
+                    }
                     _ => request.model.unwrap_or_default(),
                 };
                 summary.models.add(
@@ -714,6 +723,46 @@ mod tests {
     }
 
     #[test]
+    fn haiku_prices_the_prompt_per_request_even_when_streaming_across_reset() {
+        let haiku = |at, id, read: u64, output| {
+            let mut part = event(at, Some(id), id, output);
+            part["message"]["model"] = "claude-haiku-5-5".into();
+            part["message"]["usage"]["cache_read_input_tokens"] = Value::from(read);
+            part
+        };
+        let mut counter = Counter::default();
+        counter.transcripts.insert(
+            "file".into(),
+            observations(&[
+                haiku(100, "a", 99_991, 3),
+                haiku(101, "b", 99_992, 4),
+                haiku(102, "b", 99_992, 12),
+            ]),
+        );
+        let mut expected = Totals::default();
+        expected.add("claude-haiku-5-5", "", 2, 99_991, 3, 7, 0);
+        expected.add("claude-haiku-5-5-long", "", 2, 99_992, 12, 7, 0);
+        assert_eq!(counter.summarize(100, 103).unwrap().models, expected);
+        let mut after_reset = Totals::default();
+        after_reset.add("claude-haiku-5-5-long", "", 0, 0, 8, 0, 0);
+        assert_eq!(counter.summarize(102, 103).unwrap().models, after_reset);
+    }
+
+    #[test]
+    fn later_alias_conflicts_do_not_invalidate_an_earlier_window() {
+        let mut counter = Counter::default();
+        counter.transcripts.insert(
+            "file".into(),
+            observations(&[
+                event(100, Some("request"), "msg", 2),
+                event(101, None, "msg", 10),
+                event(110, Some("other"), "msg", 11),
+            ]),
+        );
+        assert_eq!(counter.summarize(100, 110).unwrap().tokens.output, 10);
+    }
+
+    #[test]
     fn streamed_output_crossing_midnight_counts_only_growth_in_the_new_day() {
         let midnight = local_midnight(Local::now().date_naive()).unwrap();
         let mut first = event(midnight - 1, Some("r"), "msg", 3);
@@ -829,6 +878,8 @@ mod tests {
         let day = Local::now().date_naive();
         let start = local_midnight(day).unwrap();
         writeln!(file, "{}", event(start - 1, None, "old", 5)).unwrap();
+        let tomorrow = local_midnight(day.succ_opt().unwrap()).unwrap();
+        writeln!(file, "{}", event(tomorrow - 1, None, "future", 50)).unwrap();
         write!(file, "{}", event(start + 1, None, "new", 12)).unwrap();
         file.flush().unwrap();
 

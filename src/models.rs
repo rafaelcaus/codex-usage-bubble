@@ -67,7 +67,12 @@ fn rates(provider: ProviderId, model: &str, speed: &str) -> Option<Rates> {
         ) => Rates(1.25, 0.1, 5.),
         (ProviderId::Claude, "claude-sonnet-5") => Rates(0.5, 0.1, 5.),
         (ProviderId::Claude, "claude-sonnet-4-6" | "claude-sonnet-4-5") => Rates(0.75, 0.1, 5.),
-        (ProviderId::Claude, "claude-haiku-4-5") => Rates(0.25, 0.1, 5.),
+        (ProviderId::Claude, "claude-haiku-4-5" | "claude-haiku-4-5-20251001") => {
+            Rates(0.25, 0.1, 5.)
+        }
+        (ProviderId::Claude, "claude-haiku-5-5") => Rates(0.025, 0.1, 5.),
+        (ProviderId::Claude, "claude-haiku-5-5-long") => Rates(0.125, 0.1, 5.),
+        (ProviderId::Claude, "claude-fable-5-1" | "claude-mythos-5-1") => Rates(2.5, 0.025, 5.),
         _ => return None,
     };
     rate.0 *= match (speed, model) {
@@ -130,10 +135,10 @@ impl Totals {
     pub fn details(&self, provider: ProviderId) -> Vec<String> {
         let mut lines = Vec::new();
         for ((model, speed), counts) in &self.0 {
-            let name = if model.is_empty() {
-                "Modelo desconhecido"
-            } else {
-                model
+            let name = match model.as_str() {
+                "" => "Modelo desconhecido",
+                "claude-haiku-5-5-long" => "Haiku 5.5 · acima de 100 mil",
+                _ => model,
             };
             let speed_label = match speed.as_str() {
                 "" => " · padrão presumido".to_owned(),
@@ -175,6 +180,15 @@ impl Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn haiku_prices_each_context_tier_independently() {
+        let mut totals = Totals::default();
+        totals.add("claude-haiku-5-5", "standard", 100_000, 0, 0, 0, 0);
+        totals.add("claude-haiku-5-5-long", "standard", 100_000, 100, 2, 0, 0);
+        totals.add("claude-haiku-4-5-20251001", "", 100, 0, 0, 0, 0);
+        assert_eq!(totals.estimate(ProviderId::Claude), Some(15_028));
+    }
+
     #[test]
     fn small_fractional_weights_accumulate_before_rounding() {
         let mut totals = Totals::default();

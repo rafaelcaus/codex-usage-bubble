@@ -90,21 +90,64 @@ fn record(
     (ratio > 0).then_some(ratio)
 }
 
-struct Store {
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Boundary {
+    end: SystemTime,
+    used: f64,
+    observed_start: Option<SystemTime>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Ledger {
     records: Records,
-    writer: Option<mpsc::Sender<Records>>,
+    boundaries: BTreeMap<String, Boundary>,
+}
+
+impl Ledger {
+    fn update_boundary(
+        &mut self,
+        key: &str,
+        end: SystemTime,
+        used: f64,
+        now: SystemTime,
+    ) -> Boundary {
+        let previous = self.boundaries.get(key).filter(|b| b.end == end);
+        let observed_start = match previous {
+            Some(old) if old.used - used >= 1.0 => {
+                // A grant or an early reset can leave the deadline unchanged.
+                // Only events after the first known lower reading are certain.
+                self.records.remove(key);
+                Some(now)
+            }
+            Some(old) => old.observed_start,
+            None => None,
+        };
+        let next = Boundary {
+            end,
+            used,
+            observed_start,
+        };
+        self.boundaries.insert(key.to_owned(), next);
+        next
+    }
+}
+
+struct Store {
+    ledger: Ledger,
+    writer: Option<mpsc::Sender<Ledger>>,
 }
 
 impl Store {
     fn load() -> Self {
-        let path = crate::settings::settings_dir().map(|dir| dir.join("calibration-v1.json"));
-        let records = path
+        // Older observations were computed before subagent accounting changed.
+        let path = crate::settings::settings_dir().map(|dir| dir.join("calibration-v2.json"));
+        let ledger = path
             .as_ref()
             .and_then(|file| std::fs::read(file).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let writer = path.and_then(|path| {
-            let (tx, rx) = mpsc::channel::<Records>();
+            let (tx, rx) = mpsc::channel::<Ledger>();
             std::thread::Builder::new()
                 .name("quota-calibration".into())
                 .spawn(move || {
@@ -124,28 +167,46 @@ impl Store {
                 .ok()
                 .map(|_| tx)
         });
-        Self { records, writer }
+        Self { ledger, writer }
+    }
+
+    fn persist(&self) {
+        if let Some(writer) = &self.writer {
+            let _ = writer.send(self.ledger.clone());
+        }
     }
 }
 
-pub fn observe(provider: ProviderId, window: Window, units: u64) -> Option<String> {
+fn store() -> &'static Mutex<Store> {
     static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
-    let mut store = STORE
-        .get_or_init(|| Mutex::new(Store::load()))
-        .lock()
-        .ok()?;
-    let previous = store.records.clone();
+    STORE.get_or_init(|| Mutex::new(Store::load()))
+}
+
+pub fn observed_start(provider: ProviderId, window: Window, now: SystemTime) -> Option<SystemTime> {
+    let key = format!("{}-{}", provider.slug(), window.duration_secs?);
+    let mut store = store().lock().ok()?;
+    let previous = store.ledger.boundaries.get(&key).copied();
+    let next = store
+        .ledger
+        .update_boundary(&key, window.resets_at?, window.utilization, now);
+    if previous != Some(next) {
+        store.persist();
+    }
+    next.observed_start
+}
+
+pub fn observe(provider: ProviderId, window: Window, units: u64) -> Option<String> {
+    let mut store = store().lock().ok()?;
+    let previous = store.ledger.records.clone();
     let ratio = record(
-        &mut store.records,
+        &mut store.ledger.records,
         provider,
         window,
         SystemTime::now(),
         units,
     );
-    if store.records != previous {
-        if let Some(writer) = &store.writer {
-            let _ = writer.send(store.records.clone());
-        }
+    if store.ledger.records != previous {
+        store.persist();
     }
     ratio.map(|n| {
         format!(
@@ -158,6 +219,40 @@ pub fn observe(provider: ProviderId, window: Window, units: u64) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_adjustment_survives_restart_and_is_scoped_to_one_deadline() {
+        let mut ledger = Ledger::default();
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let end = now + Duration::from_secs(500);
+        ledger.update_boundary("claude-18000", end, 80., now);
+        assert_eq!(
+            ledger
+                .update_boundary("claude-18000", end, 1., now)
+                .observed_start,
+            Some(now)
+        );
+        let mut restored: Ledger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            restored
+                .update_boundary("claude-18000", end, 3., now)
+                .observed_start,
+            Some(now)
+        );
+        assert_eq!(
+            restored
+                .update_boundary("chatgpt-18000", end, 3., now)
+                .observed_start,
+            None
+        );
+        assert_eq!(
+            restored
+                .update_boundary("claude-18000", end + Duration::from_secs(500), 0., now)
+                .observed_start,
+            None
+        );
+    }
 
     fn sample(records: &mut Records, pct: f64, units: u64, end: u64) -> Option<u64> {
         sample_at(records, pct, units, end, 20_000)

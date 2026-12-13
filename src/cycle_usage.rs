@@ -91,9 +91,12 @@ pub fn lines(
     let now = SystemTime::now();
     let shown = windows.displayed();
     let cycles = std::array::from_fn(|slot| {
-        shown
-            .get(slot)
-            .and_then(|&window| Cycle::active(window, now))
+        let window = *shown.get(slot)?;
+        let mut cycle = Cycle::active(window, now)?;
+        if let Some(start) = crate::calibration::observed_start(provider, window, now) {
+            cycle.start = cycle.start.max(start);
+        }
+        Some(cycle)
     });
     let readings = {
         let mut state = state().lock().expect("cycle state poisoned");
@@ -118,13 +121,24 @@ pub fn lines(
             None if reading.is_none() => "aguardando leitura".into(),
             None => "registros indisponíveis".into(),
         };
-        lines.push(format!("{label} desde o reset · {amount}"));
+        let partial = cycle.end.duration_since(cycle.start).ok()
+            != Some(Duration::from_secs(cycle.duration_secs));
+        let period = if partial {
+            "após ajuste observado"
+        } else {
+            "desde o reset"
+        };
+        lines.push(format!("{label} {period} · {amount}"));
+        if partial {
+            lines.push("Parcial · horário exato do ajuste desconhecido".into());
+        }
         if let Some((_, totals)) = sample {
             if let Some(units) = totals.estimate(provider) {
                 let value = format_tokens(units);
                 lines.push(format!("Estimativa do ciclo ≈ {value} equiv."));
                 if card.is_none() {
-                    card = Some(format!("{label} · {value} equiv."));
+                    let marker = if partial { " parcial" } else { "" };
+                    card = Some(format!("{label}{marker} · {value} equiv."));
                 }
                 let ratio = crate::calibration::observe(provider, *window, units);
                 lines.push(
@@ -144,7 +158,7 @@ pub fn lines(
         };
         let start: DateTime<Local> = cycle.start.into();
         lines.push(format!(
-            "Início {} · {elapsed} decorridos",
+            "Início estimado {} · {elapsed} decorridos",
             start.format("%d/%m %H:%M")
         ));
         if let Some((_, totals)) = sample {

@@ -1,7 +1,7 @@
 # WIDGET CLAUDE CODEX para Windows
 
 Widget flutuante com duas bolhas identificadas: **CODEX** e **CLAUDE**.
-Cada pessoa consulta suas próprias contas. O Claude Desktop também permite ler a cota de 5 horas pela sessão aberta e a semanal ao abrir **Uso**.
+Cada pessoa consulta suas próprias contas. O Claude Desktop pode mostrar a cota de 5 horas ou a semanal no indicador da conversa. Abra **Uso** para consultar as duas.
 
 ## Instalação fácil
 
@@ -29,7 +29,11 @@ Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 A
 
 O widget assume velocidade padrão quando ausente e gravação de 5 minutos em registros antigos do Claude sem duração. Se faltar um peso, o cartão volta ao total sem leitura de cache e o painel indica a lacuna. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
-Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Sessões remotas sem registros neste PC ficam fora desses totais.
+Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. Sessões remotas sem registros neste PC ficam fora desses totais.
+
+No Codex, cada arquivo mantém a identidade inicial da sessão mesmo quando um subagente herda cabeçalhos do pai. O contador soma variações do acumulado e ignora repetições. Quando disponível, o total bruto da conta aparece com a data do serviço, separado do dia local. A projeção usa até 15 minutos da mesma janela semanal e recomeça após a renovação.
+
+No Claude, partes da mesma resposta são consolidadas por identificação da requisição ou mensagem. Se a resposta atravessar um reset, a nova janela recebe o aumento da saída. Para Haiku 5.5, a faixa de preço depende da entrada de cada requisição, incluindo cache. O patamar mais alto começa acima de 100 mil tokens.
 
 ## Atualizações automáticas
 
@@ -68,5 +72,5 @@ A Clipoos documenta a consulta `https://clipoos.online/usage`. O formato da resp
 
 A janela reúne **Geral**, **Informações** e **Contas**. Use **Salvar** para aplicar as escolhas ou **Cancelar** para descartar a edição. O menu curto mantém atualizar dados, detalhes, modo compacto e atualizar aplicativo. Recursos antigos continuam em Mais opções.
 
-Em **Oficial**, o widget lê a cota da sessão aberta no Claude Desktop pelo Windows. No modo Code, a cota de 5 horas pode ser lida pelo indicador da conversa. Abra **Uso** para atualizar a amostra semanal. O horário da última leitura aparece nos detalhes. Em instalações sem o Desktop, a consulta também pode usar o login local do Claude Code. Falhas de autenticação do computador de outra pessoa exigem diagnóstico local; não são resolvidas copiando credenciais do autor.
+Em **Oficial**, o widget lê os indicadores disponíveis no Claude Desktop pelo Windows. No modo Code, abra **Uso** para atualizar a janela que estiver oculta. A leitura de 5 horas expira após 90 segundos sem atualização. O painel indica o horário da última leitura semanal e descarta a amostra ao vencer. Com o Desktop minimizado, os indicadores podem ficar inacessíveis. Em instalações sem o Desktop, a consulta também pode usar o login local do Claude Code.
 Na v0.6.20, instalações anteriores recebem uma migração única que ativa a checagem automática a cada hora, inclusive se antes estava diária ou desativada. Depois disso o usuário pode escolher outra frequência nas configurações. A versão antiga precisa primeiro receber essa atualização; se estava no modo manual, use Atualizar aplicativo uma vez. O widget precisa estar aberto e conectado à internet.

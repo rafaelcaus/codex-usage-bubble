@@ -251,9 +251,16 @@ impl Accumulator {
             .and_then(|s| s.as_str())
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
         if v.get("type").and_then(|s| s.as_str()) == Some("session_meta") {
+            // A subagent rollout starts with its own header, then may replay
+            // parent headers. Replacing its identity merges it with the parent
+            // during archive deduplication and loses independent requests.
+            if self.session_id.is_some() {
+                return;
+            }
             self.session_id = v
                 .pointer("/payload/id")
                 .and_then(|s| s.as_str())
+                .filter(|id| !id.trim().is_empty())
                 .map(str::to_owned);
             self.created_at = timestamp.map(SystemTime::from);
             return;
@@ -431,11 +438,15 @@ struct Counter {
 }
 impl Counter {
     fn poll(&mut self, root: &Path, day: NaiveDate) -> std::io::Result<TokenUsage> {
+        self.poll_at(root, day, SystemTime::now())
+    }
+
+    fn poll_at(&mut self, root: &Path, day: NaiveDate, now: SystemTime) -> std::io::Result<TokenUsage> {
         let midnight = |d: NaiveDate| {
             Local
                 .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
                 .earliest()
-                .map(|d| d.timestamp())
+                .map(SystemTime::from)
         };
         let (Some(start), Some(end)) = (midnight(day), day.succ_opt().and_then(midnight)) else {
             return Err(std::io::Error::other("unavailable local day boundary"));
@@ -444,7 +455,9 @@ impl Counter {
             self.files.clear();
             self.day = Some(day);
         }
-        Ok(self.poll_files(root, start, end, None)?.unwrap_or_default())
+        // A future-dated event must become visible when its time arrives
+        // even when the file was not modified between the two scans.
+        Ok(self.poll_files(root, 0, 0, Some((start, start, end.min(now))))?.unwrap_or_default())
     }
 
     fn poll_files(
@@ -829,6 +842,72 @@ mod tests {
         assert_eq!(count.sum.breakdown.unwrap().without_cache(), 8);
     }
     #[test]
+    fn replayed_parent_header_keeps_child_usage_and_deduplicates_its_archive() {
+        let root = std::env::temp_dir().join(format!("widget-child-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        let archives = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archives).unwrap();
+        let parent = serde_json::json!({"type":"session_meta","payload":{"id":"parent"}});
+        let child = serde_json::json!({
+            "type":"session_meta",
+            "timestamp":"1970-01-01T00:01:40Z",
+            "payload":{"id":"child","forked_from_id":"parent","parent_thread_id":"parent"}
+        });
+        let context = |model: &str| {
+            serde_json::json!({
+                "type":"turn_context","timestamp":"1970-01-01T00:01:40Z","payload":{"model":model}
+            })
+        };
+        let parent_path = sessions.join("parent.jsonl");
+        let child_path = sessions.join("child.jsonl");
+        let archive = archives.join("copy.jsonl");
+        let log = |events: &[serde_json::Value]| {
+            events
+                .iter()
+                .map(|event| format!("{event}\n"))
+                .collect::<String>()
+        };
+        fs::write(
+            &parent_path,
+            log(&[
+                parent.clone(),
+                context("first"),
+                described_event(101, [8, 10, 2], [8, 10, 2]),
+            ]),
+        )
+        .unwrap();
+        let child_log = log(&[
+            child,
+            parent,
+            context("second"),
+            described_event(102, [2, 5, 1], [2, 5, 1]),
+        ]);
+        fs::write(&child_path, &child_log).unwrap();
+        fs::write(&archive, &child_log).unwrap();
+        let mut day = Counter::default();
+        let usage = day.poll_files(&root, 100, 103, None).unwrap().unwrap();
+        assert_eq!(usage.tokens, 28);
+        let mut expected = Totals::default();
+        expected.add("first", "", 8, 10, 2, 0, 0);
+        expected.add("second", "", 2, 5, 1, 0, 0);
+        assert_eq!(day.models, expected);
+        let mut cycle = CycleCounter::default();
+        let time = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(
+            cycle.totals_in(&root, time(100), time(103)).unwrap(),
+            Some(13)
+        );
+        assert_eq!(cycle.counter.models, expected);
+        for file in [parent_path, child_path, archive] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(sessions).unwrap();
+        fs::remove_dir(archives).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn counter_deduplicates_archives_and_invalidates_day_cache() {
         let root = std::env::temp_dir().join(format!("widget-day-boundary-{}", std::process::id()));
         let sessions = root.join("sessions");
@@ -860,11 +939,13 @@ mod tests {
         fs::write(&a, &log).unwrap();
         fs::write(&b, &log).unwrap();
         let mut counter = Counter::default();
-        let usage = counter.poll(&root, day).unwrap();
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(start as u64 + 1);
+        assert_eq!(counter.poll_at(&root, day, cutoff).unwrap().tokens, 0);
+        let usage = counter.poll_at(&root, day, cutoff + Duration::from_secs(1)).unwrap();
         assert_eq!(usage.tokens, 30);
         assert_eq!(usage.breakdown.unwrap().cached_input, 22);
         assert_eq!(usage.breakdown.unwrap().without_cache(), 8);
-        let next_usage = counter.poll(&root, day.succ_opt().unwrap()).unwrap();
+        let next_usage = counter.poll_at(&root, day.succ_opt().unwrap(), SystemTime::UNIX_EPOCH + Duration::from_secs(next as u64 + 2)).unwrap();
         assert_eq!(next_usage.tokens, 10);
         assert_eq!(next_usage.breakdown.unwrap().cached_input, 2);
         fs::remove_file(a).unwrap();
