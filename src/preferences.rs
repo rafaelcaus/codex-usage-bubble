@@ -22,6 +22,10 @@ const CLASS: &str = "CodexClaudeWidgetSettings";
 const SAVE: u16 = 1;
 const CANCEL: u16 = 2;
 const UPDATE: u16 = 3;
+const SYNC: u16 = 4;
+const SYNC_INFO: u16 = 5;
+const VERSION: u16 = 6;
+const SYNC_TIMER: usize = 71;
 const NAV: u16 = 1000;
 const PAGE_ACCOUNTS: i32 = 2;
 const API_PAGE: i32 = 3;
@@ -477,14 +481,34 @@ fn edit(h: HWND, id: u16, x: i32, y: i32, w: i32, page: i32, password: bool) {
         );
     }
 }
+fn sync_button() -> &'static str {
+    if crate::pc_sync::enabled() { "Desligar sincronização..." }
+    else { "Sincronizar PCs · Tailscale" }
+}
+
+fn refresh_sync(h: HWND) {
+    for (id, value) in [
+        (UPDATE, crate::app::update_button_label()),
+        (SYNC, sync_button()),
+        (SYNC_INFO, crate::pc_sync::settings_status()),
+    ] {
+        if text(h, id) != value {
+            set_text(h, id, value);
+            unsafe { let _ = InvalidateRect(get(h, id), None, true); }
+        }
+    }
+}
+
 fn build(h: HWND) {
     let (s, startup) = lock()
         .as_ref()
         .map(|s| (s.settings.clone(), s.startup))
         .unwrap();
     child(
-        h, "STATIC", "Configurações", 0, WINDOW_STYLE(0), 20, 12, 420, 27, -1, 1, 2,
+        h, "STATIC", "Configurações", 0, WINDOW_STYLE(0), 20, 12, 300, 27, -1, 1, 2,
     );
+    child(h, "STATIC", concat!("v", env!("CARGO_PKG_VERSION")), VERSION,
+        WINDOW_STYLE(2 /* SS_RIGHT */), 344, 18, 112, 19, -1, 1, 0);
     for (i, title) in ["Geral", "Informações", "Contas"].into_iter().enumerate() {
         child(
             h, "BUTTON", title, NAV + i as u16, TAB_BUTTON,
@@ -523,6 +547,12 @@ fn build(h: HWND) {
         h, "BUTTON", "Buscar atualização", UPDATE, TAB_BUTTON,
         20, 267, 144, 26, 0, 0, 0,
     );
+
+    child(h, "BUTTON", sync_button(), SYNC, TAB_BUTTON,
+        174, 267, 282, 26, 0, 0, 0);
+    child(h, "STATIC", crate::pc_sync::settings_status(), SYNC_INFO, WINDOW_STYLE(0),
+        20, 304, 436, 21, 0, 0, 0);
+    unsafe { SetTimer(h, SYNC_TIMER, 2000, None); }
 
     label(h, "No cartão e nos detalhes", 20, 93, 436, 1, true);
     for (i, title) in [
@@ -732,7 +762,7 @@ fn layout(h: HWND) {
         let Some(s) = guard.as_mut() else { return };
         let external = s.sources.iter().filter(|source| **source == Source::ExternalApi).count();
         let bottom = match s.page {
-            0 => 300,
+            0 => 329,
             1 => 255,
             _ => API_TOP + external as i32 * API_SECTION_HEIGHT,
         };
@@ -1027,6 +1057,10 @@ unsafe fn api_help(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         DM_GETDEFID => LRESULT(((DC_HASDEFID << 16) | (SAVE as u32)) as isize),
+        WM_TIMER if w.0 == SYNC_TIMER => {
+            refresh_sync(h);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (w.0 & 0xffff) as u16;
             match id {
@@ -1034,10 +1068,18 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                 CANCEL => {
                     let _ = DestroyWindow(h);
                 }
+                SYNC => {
+                    let action = lock().as_ref().map(|s| s.action);
+                    if let Some(action) = action {
+                        action(crate::app::IDM_TAILSCALE.into(), h);
+                        refresh_sync(h);
+                    }
+                }
                 UPDATE => {
                     let action = lock().as_ref().map(|s| s.action);
                     if let Some(action) = action {
                         action(42, h);
+                        refresh_sync(h);
                     }
                 }
                 ACCOUNT_BASE..=ACCOUNT_END => {
@@ -1164,6 +1206,18 @@ mod tests {
     }
     fn action(_: u32, _: HWND) {}
     #[test]
+    fn general_sync_button_dispatches_tailscale_without_saving() {
+        static CLICK: AtomicUsize = AtomicUsize::new(0);
+        let _serial = TEST_DIALOG.lock().unwrap();
+        let h = create(Settings::default(), false, apply, |id, _| {
+            CLICK.store(id as usize, Ordering::SeqCst);
+        }).unwrap();
+        command(h, SYNC);
+        assert_eq!(CLICK.load(Ordering::SeqCst), crate::app::IDM_TAILSCALE as usize);
+        assert!(control_shown(h, SYNC));
+        command(h, CANCEL);
+    }
+    #[test]
     fn native_drafts_save_and_cancel_are_distinct() {
         let _serial = TEST_DIALOG.lock().unwrap();
         let h = create(Settings::default(), false, apply, action).unwrap();
@@ -1198,8 +1252,13 @@ mod tests {
         settings.claude_api.source = Source::Subscription;
         let h = create(settings, false, apply, action).unwrap();
 
+        assert!(control_shown(h, SYNC));
+        assert!(control_shown(h, SYNC_INFO));
+        assert!(text(h, SYNC).contains("Tailscale"));
+        assert_eq!(text(h, VERSION), concat!("v", env!("CARGO_PKG_VERSION")));
         capture_preview(h, "widget-compacto-geral.png");
         command(h, NAV + 1);
+        assert!(!control_shown(h, SYNC));
         capture_preview(h, "widget-compacto-informacoes.png");
         command(h, NAV + PAGE_ACCOUNTS as u16);
         let codex = |item| account_id(0, item);

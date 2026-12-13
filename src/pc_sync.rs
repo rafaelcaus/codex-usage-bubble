@@ -425,6 +425,21 @@ struct Link {
     server: bool,
 }
 
+pub fn settings_status() -> &'static str {
+    let s = state().lock().unwrap();
+    if let Some(link) = &s.link {
+        if s.connected.is_some_and(|at| at.elapsed().as_secs() < 90) {
+            return "Tailscale conectado · troca recente entre os PCs";
+        }
+        if link.server {
+            return "Tailscale ativo · aguardando conexão do outro PC";
+        }
+        return "Tailscale · aguardando resposta do outro PC";
+    }
+    if s.folder.is_some() { "Sincronização por pasta privada ativada" }
+    else { "Conecte os PCs pelo Tailscale para somar os tokens de hoje." }
+}
+
 pub fn status() -> &'static str {
     let s = state().lock().unwrap();
     if s.link.is_none() {

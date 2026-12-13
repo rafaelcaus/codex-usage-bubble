@@ -78,7 +78,7 @@ const IDM_COMPACT: u16 = 40;
 const IDM_DETAILS: u16 = 41;
 const IDM_QUICK_UPDATE: u16 = 42;
 const IDM_SYNC: u16 = 44;
-const IDM_TAILSCALE: u16 = 45;
+pub(crate) const IDM_TAILSCALE: u16 = 45;
 const IDM_PREFERENCES: u16 = 43;
 const IDM_RESTART: u16 = 33;
 const IDM_SIZE_SMALLER: u16 = 34;
@@ -1868,6 +1868,16 @@ fn show_help(owner: HWND) {
             PCWSTR(title.as_ptr()),
             MB_OK | MB_ICONINFORMATION,
         );
+    }
+}
+
+pub(crate) fn update_button_label() -> &'static str {
+    match lock_state().as_ref().map(|s| s.update_status) {
+        Some(UpdateStatus::Checking) => "Verificando...",
+        Some(UpdateStatus::Applying) => "Instalando...",
+        Some(UpdateStatus::UpToDate) => "Atualizado · verificar",
+        Some(UpdateStatus::Failed) => "Falhou · repetir",
+        _ => "Buscar atualização",
     }
 }
 
