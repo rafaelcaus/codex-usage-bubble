@@ -29,10 +29,10 @@ impl Cycle {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Reading {
     cycle: Cycle,
-    tokens: Option<u64>,
+    sample: Option<(u64, crate::models::Totals)>,
 }
 
 #[derive(Default)]
@@ -53,7 +53,7 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
         loop {
             let requested = state().lock().expect("cycle state poisoned").requested;
             let now = SystemTime::now();
-            let mut result = [[None; 2]; 2];
+            let mut result: [[Option<Reading>; 2]; 2] = Default::default();
             for (provider, windows) in requested.into_iter().enumerate() {
                 let mut slots = [0, 1];
                 slots.sort_by_key(|&slot| windows[slot].map(|cycle| cycle.start));
@@ -63,13 +63,13 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
                         continue;
                     };
                     let tokens = if ProviderId::LIVE_USAGE[provider] == ProviderId::Claude {
-                        claude.totals(cycle.start, now)
+                        claude.sample(cycle.start, now)
                     } else {
-                        codex.totals(cycle.start, now)
+                        codex.sample(cycle.start, now)
                     };
                     result[provider][slot] = Some(Reading {
                         cycle,
-                        tokens: tokens.ok().flatten(),
+                        sample: tokens.ok().flatten(),
                     });
                 }
             }
@@ -84,9 +84,9 @@ pub fn lines(
     provider: ProviderId,
     windows: UsageWindows,
     weekly_observed_at: Option<SystemTime>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>) {
     let Some(index) = ProviderId::LIVE_USAGE.iter().position(|&id| id == provider) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let now = SystemTime::now();
     let shown = windows.displayed();
@@ -98,24 +98,40 @@ pub fn lines(
     let readings = {
         let mut state = state().lock().expect("cycle state poisoned");
         state.requested[index] = cycles;
-        state.result[index]
+        state.result[index].clone()
     };
 
     let mut lines = Vec::new();
+    let mut card = None;
     for (slot, (window, cycle)) in shown.iter().zip(cycles).enumerate() {
         let Some(cycle) = cycle else {
             lines.push(format!("{} · início do ciclo indisponível", window.label()));
             continue;
         };
-        let amount = readings[slot]
-            .filter(|reading| reading.cycle == cycle)
-            .map(|reading| match reading.tokens {
-                Some(tokens) => format!("{} tokens locais", format_tokens(tokens)),
-                None => "registros indisponíveis".into(),
-            })
-            .unwrap_or_else(|| "aguardando leitura".into());
-        lines.push(format!("{} desde o reset · {amount}", window.label()));
-
+        let reading = readings[slot]
+            .as_ref()
+            .filter(|reading| reading.cycle == cycle);
+        let sample = reading.and_then(|reading| reading.sample.as_ref());
+        let label = window.label();
+        let amount = match sample {
+            Some((tokens, _)) => format!("{} sem cache", format_tokens(*tokens)),
+            None if reading.is_none() => "aguardando leitura".into(),
+            None => "registros indisponíveis".into(),
+        };
+        lines.push(format!("{label} desde o reset · {amount}"));
+        if let Some((_, totals)) = sample {
+            if let Some(units) = totals.estimate(provider) {
+                let value = format_tokens(units);
+                lines.push(format!("Estimativa do ciclo ≈ {value} equiv."));
+                if slot == 0 {
+                    card = Some(format!("{label} · {value} equiv."));
+                }
+                let ratio = crate::calibration::observe(provider, *window, units);
+                lines.push(
+                    ratio.unwrap_or_else(|| "Calibrando · mínimo de 3 pontos percentuais".into()),
+                );
+            }
+        }
         let minutes = now
             .duration_since(cycle.start)
             .unwrap_or_default()
@@ -131,6 +147,9 @@ pub fn lines(
             "Início {} · {elapsed} decorridos",
             start.format("%d/%m %H:%M")
         ));
+        if let Some((_, totals)) = sample {
+            lines.extend(totals.details(provider));
+        }
     }
     if let Some(observed) = weekly_observed_at {
         let observed: DateTime<Local> = observed.into();
@@ -139,7 +158,7 @@ pub fn lines(
             observed.format("%d/%m %H:%M")
         ));
     }
-    lines
+    (lines, card)
 }
 
 #[cfg(test)]

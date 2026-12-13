@@ -97,11 +97,23 @@ pub struct BubbleConfig {
 /// Fork (Rafael): minimal vertical card — ring + ONE countdown caption.
 /// Height is computed from the exact same content math as the layout below
 /// (in logical units), so the window always fits its content at any DPI.
-fn bubble_height_logical(width_logical: i32, dual: bool, model: ProviderId, compact: bool) -> i32 {
-    bubble_content_height_logical(width_logical, dual, model, compact) + 2 * SHADOW_MARGIN_LOGICAL
+fn bubble_height_logical(width_logical: i32, dual: bool, model: ProviderId, compact: bool, mask: u8) -> i32 {
+    content_height(width_logical, dual, model, compact, mask) + 2 * SHADOW_MARGIN_LOGICAL
 }
 
 static VISIBLE_SECTIONS: AtomicU8 = AtomicU8::new(31);
+// Per-card layout flag, separate from persisted section preferences.
+const CYCLE_ROW: u8 = 32;
+
+fn card_sections(today: &str) -> u8 {
+    let visible = VISIBLE_SECTIONS.load(Ordering::Relaxed);
+    if today.lines().nth(1).is_some_and(|line| !line.is_empty()) {
+        visible | CYCLE_ROW
+    } else {
+        visible
+    }
+}
+
 pub fn set_visible_sections(mask: u8) {
     VISIBLE_SECTIONS.store(mask & 31, Ordering::Relaxed);
     let windows: Vec<_> = lock_bubbles()
@@ -111,20 +123,6 @@ pub fn set_visible_sections(mask: u8) {
     for (hwnd, compact) in windows {
         set_compact(hwnd, compact);
     }
-}
-fn bubble_content_height_logical(
-    width_logical: i32,
-    dual: bool,
-    model: ProviderId,
-    compact: bool,
-) -> i32 {
-    content_height(
-        width_logical,
-        dual,
-        model,
-        compact,
-        VISIBLE_SECTIONS.load(Ordering::Relaxed),
-    )
 }
 fn content_height(width_logical: i32, dual: bool, model: ProviderId, compact: bool, mask: u8) -> i32 {
     let pad = width_logical * 6 / 100;
@@ -143,7 +141,13 @@ fn content_height(width_logical: i32, dual: bool, model: ProviderId, compact: bo
         + i32::from(dual && mask & 2 != 0)
         + i32::from(ProviderId::LIVE_USAGE.contains(&model) && mask & 4 != 0)
         + i32::from(model == ProviderId::ChatGpt && mask & 16 != 0);
-    header + pad + ring + g1 + rows * (th + 2 + vh + 4) + pad + 4 + 22
+    let cycle_height = if ProviderId::LIVE_USAGE.contains(&model)
+        && mask & 4 != 0 && mask & CYCLE_ROW != 0 {
+        vh + 2
+    } else {
+        0
+    };
+    header + pad + ring + g1 + rows * (th + 2 + vh + 4) + cycle_height + pad + 4 + 22
 }
 
 fn remaining_fraction(resets_at: Option<SystemTime>, duration_secs: u64) -> Option<f32> {
@@ -223,6 +227,7 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
             config.weekly_pct.is_some(),
             config.model,
             config.compact,
+            card_sections(&config.today_text),
         ),
         dpi_for_create,
     );
@@ -388,12 +393,13 @@ pub fn set_compact(hwnd: HWND, compact: bool) {
             b.dpi,
             b.weekly_pct.is_some(),
             b.model,
+            card_sections(&b.today_text),
         )
     };
-    let (width, dpi, dual, model) = geometry;
+    let (width, dpi, dual, model, mask) = geometry;
     unsafe {
         let w = scale_to_dpi(width + 2 * SHADOW_MARGIN_LOGICAL, dpi);
-        let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact), dpi);
+        let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact, mask), dpi);
         let _ = SetWindowPos(
             hwnd,
             HWND::default(),
@@ -426,13 +432,14 @@ pub fn is_toggle_point(hwnd: HWND, point: POINT) -> bool {
     let Some(b) = bubbles.get(&(hwnd.0 as isize)) else {
         return false;
     };
-    let layout = compute_bubble_layout(
+    let layout = layout_with_sections(
         b.size_logical,
         b.dpi,
         HDC::default(),
         b.weekly_pct.is_some(),
         b.model,
         b.compact,
+        card_sections(&b.today_text),
     );
     toggle_hit(&layout, point)
 }
@@ -502,7 +509,9 @@ pub fn update_data(
         let Some(b) = bubbles.get_mut(&(hwnd.0 as isize)) else {
             return;
         };
-        let changed = b.weekly_pct.is_some() != weekly_pct.is_some();
+        let mask = card_sections(&today_text);
+        let changed = b.weekly_pct.is_some() != weekly_pct.is_some()
+            || mask != card_sections(&b.today_text);
         b.session_pct = session_pct;
         b.session_text = session_text;
         b.session_resets_at = session_resets_at;
@@ -516,14 +525,14 @@ pub fn update_data(
         b.quota_label = quota_label;
         b.secondary_label = secondary_label;
         b.quota_duration_secs = quota_duration_secs;
-        changed.then_some((b.size_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact))
+        changed.then_some((b.size_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact, mask))
     };
-    if let Some((width, dpi, dual, model, compact)) = resize {
+    if let Some((width, dpi, dual, model, compact, mask)) = resize {
         unsafe {
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
             let w = scale_to_dpi(width + 2 * SHADOW_MARGIN_LOGICAL, dpi);
-            let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact), dpi);
+            let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact, mask), dpi);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -928,7 +937,7 @@ fn resize_step(hwnd: HWND, delta: i32) {
 }
 
 pub fn set_size_logical(hwnd: HWND, size_logical: i32) {
-    let (new_logical, dpi, dual, provider, compact) = {
+    let (new_logical, dpi, dual, provider, compact, mask) = {
         let mut bubbles = lock_bubbles();
         let Some(b) = bubbles.get_mut(&(hwnd.0 as isize)) else {
             return;
@@ -938,10 +947,10 @@ pub fn set_size_logical(hwnd: HWND, size_logical: i32) {
             return;
         }
         b.size_logical = new_logical;
-        (new_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact)
+        (new_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact, card_sections(&b.today_text))
     };
     let width_px = scale_to_dpi(new_logical, dpi) + 2 * scale_to_dpi(SHADOW_MARGIN_LOGICAL, dpi);
-    let height_px = scale_to_dpi(bubble_height_logical(new_logical, dual, provider, compact), dpi);
+    let height_px = scale_to_dpi(bubble_height_logical(new_logical, dual, provider, compact, mask), dpi);
     let mut r = RECT::default();
     unsafe {
         let _ = GetWindowRect(hwnd, &mut r);
@@ -1692,6 +1701,7 @@ struct BubbleLayout {
     secondary_value_rect: RECT,
     today_title_rect: RECT,
     today_value_rect: RECT,
+    cycle_value_rect: RECT,
     credits_title_rect: RECT,
     credits_value_rect: RECT,
     toggle_rect: RECT,
@@ -1701,6 +1711,7 @@ struct BubbleLayout {
     main_font_px: i32,
 }
 
+#[cfg(test)]
 fn compute_bubble_layout(
     size_logical: i32,
     dpi: u32,
@@ -1793,27 +1804,31 @@ fn layout_with_sections(
     let mut countdown_rect = row;
     let mut today_title_rect = row;
     let mut today_value_rect = row;
+    let mut cycle_value_rect = RECT::default();
     let mut secondary_title_rect = row;
     let mut secondary_value_rect = row;
     let mut credits_title_rect = row;
     let mut credits_value_rect = row;
     let mut packed_y = oy + pad + ring_d + ring_gap;
-    for (visible, title, value) in [
-        (mask & 1 != 0, &mut reset_title_rect, &mut countdown_rect),
+    for (visible, title, value, cycle) in [
+        (mask & 1 != 0, &mut reset_title_rect, &mut countdown_rect, false),
         (
             ProviderId::LIVE_USAGE.contains(&model) && mask & 4 != 0,
             &mut today_title_rect,
             &mut today_value_rect,
+            mask & CYCLE_ROW != 0,
         ),
         (
             dual && mask & 2 != 0,
             &mut secondary_title_rect,
             &mut secondary_value_rect,
+            false,
         ),
         (
             model == ProviderId::ChatGpt && mask & 16 != 0,
             &mut credits_title_rect,
             &mut credits_value_rect,
+            false,
         ),
     ] {
         if visible {
@@ -1822,6 +1837,14 @@ fn layout_with_sections(
             value.top = title.bottom + line_gap;
             value.bottom = value.top + value_h;
             packed_y = value.bottom + pair_gap;
+            if cycle && !compact {
+                cycle_value_rect = RECT {
+                    top: value.bottom + line_gap,
+                    bottom: value.bottom + line_gap + value_h,
+                    ..row
+                };
+                packed_y = cycle_value_rect.bottom + pair_gap;
+            }
         } else {
             *title = RECT::default();
             *value = RECT::default();
@@ -1865,6 +1888,7 @@ fn layout_with_sections(
         secondary_value_rect,
         today_title_rect,
         today_value_rect,
+        cycle_value_rect,
         credits_title_rect,
         credits_value_rect,
         toggle_rect,
@@ -2273,13 +2297,14 @@ fn render(hwnd: HWND) {
             ReleaseDC(hwnd, screen_dc);
             return;
         }
-        let layout = compute_bubble_layout(
+        let layout = layout_with_sections(
             size_logical,
             dpi,
             mem_dc,
             inputs.weekly_pct.is_some(),
             inputs.model,
             inputs.compact,
+            card_sections(&inputs.today_text),
         );
 
         static RENDER_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -2441,9 +2466,10 @@ fn draw_value_line(
     }
     let font = create_font(px, font_name, FW_BOLD.0 as i32);
     unsafe {
-        SelectObject(hdc, font);
+        let previous = SelectObject(hdc, font);
         SetTextColor(hdc, color);
         draw_text_in_rect(hdc, rect, text, DT_CENTER);
+        SelectObject(hdc, previous);
         let _ = DeleteObject(font);
     }
 }
@@ -2529,21 +2555,30 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 &layout.countdown_rect,
                 &inputs.session_text,
             );
-            draw_title_line(
-                hdc,
-                &font_name,
-                small_font,
-                muted_color,
-                &layout.today_title_rect,
-                &inputs.today_title,
-            );
+            let mut lines = inputs.today_text.lines();
+            let today = lines.next().unwrap_or_default();
+            let cycle = lines.next().unwrap_or_default();
+            let title = if today.starts_with('≈') || !cycle.is_empty() {
+                "Hoje · estimativa"
+            } else {
+                &inputs.today_title
+            };
+            draw_title_line(hdc, &font_name, small_font, muted_color, &layout.today_title_rect, title);
             draw_value_line(
                 hdc,
                 &font_name,
                 layout.main_font_px + 3,
                 COLORREF(0x00FFFFFF),
                 &layout.today_value_rect,
-                &inputs.today_text,
+                today,
+            );
+            draw_value_line(
+                hdc,
+                &font_name,
+                layout.main_font_px + 1,
+                COLORREF(text_color.into_colorref()),
+                &layout.cycle_value_rect,
+                cycle,
             );
             if let Some(used) = inputs.weekly_pct {
                 draw_title_line(
@@ -2932,6 +2967,39 @@ mod metric_layout_tests {
     }
 
     #[test]
+    fn estimated_cycle_fits_both_cards_and_respects_toggles() {
+        let single = card_sections("≈ 1.000 equiv.");
+        let two = card_sections("≈ 1.000 equiv.\n7d · 10.000 equiv.");
+        assert_eq!(single | CYCLE_ROW, two);
+        for model in ProviderId::LIVE_USAGE {
+            for dpi in [96, 120, 144, 192] {
+                for width in [50, 80, 120, 180, 240] {
+                    for dual in [false, true] {
+                        let layout = |mask, compact| {
+                            layout_with_sections(width, dpi, HDC::default(), dual, model, compact, mask)
+                        };
+                        let l = layout(two, false);
+                        assert!(l.canvas_h > layout(single, false).canvas_h);
+                        assert!(l.today_value_rect.bottom < l.cycle_value_rect.top);
+                        let next = if dual {
+                            l.secondary_title_rect
+                        } else if model == ProviderId::ChatGpt {
+                            l.credits_title_rect
+                        } else {
+                            l.toggle_rect
+                        };
+                        assert!(l.cycle_value_rect.bottom < next.top);
+                        assert!(l.toggle_rect.bottom <= l.canvas_h - l.shadow_margin,
+                            "width={width} dpi={dpi} dual={dual} model={model:?}");
+                        assert_eq!(layout(two, true).canvas_h, layout(single, true).canvas_h);
+                        assert_eq!(layout(two & !4, false).canvas_h, layout(single & !4, false).canvas_h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn render_native_metrics_preview_when_requested() {
         let Ok(path) = std::env::var("CODEX_WIDGET_PREVIEW_PATH") else {
             return;
@@ -2949,6 +3017,8 @@ mod metric_layout_tests {
             } else {
                 ProviderId::ChatGpt
             };
+            let preview_text = std::env::var("CODEX_WIDGET_PREVIEW_TODAY").ok();
+            let mask = mask | (card_sections(preview_text.as_deref().unwrap_or_default()) & CYCLE_ROW);
             let layout = layout_with_sections(120, 144, dc, dual, model, compact, mask);
             let inputs = PaintInputs {
                 model,
@@ -2963,12 +3033,12 @@ mod metric_layout_tests {
                 weekly_pct: if dual { Some(20.0) } else { None },
                 weekly_text: "6 dias e 2 horas".into(),
                 weekly_resets_at: None,
-                today_text: if model == ProviderId::Claude {
+                today_text: preview_text.unwrap_or_else(|| if model == ProviderId::Claude {
                     "5.300.000 tokens"
                 } else {
                     "12.345.678 tokens"
                 }
-                .into(),
+                .into()),
                 today_title: "Hoje sem cache:".into(),
                 credits_title: "Resets: 2 disponíveis".into(),
                 credits_text: "Vence 04/11 18:00".into(),

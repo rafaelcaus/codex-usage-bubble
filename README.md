@@ -1,14 +1,14 @@
 # WIDGET CLAUDE CODEX para Windows
 
 Widget flutuante com duas bolhas identificadas: **CODEX** e **CLAUDE**.
-Cada pessoa consulta suas próprias contas, autenticadas pelos CLIs oficiais.
+Cada pessoa consulta suas próprias contas. O Claude Desktop também permite ler a cota de 5 horas pela sessão aberta e a semanal ao abrir **Uso**.
 
 ## Instalação fácil
 
 1. [Baixe o ZIP oficial](https://github.com/rafaelcaus/codex-usage-bubble/releases/latest/download/Codex-Claude-Widget-Windows.zip).
 2. Extraia a pasta inteira e abra **Instalar Widget.cmd**.
 3. O instalador verifica SHA-256, instala somente no perfil do usuário e cria um atalho na área de trabalho. Não precisa de administrador nem de login no GitHub.
-4. Instale os CLIs oficiais dos serviços que pretende consultar e faça seu próprio login. O instalador não instala CLIs nem solicita senhas.
+4. Entre nos aplicativos oficiais. Para o Claude, abra o modo Code no Desktop ou use o Claude Code autenticado.
 
 Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dados podem aparecer indisponíveis; isso não impede o outro serviço de funcionar.
 
@@ -17,13 +17,17 @@ Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dado
 Botão direito na bolha → **Abrir configurações → Informações**:
 - Quando renova.
 - Segundo limite, quando fornecido pelo serviço.
-- Uso de hoje do Codex e do Claude Code neste PC, somando entrada processada e saída desde a meia-noite local.
+- Estimativas de uso do Codex e do Claude Code neste PC desde a meia-noite local e desde o reset.
 - Média bruta de 7 dias da conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
 
 As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mantém o nome e o anel.
 
-Em **Ver detalhes do consumo**, Codex e Claude Code mostram a entrada sem cache, a entrada reutilizada do cache, a saída e o total bruto registrado no dia. O Claude Code mostra a gravação de cache à parte. Essa parcela entra no cartão porque corresponde a entrada processada. O percentual da cota da conta é exibido separadamente.
+O cartão mostra o percentual informado pelo serviço e uma estimativa em tokens equivalentes (≈) para hoje e para a primeira janela ativa. **Ver detalhes do consumo** separa por modelo e velocidade a entrada nova, a leitura de cache, a saída, as gravações de cache do Claude, o total bruto e a estimativa de cada período. Use a roda do mouse ou a barra de rolagem para ver todos os modelos.
+
+Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [taxas de créditos do Codex](https://learn.chatgpt.com/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 13/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
+
+O widget assume velocidade padrão quando ausente e gravação de 5 minutos em registros antigos do Claude sem duração. Se faltar um peso, o cartão volta ao total sem leitura de cache e o painel indica a lacuna. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
 Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Sessões remotas sem registros neste PC ficam fora desses totais.
 

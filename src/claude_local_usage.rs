@@ -1,5 +1,6 @@
 //! Activity from local Claude Code project transcripts (desktop and CLI).
 //! Reads only the fields needed for usage and never persists transcript data.
+use crate::models::Totals;
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -61,6 +62,7 @@ impl TokenUsage {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub totals: Option<TokenUsage>,
+    pub models: Totals,
     day: Option<NaiveDate>,
     at: Option<Instant>,
 }
@@ -99,11 +101,12 @@ pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
         crate::local_usage::sample_on_schedule(first_sample, || {
             log::debug!("local token scan started for Claude");
             let day = Local::now().date_naive();
-            let totals = root
+            let summary = root
                 .as_ref()
                 .and_then(|root| counter.poll(root, day).ok().flatten());
             *cell().lock().expect("Claude usage snapshot poisoned") = Snapshot {
-                totals,
+                totals: summary.as_ref().map(|s| s.tokens),
+                models: summary.map(|s| s.models).unwrap_or_default(),
                 day: Some(day),
                 at: Some(Instant::now()),
             };
@@ -119,7 +122,10 @@ pub fn diagnose() -> io::Result<()> {
     let started = Instant::now();
     let totals = Counter::default().poll(&root, day)?;
     let scan_ms = started.elapsed().as_millis();
-    if let Some(totals) = totals {
+    if let Some(summary) = totals {
+        let provider = crate::usage::ProviderId::Claude;
+        println!("equivalent={:?} {:?}", summary.models.estimate(provider), summary.models.details(provider));
+        let totals = summary.tokens;
         println!(
             "day={day} local_tokens={} without_cache={} input={} cache_creation={} cache_read={} output={} scan_ms={scan_ms}",
             totals.gross(), totals.without_cache(), totals.input, totals.cache_creation, totals.cache_read, totals.output
@@ -136,25 +142,41 @@ pub struct CycleCounter {
 }
 
 impl CycleCounter {
-    /// Returns tokens without cache reads from requests attributed to [from, to).
-    pub fn totals(&mut self, from: SystemTime, to: SystemTime) -> io::Result<Option<u64>> {
+    pub fn sample(
+        &mut self,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> io::Result<Option<(u64, Totals)>> {
         let root = projects_root()
             .ok_or_else(|| io::Error::other("Claude project directory unavailable"))?;
-        self.totals_at(&root, from, to)
+        Ok(self
+            .summary_at(&root, from, to)?
+            .map(|s| (s.tokens.without_cache(), s.models)))
     }
 
+    #[cfg(test)]
     fn totals_at(
         &mut self,
         root: &Path,
         from: SystemTime,
         to: SystemTime,
     ) -> io::Result<Option<u64>> {
+        Ok(self
+            .summary_at(root, from, to)?
+            .map(|s| s.tokens.without_cache()))
+    }
+
+    fn summary_at(
+        &mut self,
+        root: &Path,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> io::Result<Option<Summary>> {
         if from >= to {
             return Ok(None);
         }
         self.counter
             .poll_range(root, timestamp_bound(from)?, timestamp_bound(to)?)
-            .map(|totals| totals.map(TokenUsage::without_cache))
     }
 }
 
@@ -180,6 +202,32 @@ struct Observation {
     request: Option<String>,
     message: Option<String>,
     totals: Option<TokenUsage>,
+    model: String,
+    speed: String,
+    write_1h: Option<u64>,
+}
+
+// Older transcripts only report the aggregate. Use the default 5-minute
+// price for those writes, but reject inconsistent per-duration metadata.
+fn hourly_writes(usage: &Value) -> Option<u64> {
+    let total = usage.get("cache_creation_input_tokens")?.as_u64()?;
+    let Some(split) = usage.get("cache_creation").filter(|v| !v.is_null()) else {
+        return Some(0);
+    };
+    let split = split.as_object()?;
+    let short = split.get("ephemeral_5m_input_tokens");
+    let long = split.get("ephemeral_1h_input_tokens");
+    let hourly = match long {
+        Some(value) => value.as_u64()?,
+        None => total.checked_sub(short?.as_u64()?)?,
+    };
+    let remainder = total.checked_sub(hourly)?;
+    if let Some(value) = short {
+        if value.as_u64()? != remainder {
+            return None;
+        }
+    }
+    Some(hourly)
 }
 
 impl Observation {
@@ -211,6 +259,15 @@ impl Observation {
             request,
             message: message_id,
             totals: usage.and_then(TokenUsage::from_record),
+            model: message
+                .get("model")
+                .and_then(nonempty_id)
+                .unwrap_or_default(),
+            speed: usage
+                .and_then(|usage| usage.get("speed"))
+                .and_then(nonempty_id)
+                .unwrap_or_default(),
+            write_1h: usage.and_then(hourly_writes),
         })
     }
 }
@@ -268,17 +325,33 @@ enum RequestKey<'a> {
     Message(&'a str),
 }
 
-struct RequestUsage {
+struct RequestUsage<'a> {
     first_at: i64,
     best: Option<(i64, TokenUsage)>,
     best_conflicts: bool,
     incomplete_at: Option<i64>,
+    model: Option<&'a str>,
+    speed: Option<&'a str>,
+    write_1h: Option<u64>,
 }
 
-impl RequestUsage {
-    fn add(&mut self, at: i64, totals: Option<TokenUsage>) {
+// Streamed fragments may omit metadata. A disagreement between two nonempty
+// values must not depend on the traversal order of the transcript files.
+fn merge_label<'a>(previous: &mut Option<&'a str>, label: &'a str) {
+    if !label.is_empty() {
+        *previous = Some(match *previous {
+            Some(old) if old != label => "",
+            _ => label,
+        });
+    }
+}
+
+impl<'a> RequestUsage<'a> {
+    fn add(&mut self, at: i64, observation: &'a Observation) {
         self.first_at = self.first_at.min(at);
-        if let Some(totals) = totals {
+        merge_label(&mut self.model, &observation.model);
+        merge_label(&mut self.speed, &observation.speed);
+        if let Some(totals) = observation.totals {
             // A request can appear across multiple streamed parts and copied
             // transcripts. Use the largest cumulative output once.
             let order = self
@@ -289,9 +362,13 @@ impl RequestUsage {
             match order {
                 Ordering::Greater => {
                     self.best = Some((at, totals));
+                    self.write_1h = observation.write_1h;
                     self.best_conflicts = false;
                 }
                 Ordering::Equal => {
+                    if self.write_1h != observation.write_1h {
+                        self.write_1h = None;
+                    }
                     self.best_conflicts |=
                         self.best.is_some_and(|(_, previous)| previous != totals);
                 }
@@ -315,16 +392,21 @@ struct Counter {
     cached: [Option<CachedWindow>; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct Summary {
+    tokens: TokenUsage,
+    models: Totals,
+}
+
 struct CachedWindow {
     start: i64,
     end: i64,
     next_at: Option<i64>,
-    totals: Option<TokenUsage>,
+    totals: Option<Summary>,
 }
 
 impl CachedWindow {
-    fn covers(self, start: i64, end: i64) -> bool {
+    fn covers(&self, start: i64, end: i64) -> bool {
         // Advancing the exclusive end does not change the result until it
         // includes another observation already present in the transcripts.
         self.start == start && self.end <= end && self.next_at.is_none_or(|at| end <= at)
@@ -332,7 +414,7 @@ impl CachedWindow {
 }
 
 impl Counter {
-    fn poll(&mut self, root: &Path, day: NaiveDate) -> io::Result<Option<TokenUsage>> {
+    fn poll(&mut self, root: &Path, day: NaiveDate) -> io::Result<Option<Summary>> {
         let start = local_midnight(day);
         let end = day.succ_opt().and_then(local_midnight);
         let Some((start, end)) = start.zip(end) else {
@@ -341,7 +423,7 @@ impl Counter {
         self.poll_range(root, start, end)
     }
 
-    fn poll_range(&mut self, root: &Path, start: i64, end: i64) -> io::Result<Option<TokenUsage>> {
+    fn poll_range(&mut self, root: &Path, start: i64, end: i64) -> io::Result<Option<Summary>> {
         let mut previous = std::mem::take(&mut self.cached);
         let mut paths = HashSet::new();
         collect_transcripts(root, &mut paths, 0)?;
@@ -356,11 +438,15 @@ impl Counter {
                 .scan(&path)?;
         }
         if changed {
-            previous = [None; 2];
+            previous = [None, None];
         }
         let hit = previous
             .iter()
-            .position(|window| window.is_some_and(|window| window.covers(start, end)))
+            .position(|window| {
+                window
+                    .as_ref()
+                    .is_some_and(|window| window.covers(start, end))
+            })
             .and_then(|position| previous[position].take());
         let window = hit.unwrap_or_else(|| CachedWindow {
             start,
@@ -378,11 +464,12 @@ impl Counter {
             .into_iter()
             .flatten()
             .find(|other| other.start != start);
+        let totals = window.totals.clone();
         self.cached = [Some(window), other];
-        Ok(window.totals)
+        Ok(totals)
     }
 
-    fn summarize(&self, start: i64, end: i64) -> Option<TokenUsage> {
+    fn summarize(&self, start: i64, end: i64) -> Option<Summary> {
         // Join formats where one copy includes only the assistant message ID.
         let mut aliases = HashMap::new();
         for observation in self
@@ -447,8 +534,11 @@ impl Counter {
                         best: None,
                         best_conflicts: false,
                         incomplete_at: None,
+                        model: None,
+                        speed: None,
+                        write_1h: None,
                     })
-                    .add(at, observation.totals);
+                    .add(at, observation);
             }
         }
         if !has_usage_data {
@@ -457,8 +547,24 @@ impl Counter {
         requests
             .values()
             .filter(|request| window.contains(&request.first_at))
-            .try_fold(TokenUsage::default(), |sum, request| {
-                sum.checked_add(request.totals()?)
+            .try_fold(Summary::default(), |mut summary, request| {
+                let usage = request.totals()?;
+                summary.tokens = summary.tokens.checked_add(usage)?;
+                let hourly = request.write_1h.unwrap_or_default();
+                let model = match (request.write_1h, request.speed) {
+                    (None, _) | (_, Some("")) => "",
+                    _ => request.model.unwrap_or_default(),
+                };
+                summary.models.add(
+                    model,
+                    request.speed.unwrap_or_default(),
+                    usage.input,
+                    usage.cache_read,
+                    usage.output,
+                    usage.cache_creation - hourly,
+                    hourly,
+                );
+                Some(summary)
             })
     }
 }
@@ -544,7 +650,7 @@ mod tests {
                 event(112, None, "old-msg", 11),
             ]),
         );
-        let totals = counter.summarize(100, 200).unwrap();
+        let totals = counter.summarize(100, 200).unwrap().tokens;
         assert_eq!(
             totals,
             TokenUsage {
@@ -556,6 +662,52 @@ mod tests {
         );
         assert_eq!(totals.without_cache(), 31);
         assert_eq!(totals.gross(), 212);
+    }
+
+    #[test]
+    fn groups_only_the_final_usage_per_request_by_model_speed_and_cache_duration() {
+        let mut first = event(100, Some("req1"), "msg1", 2);
+        first["message"]["model"] = "claude-opus-5-5".into();
+        first["message"]["usage"]["speed"] = "fast".into();
+        let mut final_part = event(101, None, "msg1", 8);
+        final_part["message"]["usage"]["cache_creation"] = serde_json::json!({
+            "ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 5
+        });
+        let mut second = event(103, Some("req2"), "msg2", 6);
+        second["message"]["model"] = "claude-sonnet-5-5".into();
+        second["message"]["usage"]["speed"] = "standard".into();
+        let mut counter = Counter::default();
+        counter.transcripts.insert(
+            "first".into(),
+            observations(&[first, final_part.clone(), final_part, second]),
+        );
+        let mut expected = Totals::default();
+        expected.add("claude-opus-5-5", "fast", 2, 90, 8, 2, 5);
+        expected.add("claude-sonnet-5-5", "standard", 2, 90, 6, 7, 0);
+        let summary = counter.summarize(100, 104).unwrap();
+        assert_eq!(summary.models, expected);
+        assert_eq!(summary.tokens.without_cache(), 32);
+        let mut after_reset = Totals::default();
+        after_reset.add("claude-sonnet-5-5", "standard", 2, 90, 6, 7, 0);
+        assert_eq!(counter.summarize(101, 104).unwrap().models, after_reset);
+    }
+
+    #[test]
+    fn invalid_cache_duration_keeps_volume_and_avoids_a_known_price() {
+        let mut message = event(100, None, "msg", 2);
+        message["message"]["model"] = "claude-sonnet-5-5".into();
+        message["message"]["usage"]["cache_creation"] = serde_json::json!({
+            "ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 20
+        });
+        let mut counter = Counter::default();
+        counter
+            .transcripts
+            .insert("file".into(), observations(&[message]));
+        let summary = counter.summarize(100, 101).unwrap();
+        let mut expected = Totals::default();
+        expected.add("", "", 2, 90, 2, 7, 0);
+        assert_eq!(summary.models, expected);
+        assert_eq!(summary.tokens.gross(), 101);
     }
 
     #[test]
@@ -572,7 +724,7 @@ mod tests {
             "second".into(),
             observations(&[event(108, Some("request"), "msg", 10)]),
         );
-        assert_eq!(counter.summarize(100, 200).unwrap().cache_read, 90);
+        assert_eq!(counter.summarize(100, 200).unwrap().tokens.cache_read, 90);
     }
 
     #[test]
@@ -607,7 +759,7 @@ mod tests {
                 synthetic,
             ]),
         );
-        assert_eq!(counter.summarize(100, 200).unwrap().output, 13);
+        assert_eq!(counter.summarize(100, 200).unwrap().tokens.output, 13);
     }
 
     #[test]
@@ -624,23 +776,30 @@ mod tests {
         file.flush().unwrap();
 
         let mut counter = Counter::default();
-        assert_eq!(
-            counter.poll(&root, day).unwrap(),
-            Some(TokenUsage::default())
-        );
+        assert_eq!(counter.poll(&root, day).unwrap(), Some(Summary::default()));
         writeln!(file).unwrap();
         file.flush().unwrap();
         assert_eq!(
-            counter.poll(&root, day).unwrap().unwrap().without_cache(),
+            counter
+                .poll(&root, day)
+                .unwrap()
+                .unwrap()
+                .tokens
+                .without_cache(),
             21
         );
         assert_eq!(
-            counter.poll(&root, day).unwrap().unwrap().without_cache(),
+            counter
+                .poll(&root, day)
+                .unwrap()
+                .unwrap()
+                .tokens
+                .without_cache(),
             21
         );
         assert_eq!(
             counter.poll(&root, day.succ_opt().unwrap()).unwrap(),
-            Some(TokenUsage::default())
+            Some(Summary::default())
         );
 
         drop(file);
@@ -694,7 +853,7 @@ mod tests {
             counter.totals_at(&root, moment(99), moment(199)).unwrap(),
             Some(28)
         );
-        for cached in counter.counter.cached.map(Option::unwrap) {
+        for cached in counter.counter.cached.iter().map(|v| v.as_ref().unwrap()) {
             assert_eq!(cached.end, 150);
             assert_eq!(cached.next_at, Some(199));
         }
@@ -702,7 +861,7 @@ mod tests {
             counter.totals_at(&root, moment(100), moment(200)).unwrap(),
             Some(33)
         );
-        assert_eq!(counter.counter.cached[0].unwrap().end, 200);
+        assert_eq!(counter.counter.cached[0].as_ref().unwrap().end, 200);
         assert_eq!(
             counter.totals_at(&root, moment(100), moment(200)).unwrap(),
             Some(33)

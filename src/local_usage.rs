@@ -1,12 +1,13 @@
 //! Read-only, incremental token activity from the session records on this PC.
 //! Counts cumulative deltas, not repeated last-token notifications. Disk I/O
 //! stays on a worker; the UI reads only its last complete snapshot.
+use crate::models::Totals;
 use chrono::{Local, NaiveDate, TimeZone};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Default)]
@@ -15,6 +16,7 @@ pub struct Snapshot {
     pub tokens: Option<u64>,
     pub breakdown: Option<TokenBreakdown>,
     at: Option<Instant>,
+    pub models: Totals,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,6 +145,7 @@ pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
                 tokens: usage.map(|usage| usage.tokens),
                 breakdown: usage.and_then(|usage| usage.breakdown),
                 at: Some(Instant::now()),
+                models: usage.map(|_| counter.models.clone()).unwrap_or_default(),
             };
             on_sample();
         });
@@ -160,6 +163,10 @@ pub fn diagnose() -> std::io::Result<()> {
         let started = Instant::now();
         let day = Local::now().date_naive();
         let usage = counter.poll(&root, day)?;
+        if sample == 0 {
+            let provider = crate::usage::ProviderId::ChatGpt;
+            println!("equivalent={:?} {:?}", counter.models.estimate(provider), counter.models.details(provider));
+        }
         let tokens = usage.tokens;
         println!(
             "day={day} local_tokens={tokens} scan_ms={}",
@@ -183,8 +190,26 @@ pub fn diagnose() -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, Hash, PartialEq, Eq)]
+struct Context {
+    model: String,
+    speed: String,
+}
+
+type ByContext = HashMap<Arc<Context>, TokenBreakdown>;
+
+fn record(by_context: &mut ByContext, context: &Arc<Context>, delta: TokenUsage) {
+    if let Some(parts) = delta.breakdown {
+        let entry = by_context.entry(context.clone()).or_default();
+        // Overflow also invalidates the overall breakdown, which gates publication.
+        *entry = entry.checked_add(parts).unwrap_or_default();
+    }
+}
+
 #[derive(Default)]
 struct Accumulator {
+    context: Arc<Context>,
+    daily: ByContext,
     high_water: Option<TokenUsage>,
     sum: TokenUsage,
     session_id: Option<String>,
@@ -195,7 +220,7 @@ struct Accumulator {
 struct CycleDeltas {
     since: SystemTime,
     first_observation: Option<SystemTime>,
-    deltas: Vec<(SystemTime, TokenUsage)>,
+    deltas: Vec<(SystemTime, TokenUsage, Arc<Context>)>,
 }
 
 impl CycleDeltas {
@@ -203,17 +228,19 @@ impl CycleDeltas {
         self.first_observation = Some(self.first_observation.map_or(at, |first| first.min(at)));
     }
 
-    fn total(&self, from: SystemTime, to: SystemTime) -> Option<TokenUsage> {
+    fn total(&self, from: SystemTime, to: SystemTime) -> Option<(TokenUsage, ByContext)> {
         if self.first_observation.is_none_or(|first| first >= to) {
             return None;
         }
         let mut total = TokenUsage::default();
-        for &(at, delta) in &self.deltas {
+        let mut by_context = ByContext::new();
+        for &(at, delta, ref context) in &self.deltas {
             if from <= at && at < to {
                 total.add(delta);
+                record(&mut by_context, context, delta);
             }
         }
-        Some(total)
+        Some((total, by_context))
     }
 }
 
@@ -229,6 +256,25 @@ impl Accumulator {
                 .and_then(|s| s.as_str())
                 .map(str::to_owned);
             self.created_at = timestamp.map(SystemTime::from);
+            return;
+        }
+        if v.get("type").and_then(|s| s.as_str()) == Some("turn_context") {
+            if self
+                .created_at
+                .zip(timestamp.map(SystemTime::from))
+                .is_some_and(|(created, at)| at < created)
+            {
+                return;
+            }
+            let payload = &v["payload"];
+            self.context = Arc::new(Context {
+                model: payload["model"].as_str().unwrap_or_default().to_owned(),
+                speed: payload["service_tier"]
+                    .as_str()
+                    .or_else(|| payload["speed"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
             return;
         }
         if v.get("type").and_then(|s| s.as_str()) != Some("event_msg")
@@ -306,10 +352,11 @@ impl Accumulator {
         if delta.tokens > 0 || total.tokens > 0 && delta.breakdown.is_none() {
             if ts >= start && ts < end {
                 self.sum.add(delta);
+                record(&mut self.daily, &self.context, delta);
             }
             if let Some(cycle) = &mut self.cycle {
                 if exact_time >= cycle.since {
-                    cycle.deltas.push((exact_time, delta));
+                    cycle.deltas.push((exact_time, delta, self.context.clone()));
                 }
             }
         }
@@ -358,7 +405,10 @@ impl FileState {
             }
             self.offset += n as u64;
             // Most bytes are message/tool contents. Never parse those.
-            if !(line.contains("\"session_meta\"") || line.contains("\"token_count\"")) {
+            if !(line.contains("\"session_meta\"")
+                || line.contains("\"token_count\"")
+                || line.contains("\"turn_context\""))
+            {
                 continue;
             }
             if let Ok(v) = serde_json::from_str(&line) {
@@ -372,6 +422,7 @@ impl FileState {
 }
 #[derive(Default)]
 struct Counter {
+    models: Totals,
     day: Option<NaiveDate>,
     files: HashMap<PathBuf, FileState>,
 }
@@ -400,6 +451,7 @@ impl Counter {
         end: i64,
         cycle: Option<(SystemTime, SystemTime, SystemTime)>,
     ) -> std::io::Result<Option<TokenUsage>> {
+        self.models = Totals::default();
         let mut paths = Vec::new();
         collect(&root.join("sessions"), &mut paths, 0)?;
         let archived = root.join("archived_sessions");
@@ -408,7 +460,7 @@ impl Counter {
         }
         let known: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         self.files.retain(|path, _| known.contains(path.as_path()));
-        let mut sessions: HashMap<String, TokenUsage> = HashMap::new();
+        let mut sessions: HashMap<String, (TokenUsage, ByContext)> = HashMap::new();
         for path in paths {
             let state = self
                 .files
@@ -426,7 +478,7 @@ impl Counter {
                 };
                 total
             } else {
-                state.count.sum
+                (state.count.sum, state.count.daily.clone())
             };
             let key = state
                 .count
@@ -434,25 +486,46 @@ impl Counter {
                 .clone()
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             // Moving/copying an archived session must not count it twice.
-            sessions
-                .entry(key)
-                .and_modify(|selected| {
-                    if candidate.tokens > selected.tokens {
+            match sessions.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let selected = entry.get_mut();
+                    if candidate.0.tokens > selected.0.tokens {
                         *selected = candidate;
-                    } else if candidate.tokens == selected.tokens
-                        && candidate.breakdown != selected.breakdown
-                    {
-                        selected.breakdown = None;
+                    } else if candidate.0.tokens == selected.0.tokens {
+                        if candidate.0.breakdown != selected.0.breakdown {
+                            selected.0.breakdown = None;
+                        } else if candidate.1 != selected.1 {
+                            // Conflicting copies cannot establish a reliable model.
+                            selected.1.clear();
+                            record(&mut selected.1, &Arc::default(), selected.0);
+                        }
                     }
-                })
-                .or_insert(candidate);
+                }
+            }
         }
         if sessions.is_empty() {
             return Ok(None);
         }
         let mut sum = TokenUsage::default();
-        for usage in sessions.into_values() {
+        for (usage, by_context) in sessions.into_values() {
             sum.add(usage);
+            for (context, parts) in by_context {
+                self.models.add(
+                    &context.model,
+                    &context.speed,
+                    parts.uncached_input,
+                    parts.cached_input,
+                    parts.output,
+                    0,
+                    0,
+                );
+            }
+        }
+        if sum.breakdown.is_none() {
+            self.models = Totals::default();
         }
         Ok(Some(sum))
     }
@@ -466,7 +539,11 @@ pub struct CycleCounter {
 }
 
 impl CycleCounter {
-    pub fn totals(&mut self, from: SystemTime, to: SystemTime) -> std::io::Result<Option<u64>> {
+    pub fn sample(
+        &mut self,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> std::io::Result<Option<(u64, Totals)>> {
         let Some(root) = std::env::var_os("CODEX_HOME")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
@@ -474,7 +551,8 @@ impl CycleCounter {
         else {
             return Ok(None);
         };
-        self.totals_in(&root, from, to)
+        let count = self.totals_in(&root, from, to)?;
+        Ok(count.map(|tokens| (tokens, self.counter.models.clone())))
     }
 
     fn totals_in(
@@ -590,7 +668,7 @@ mod tests {
         }
 
         assert_eq!(fork.sum.tokens, 4);
-        let cycle = fork.cycle.unwrap().total(from, to).unwrap();
+        let (cycle, _) = fork.cycle.unwrap().total(from, to).unwrap();
         assert_eq!(cycle.tokens, 4);
         assert_eq!(cycle.breakdown.unwrap().without_cache(), 3);
     }
@@ -608,6 +686,45 @@ mod tests {
         value["payload"]["info"]["total_token_usage"] = usage(sum);
         value["payload"]["info"]["last_token_usage"] = usage(last);
         value
+    }
+
+    #[test]
+    fn model_switch_applies_only_to_new_deltas_for_day_and_cycle() {
+        let root = std::env::temp_dir().join(format!("widget-models-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join("rollout.jsonl");
+        let records = [
+            serde_json::json!({"type":"turn_context","payload":{"model":"first","service_tier":"fast"}}),
+            described_event(100, [5, 10, 3], [5, 10, 3]),
+            serde_json::json!({"type":"turn_context","payload":{"model":"second"}}),
+            described_event(101, [5, 10, 3], [5, 10, 3]),
+            described_event(102, [9, 12, 4], [4, 2, 1]),
+        ];
+        fs::write(
+            &path,
+            records
+                .iter()
+                .map(|record| format!("{record}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let mut day = Counter::default();
+        day.poll_files(&root, 100, 103, None).unwrap();
+        let mut expected = Totals::default();
+        expected.add("second", "", 4, 2, 1, 0, 0);
+        let mut cycle = CycleCounter::default();
+        let time = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(
+            cycle.totals_in(&root, time(101), time(103)).unwrap(),
+            Some(5)
+        );
+        assert_eq!(cycle.counter.models, expected);
+        expected.add("first", "fast", 5, 10, 3, 0, 0);
+        assert_eq!(day.models, expected);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(sessions).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

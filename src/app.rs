@@ -784,11 +784,12 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
     let desktop_weekly_observed_at = desktop
         .filter(|windows| windows.weekly().is_some())
         .and_then(|_| crate::usage::claude_desktop::weekly_observed_at());
-    entry.cycle_lines = crate::cycle_usage::lines(
+    let (cycles, cycle_card) = crate::cycle_usage::lines(
         id,
         if external { UsageWindows::default() } else { entry.windows },
         desktop_weekly_observed_at,
     );
+    entry.cycle_lines = cycles;
 
     let displayed = entry.windows.displayed();
     let first = displayed.first().copied();
@@ -883,7 +884,10 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
     }
     if id == ProviderId::ChatGpt {
         let today = chrono::Local::now().date_naive();
-        apply_local_token_usage(entry, crate::local_usage::latest());
+        let local = crate::local_usage::latest();
+        let models = local.models.clone();
+        apply_local_token_usage(entry, local);
+        apply_estimate(entry, id, &models, cycle_card);
         let credits = crate::reset_credits::latest();
         entry.credits_title = credits.title;
         entry.credits_value = credits.value;
@@ -908,13 +912,35 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.credits_count_text.clear();
         entry.credits_expiry_text.clear();
         if id == ProviderId::Claude {
-            apply_claude_token_usage(entry, crate::claude_local_usage::latest().totals);
+            let local = crate::claude_local_usage::latest();
+            apply_claude_token_usage(entry, local.totals);
+            apply_estimate(entry, id, &local.models, cycle_card);
         } else {
             entry.today_micro.clear();
             entry.today_title.clear();
             entry.tokens_today_text = format!("{}: -", strings.tokens_today_prefix);
         }
     };
+}
+
+fn apply_estimate(
+    entry: &mut ProviderUiState,
+    id: ProviderId,
+    totals: &crate::models::Totals,
+    cycle: Option<String>,
+) {
+    if let Some(units) = totals.estimate(id) {
+        let value = crate::codex_tokens::format_tokens(units);
+        entry.today_title = "Hoje · estimativa".into();
+        entry.today_micro = format!("≈ {value} equiv.");
+        if let Some(cycle) = cycle {
+            entry.today_micro.push('\n');
+            entry.today_micro.push_str(&cycle);
+        }
+        let reference = if id == ProviderId::Claude { "Opus 5.5" } else { "GPT-6.3 Astra" };
+        entry.token_breakdown.insert(0, format!("Hoje ≈ {value} equiv. · base {reference}"));
+    }
+    entry.token_breakdown.extend(totals.details(id));
 }
 
 fn set_daily_token_amount(entry: &mut ProviderUiState, amount: Option<u64>) {

@@ -10,6 +10,8 @@ mod claude_local_usage;
 mod codex_tokens;
 mod creds;
 mod cycle_usage;
+mod calibration;
+mod models;
 mod diag;
 mod external_usage;
 mod history;

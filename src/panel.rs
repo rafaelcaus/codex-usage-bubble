@@ -12,7 +12,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::LocaleStrings;
@@ -21,9 +25,7 @@ use crate::os::{to_utf16_nul as wide_str, Rgb as Color};
 use crate::usage::ProviderId;
 
 const CLASS_NAME: &str = "ClaudeCodeUsageBubblePanel";
-// Fork (Rafael): widened + taller — weekly bar row plus "reset" and "tokens"
-// detail lines (5h row removed: Pro plan = weekly credits only).
-const PANEL_W_LOGICAL: i32 = 380;
+const PANEL_W_LOGICAL: i32 = 422;
 const PANEL_H_LOGICAL: i32 = 264;
 const CODEX_PANEL_H_LOGICAL: i32 = 356;
 const CLAUDE_PANEL_H_LOGICAL: i32 = 294;
@@ -126,7 +128,7 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
     }
     let dpi = unsafe { GetDpiForWindow(anchor_hwnd).max(96) };
     let panel_w = scale_to_dpi(PANEL_W_LOGICAL, dpi);
-    let panel_h = panel_height(&data, dpi);
+    let panel_h = visible_height(&data, dpi, work_area(anchor_rect));
     let (x, y) = place_near(anchor_rect, panel_w, panel_h);
 
     let existing_hwnd = lock_state().as_ref().map(|p| p.hwnd);
@@ -155,6 +157,7 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
             panel_h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        sync_scrollbar(hwnd, true);
         let _ = InvalidateRect(hwnd, None, true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetForegroundWindow(hwnd);
@@ -172,6 +175,72 @@ fn panel_height(data: &PanelData, dpi: u32) -> i32 {
         + (line_count - 1) * scale_to_dpi(DETAIL_STEP_LOGICAL, dpi)
         + scale_to_dpi(DETAIL_HEIGHT_LOGICAL, dpi);
     scale_to_dpi(base, dpi).max(detail_bottom + scale_to_dpi(PADDING_LOGICAL, dpi))
+}
+
+fn visible_height(data: &PanelData, dpi: u32, bounds: RECT) -> i32 {
+    let available = (bounds.bottom - bounds.top).max(1);
+    panel_height(data, dpi).min(available * 4 / 5)
+}
+
+fn visible_rows(data: &PanelData, dpi: u32, height: i32) -> usize {
+    let space = height - details_top(data.windows.displayed().len(), dpi)
+        - scale_to_dpi(PADDING_LOGICAL, dpi);
+    let step = scale_to_dpi(DETAIL_STEP_LOGICAL, dpi);
+    let row = scale_to_dpi(DETAIL_HEIGHT_LOGICAL, dpi);
+    (1 + (space - row).max(0) / step) as usize
+}
+
+fn scrollbar(hwnd: HWND) -> SCROLLINFO {
+    let mut info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetScrollInfo(hwnd, SB_VERT, &mut info);
+    }
+    info
+}
+
+fn sync_scrollbar(hwnd: HWND, reset: bool) {
+    let mut rect = RECT::default();
+    let dpi = unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+        GetDpiForWindow(hwnd).max(96)
+    };
+    let mut info = scrollbar(hwnd);
+    {
+        let guard = lock_state();
+        let Some(panel) = guard.as_ref() else { return };
+        info.nPage = visible_rows(&panel.data, dpi, rect.bottom) as u32;
+        info.nMax = detail_lines(&panel.data).count().max(1) as i32 - 1;
+    }
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if reset {
+        info.nPos = 0;
+    }
+    unsafe {
+        SetScrollInfo(hwnd, SB_VERT, &info, true);
+    }
+}
+
+fn scroll(hwnd: HWND, action: SCROLLBAR_COMMAND, rows: i32) {
+    let mut info = scrollbar(hwnd);
+    info.nPos = match action {
+        SB_LINEUP => info.nPos - rows,
+        SB_LINEDOWN => info.nPos + rows,
+        SB_PAGEUP => info.nPos - info.nPage as i32,
+        SB_PAGEDOWN => info.nPos + info.nPage as i32,
+        SB_THUMBPOSITION | SB_THUMBTRACK => info.nTrackPos,
+        SB_TOP => 0,
+        SB_BOTTOM => info.nMax,
+        _ => return,
+    };
+    info.fMask = SIF_POS;
+    unsafe {
+        SetScrollInfo(hwnd, SB_VERT, &info, true);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
 }
 
 fn details_top(quota_count: usize, dpi: u32) -> i32 {
@@ -274,7 +343,7 @@ pub fn refresh_data(data: PanelData) {
             return;
         }
         let dpi = unsafe { GetDpiForWindow(p.hwnd).max(96) };
-        let height = panel_height(&data, dpi);
+        let height = visible_height(&data, dpi, work_area(p.anchor));
         p.data = data;
         (p.hwnd, p.anchor, height)
     };
@@ -287,6 +356,7 @@ pub fn refresh_data(data: PanelData) {
                 hwnd, HWND::default(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        sync_scrollbar(hwnd, false);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -308,6 +378,29 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEWHEEL => {
+            let delta = (wparam.0 >> 16) as i16 as i32;
+            let rows = (delta.abs() * 3 / WHEEL_DELTA as i32).max(1);
+            scroll(hwnd, if delta < 0 { SB_LINEDOWN } else { SB_LINEUP }, rows);
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            scroll(hwnd, SCROLLBAR_COMMAND((wparam.0 & 0xffff) as i32), 1);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_UP => scroll(hwnd, SB_LINEUP, 1),
+                VK_DOWN => scroll(hwnd, SB_LINEDOWN, 1),
+                VK_PRIOR => scroll(hwnd, SB_PAGEUP, 1),
+                VK_NEXT => scroll(hwnd, SB_PAGEDOWN, 1),
+                VK_HOME => scroll(hwnd, SB_TOP, 1),
+                VK_END => scroll(hwnd, SB_BOTTOM, 1),
+                VK_ESCAPE => hide(),
+                _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+            LRESULT(0)
+        }
         WM_KILLFOCUS => {
             // Close the panel when it loses focus. Use ShowWindow rather than
             // DestroyWindow so we can re-show it next click without re-creating.
@@ -406,7 +499,9 @@ fn paint(hwnd: HWND, hdc: HDC) {
         let text_w = rc.right - 2 * scaled(PADDING_LOGICAL);
         let mut line_y = details_top(windows.len(), dpi);
         let line_step = scaled(DETAIL_STEP_LOGICAL);
-        for line in detail_lines(&data) {
+        let first = scrollbar(hwnd).nPos.max(0) as usize;
+        let rows = visible_rows(&data, dpi, rc.bottom);
+        for line in detail_lines(&data).skip(first).take(rows) {
             draw_text(
                 hdc,
                 line,
@@ -543,7 +638,7 @@ fn draw_text(
             hdc,
             &mut text_w,
             &mut rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         SelectObject(hdc, old_font);
         let _ = DeleteObject(font);
@@ -569,8 +664,8 @@ fn clone_data() -> Option<PanelData> {
     })
 }
 
-fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
-    let bounds = unsafe {
+fn work_area(anchor: RECT) -> RECT {
+    unsafe {
         let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -588,7 +683,11 @@ fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
                 bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
             }
         }
-    };
+    }
+}
+
+fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
+    let bounds = work_area(anchor);
     let below = anchor.bottom + 8;
     let y = if below + panel_h <= bounds.bottom {
         below
@@ -605,6 +704,8 @@ fn place_near(anchor: RECT, panel_w: i32, panel_h: i32) -> (i32, i32) {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    static NATIVE_PANEL: Mutex<()> = Mutex::new(());
 
     fn fixture(model: ProviderId) -> PanelData {
         let mut data = PanelData {
@@ -683,10 +784,47 @@ mod preview_tests {
     }
 
     #[test]
+    fn long_model_lists_scroll_to_last_row_and_clamp_after_refresh() {
+        let _native = NATIVE_PANEL.lock().unwrap();
+        let mut data = fixture(ProviderId::ChatGpt);
+        data.cycle_lines.extend((0..80).map(|i| format!("Modelo {i}")));
+        let count = detail_lines(&data).count();
+        let anchor = RECT { left: 0, top: 0, right: 100, bottom: 75 };
+        for dpi in [96, 120, 144, 192] {
+            let bounds = RECT { bottom: 720, ..Default::default() };
+            let height = visible_height(&data, dpi, bounds);
+            assert_eq!(height, 576);
+            let rows = visible_rows(&data, dpi, height);
+            assert!(rows > 0 && rows < count);
+        }
+        register_class();
+        let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, 420).unwrap();
+        *lock_state() = Some(PanelState { hwnd, anchor, data });
+        sync_scrollbar(hwnd, true);
+        assert_eq!(scrollbar(hwnd).nPos, 0);
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(((-120i16 as u16) as usize) << 16), LPARAM(0));
+        }
+        assert_eq!(scrollbar(hwnd).nPos, 3);
+        scroll(hwnd, SB_BOTTOM, 1);
+        let last = scrollbar(hwnd);
+        assert_eq!(last.nPos as usize + last.nPage as usize, count);
+        sync_scrollbar(hwnd, false);
+        assert_eq!(scrollbar(hwnd).nPos, last.nPos);
+        let mut short = fixture(ProviderId::ChatGpt);
+        short.cycle_lines.clear();
+        short.token_breakdown.clear();
+        refresh_data(short);
+        assert!(scrollbar(hwnd).nPos < last.nPos);
+        destroy();
+    }
+
+    #[test]
     fn render_native_token_details_preview_when_requested() {
         let Some(path) = std::env::var_os("CODEX_WIDGET_PANEL_PREVIEW") else {
             return;
         };
+        let _native = NATIVE_PANEL.lock().unwrap();
         let model = if std::env::var("CODEX_WIDGET_PREVIEW_PROVIDER").as_deref() == Ok("claude") {
             ProviderId::Claude
         } else {
@@ -699,8 +837,8 @@ mod preview_tests {
         let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, panel_height(&initial, 96)).unwrap();
         let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
         let width = scale_to_dpi(PANEL_W_LOGICAL, dpi);
-        let height = panel_height(&data, dpi);
         let anchor = RECT { left: 0, top: 0, right: 100, bottom: 75 };
+        let height = visible_height(&data, dpi, work_area(anchor));
         unsafe {
             let _ = SetWindowPos(
                 hwnd, HWND::default(), 0, 0, width, panel_height(&initial, dpi),
