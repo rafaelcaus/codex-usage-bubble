@@ -408,7 +408,6 @@ pub fn set_presentation(hwnd: HWND, view: u8, both: bool) {
         let Some(b) = windows.get_mut(&(hwnd.0 as isize)) else {
             return;
         };
-        b.view = view.min(2);
         let providers = if both {
             vec![ProviderId::ChatGpt, ProviderId::Claude]
         } else {
@@ -428,7 +427,31 @@ pub fn set_presentation(hwnd: HWND, view: u8, both: bool) {
     }
     sync_pulse_timer(hwnd);
     sync_time_progress_timer(hwnd);
-    render(hwnd);
+    set_format(hwnd, view);
+}
+
+pub fn format(hwnd: HWND) -> Option<u8> {
+    lock_bubbles().get(&(hwnd.0 as isize)).map(|b| b.view)
+}
+
+pub fn set_format(hwnd: HWND, view: u8) {
+    if let Some(b) = lock_bubbles().get_mut(&(hwnd.0 as isize)) {
+        b.view = view.min(2);
+    }
+    render_with_anchor(hwnd, true);
+}
+
+fn format_button_rect(dpi: u32) -> RECT {
+    let px = |n| scale_to_dpi(n, dpi);
+    let edge = px(SHADOW_MARGIN_LOGICAL) + px(5);
+    RECT { left: edge, top: edge, right: edge + px(17), bottom: edge + px(17) }
+}
+
+pub fn is_format_point(hwnd: HWND, point: POINT) -> bool {
+    lock_bubbles().get(&(hwnd.0 as isize)).is_some_and(|b| {
+        let r = format_button_rect(b.dpi);
+        (r.left..r.right).contains(&point.x) && (r.top..r.bottom).contains(&point.y)
+    })
 }
 
 pub fn menu_model(hwnd: HWND) -> Option<ProviderId> {
@@ -903,6 +926,9 @@ fn hit_test_point(hwnd: HWND, pt: POINT) -> LRESULT {
         if GetWindowRect(hwnd, &mut r).is_err() {
             return LRESULT(HTNOWHERE as isize);
         }
+    }
+    if is_format_point(hwnd, POINT { x: pt.x-r.left, y: pt.y-r.top }) {
+        return LRESULT(HTCLIENT as isize);
     }
     let w = r.right - r.left;
     let h = r.bottom - r.top;
@@ -2281,6 +2307,7 @@ impl Frame {
                 )
             })
             .collect();
+        rings[0].provider_rect.left = rings[0].provider_rect.left.max(format_button_rect(dpi).right + scale_to_dpi(2, dpi));
         let column = scale_to_dpi(width, dpi);
         let w = column * items.len() as i32 + 2 * rings[0].shadow_margin;
         let h = rings.iter().map(|r| r.canvas_h).max().unwrap();
@@ -2363,15 +2390,36 @@ impl Frame {
     }
     fn text(&self, dc: HDC, items: &[PaintInputs]) {
         if self.view != 0 {
-            return views::text(dc, self.view, self.width, self.dpi, items);
+            views::text(dc, self.view, self.width, self.dpi, items);
+        } else {
+            for (l, item) in self.rings.iter().zip(items) {
+                paint_bubble_text(dc, l, item);
+            }
         }
-        for (l, item) in self.rings.iter().zip(items) {
-            paint_bubble_text(dc, l, item);
+        let r = format_button_rect(self.dpi);
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(dc, COLORREF(Color::from_hex("#414664").into_colorref()));
+            let radius = scale_to_dpi(6, self.dpi);
+            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+            let font = create_font(scale_to_dpi(14, self.dpi), &wide_str("Segoe UI Symbol"), 600);
+            SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(Color::from_hex("#8DEBE7").into_colorref()));
+            draw_text_in_rect(dc, &r, "↻", DT_CENTER);
+            let _ = RestoreDC(dc, saved);
+            let _ = DeleteObject(font);
         }
     }
 }
 
 fn render(hwnd: HWND) {
+    render_with_anchor(hwnd, false);
+}
+
+fn render_with_anchor(hwnd: HWND, keep_origin: bool) {
     let (size_logical, dpi, view, items) = {
         let windows = lock_bubbles();
         let Some(b) = windows.get(&(hwnd.0 as isize)) else {
@@ -2476,7 +2524,7 @@ fn render(hwnd: HWND) {
         let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(hwnd, screen_dc);
-        if resized {
+        if resized && !keep_origin {
             clamp_into_work_area(hwnd);
         }
     }
@@ -2947,6 +2995,21 @@ mod metric_layout_tests {
                 set_presentation(hwnd,view,false);
                 assert_eq!(provider_at(hwnd,POINT{x:w-1,y:h-1},false),Some(ProviderId::ChatGpt));
             }
+        }
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND::default(), 850, 570, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let anchor = position(hwnd).unwrap();
+        let button = {
+            let windows = lock_bubbles();
+            format_button_rect(windows[&(hwnd.0 as isize)].dpi)
+        };
+        let p = POINT { x:button.left+3, y:button.top+3 };
+        for view in [1,2,0,1,2,0] {
+            set_format(hwnd, view);
+            assert_eq!(position(hwnd), Some(anchor));
+            assert!(is_format_point(hwnd,p));
+            assert_eq!(hit_test_point(hwnd, POINT{x:anchor.0+p.x,y:anchor.1+p.y}).0, HTCLIENT as isize);
         }
         destroy(hwnd);
     }

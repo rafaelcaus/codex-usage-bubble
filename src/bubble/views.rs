@@ -133,7 +133,9 @@ pub(super) fn background(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) 
         } else {
             TEAL
         };
-        fill_rounded_rect(&mut pix, a, b, c, d, c / 2., accent);
+        if index != 0 {
+            fill_rounded_rect(&mut pix, a, b, c, d, c / 2., accent);
+        }
         if !l.strip {
             bar(
                 &mut pix,
@@ -275,7 +277,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
                 } else {
                     p.quota_label.clone()
                 };
-            label(25, 102, 16, 12, WHITE, DT_LEFT, provider(p.model));
+            label(if index == 0 { 30 } else { 25 }, 110, 16, 12, WHITE, DT_LEFT, provider(p.model));
             label(103, end - 47, 16, 11, MUTED, DT_CENTER, &time);
             label(end - 45, end, 16, 16, TEAL, DT_RIGHT, &pct);
             if l.usage(p) {
@@ -284,7 +286,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
             }
             continue;
         }
-        label(25, end - 101, 18, 14, WHITE, DT_LEFT, provider(p.model));
+        label(if index == 0 { 30 } else { 25 }, end - 101, 18, 14, WHITE, DT_LEFT, provider(p.model));
         label(
             end - 97,
             end - 54,

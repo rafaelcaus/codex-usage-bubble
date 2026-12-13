@@ -419,7 +419,7 @@ fn sync_widget() {
     let mut position = settings.bubble_positions.get(kind);
     if let Some((previous, hwnd)) = current {
         if previous == kind {
-            bubble::set_presentation(hwnd, settings.widget_view, both);
+            bubble::set_presentation(hwnd, crate::preferences::draft_format().unwrap_or(settings.widget_view), both);
             return;
         }
         // The window's base provider is fixed at creation. Keep its screen position.
@@ -461,7 +461,7 @@ fn sync_widget() {
         if !settings.widget_visible {
             bubble::set_user_visible(hwnd, false);
         }
-        bubble::set_presentation(hwnd, settings.widget_view, both);
+        bubble::set_presentation(hwnd, crate::preferences::draft_format().unwrap_or(settings.widget_view), both);
         if let Some(s) = lock_state().as_mut() {
             s.bubbles.insert(kind, SendHwnd::from_hwnd(hwnd));
         }
@@ -515,7 +515,20 @@ unsafe extern "system" fn msg_wnd_proc(
 
 // ---------- Bubble callbacks ----------
 
+pub(crate) const PREVIEW_FORMAT: u32 = 200;
+pub(crate) const END_FORMAT_PREVIEW: u32 = 203;
+
 fn on_bubble_click(hwnd: HWND, model: ProviderId, point: POINT) {
+    if bubble::is_format_point(hwnd, point) {
+        if let Some(current) = bubble::format(hwnd) {
+            let next = (current + 1) % 3;
+            if !crate::preferences::preview_format(next) {
+                update_settings(|s| s.settings.widget_view = next);
+                bubble::set_format(hwnd, next);
+            }
+        }
+        return;
+    }
     if bubble::is_toggle_point(hwnd, point) {
         toggle_compact_mode();
         return;
@@ -563,6 +576,15 @@ fn on_bubble_resized(_model: ProviderId, size_logical: i32) {
 }
 
 fn on_menu_command(id: u32, _owner_hwnd: HWND) {
+    if (PREVIEW_FORMAT..=END_FORMAT_PREVIEW).contains(&id) {
+        let target = lock_state().as_ref().and_then(|s| {
+            let hwnd = s.bubbles.values().next()?.to_hwnd();
+            let view = if id == END_FORMAT_PREVIEW { s.settings.widget_view } else { (id - PREVIEW_FORMAT) as u8 };
+            Some((hwnd, view))
+        });
+        if let Some((hwnd, view)) = target { bubble::set_format(hwnd, view); }
+        return;
+    }
     let id = (id & 0xFFFF) as u16;
     match id {
         IDM_REFRESH => spawn_poll_thread(),

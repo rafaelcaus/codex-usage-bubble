@@ -235,6 +235,24 @@ fn reveal_hidden_tab_target(h: HWND, focus: HWND, reverse: bool) -> Option<HWND>
     layout(h);
     Some(next.hwnd)
 }
+pub fn draft_format() -> Option<u8> {
+    lock().as_ref().map(|s| s.settings.widget_view)
+}
+
+pub fn preview_format(view: u8) -> bool {
+    let target = {
+        let mut dialog = lock();
+        let Some(s) = dialog.as_mut() else { return false; };
+        s.settings.widget_view = view;
+        (s.hwnd, s.action)
+    };
+    for button in VIEW..=VIEW_END {
+        unsafe { let _ = InvalidateRect(get(target.0, button), None, true); }
+    }
+    (target.1)(crate::app::PREVIEW_FORMAT + u32::from(view), target.0);
+    true
+}
+
 pub fn show(settings: Settings, startup: bool, apply: fn(Settings, bool), action: fn(u32, HWND)) {
     let existing = lock().as_ref().map(|s| s.hwnd);
     if let Some(hwnd) = existing {
@@ -1145,12 +1163,7 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                     }
                 }
                 VIEW..=VIEW_END => {
-                    if let Some(s) = lock().as_mut() {
-                        s.settings.widget_view = (id - VIEW) as u8;
-                    }
-                    for button in VIEW..=VIEW_END {
-                        let _ = InvalidateRect(get(h, button), None, true);
-                    }
+                    preview_format((id - VIEW) as u8);
                 }
                 NAV..=1002 => {
                     if let Some(s) = lock().as_mut() {
@@ -1248,7 +1261,9 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            if let Some(s) = lock().take() {
+            let closing = lock().take();
+            if let Some(s) = closing {
+                (s.action)(crate::app::END_FORMAT_PREVIEW, h);
                 for f in s.fonts {
                     let _ = DeleteObject(f);
                 }
@@ -1316,13 +1331,16 @@ mod tests {
     #[test]
     fn widget_view_stays_in_draft_until_save() {
         static SAVED: AtomicUsize = AtomicUsize::new(usize::MAX);
+        static EVENT: AtomicUsize = AtomicUsize::new(0);
         let _serial = TEST_DIALOG.lock().unwrap();
         let open = || create(Settings::default(), false, |s, _| {
             SAVED.store(s.widget_view.into(), Ordering::SeqCst);
-        }, action).unwrap();
+        }, |id, _| { EVENT.store(id as usize, Ordering::SeqCst); }).unwrap();
         let h = open();
         command(h, VIEW_END);
+        assert_eq!(EVENT.load(Ordering::SeqCst), (crate::app::PREVIEW_FORMAT + 2) as usize);
         command(h, CANCEL);
+        assert_eq!(EVENT.load(Ordering::SeqCst), crate::app::END_FORMAT_PREVIEW as usize);
         assert_eq!(SAVED.load(Ordering::SeqCst), usize::MAX);
         for id in VIEW..=VIEW_END {
             let h = open();
