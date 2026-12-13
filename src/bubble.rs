@@ -44,6 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::os::dpi::scale as scale_to_dpi;
 use crate::os::{to_utf16_nul as wide_str, Rgb as Color};
 
+mod views;
+
 const TIMER_FULLSCREEN_CHECK: usize = 5;
 const TIMER_PULSE: usize = 6;
 const TIMER_TIME_PROGRESS: usize = 7;
@@ -291,19 +293,27 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
             model: config.model,
             size_logical: initial_size_logical,
             dpi,
-            session_pct: config.session_pct,
-            session_text: config.session_text,
-            session_resets_at: config.session_resets_at,
-            weekly_pct: config.weekly_pct,
-            weekly_text: config.weekly_text,
-            weekly_resets_at: config.weekly_resets_at,
-            today_text: config.today_text,
-            today_title: config.today_title,
-            credits_title: config.credits_title,
-            credits_text: config.credits_text,
-            quota_label: config.quota_label,
-            secondary_label: config.secondary_label,
-            quota_duration_secs: config.quota_duration_secs,
+            view: 0,
+            menu_model: config.model,
+            items: vec![PaintInputs {
+                model: config.model,
+                compact: config.compact,
+                pulse_phase: 0,
+                is_dark: true,
+                session_pct: config.session_pct,
+                session_text: config.session_text,
+                session_resets_at: config.session_resets_at,
+                weekly_pct: config.weekly_pct,
+                weekly_text: config.weekly_text,
+                weekly_resets_at: config.weekly_resets_at,
+                today_text: config.today_text,
+                today_title: config.today_title,
+                credits_title: config.credits_title,
+                credits_text: config.credits_text,
+                quota_label: config.quota_label,
+                secondary_label: config.secondary_label,
+                quota_duration_secs: config.quota_duration_secs,
+            }],
             is_dark: config.is_dark,
             compact: config.compact,
             pointer: None,
@@ -379,40 +389,77 @@ pub fn is_compact(hwnd: HWND) -> bool {
         .is_some_and(|b| b.compact)
 }
 pub fn set_compact(hwnd: HWND, compact: bool) {
-    let geometry = {
+    {
         let mut bubbles = lock_bubbles();
         let Some(b) = bubbles.get_mut(&(hwnd.0 as isize)) else {
             return;
         };
-        if b.compact == compact {
-            return;
-        }
         b.compact = compact;
-        (
-            b.size_logical,
-            b.dpi,
-            b.weekly_pct.is_some(),
-            b.model,
-            card_sections(&b.today_text),
-        )
-    };
-    let (width, dpi, dual, model, mask) = geometry;
-    unsafe {
-        let w = scale_to_dpi(width + 2 * SHADOW_MARGIN_LOGICAL, dpi);
-        let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact, mask), dpi);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND::default(),
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        for item in &mut b.items {
+            item.compact = compact;
+        }
     }
-    clamp_into_work_area(hwnd);
     render(hwnd);
 }
+
+pub fn set_presentation(hwnd: HWND, view: u8, both: bool) {
+    {
+        let mut windows = lock_bubbles();
+        let Some(b) = windows.get_mut(&(hwnd.0 as isize)) else {
+            return;
+        };
+        b.view = view.min(2);
+        let providers = if both {
+            vec![ProviderId::ChatGpt, ProviderId::Claude]
+        } else {
+            vec![b.model]
+        };
+        b.items = providers
+            .into_iter()
+            .map(|id| {
+                b.items
+                    .iter()
+                    .find(|i| i.model == id)
+                    .cloned()
+                    .unwrap_or_else(|| PaintInputs::waiting(id, b.compact))
+            })
+            .collect();
+        b.menu_model = b.model;
+    }
+    sync_pulse_timer(hwnd);
+    sync_time_progress_timer(hwnd);
+    render(hwnd);
+}
+
+pub fn menu_model(hwnd: HWND) -> Option<ProviderId> {
+    lock_bubbles().get(&(hwnd.0 as isize)).map(|b| b.menu_model)
+}
+
+fn slot(view: u8, count: usize, width: i32, height: i32, point: POINT) -> usize {
+    usize::from(
+        count == 2
+            && if view == 1 {
+                point.y >= height / 2
+            } else {
+                point.x >= width / 2
+            },
+    )
+}
+
+fn provider_at(hwnd: HWND, point: POINT, menu: bool) -> Option<ProviderId> {
+    let mut client = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut client).ok()?;
+    }
+    let mut windows = lock_bubbles();
+    let b = windows.get_mut(&(hwnd.0 as isize))?;
+    let provider = b.items[slot(b.view, b.items.len(), client.right, client.bottom, point)].model;
+    if menu {
+        b.menu_model = provider;
+    }
+    Some(provider)
+}
+
 fn gesture_is_drag(start: Option<(i32, i32)>, end: (i32, i32)) -> bool {
     start.is_some_and(|(x, y)| (end.0 - x).abs() >= 8 || (end.1 - y).abs() >= 8)
 }
@@ -432,16 +479,16 @@ pub fn is_toggle_point(hwnd: HWND, point: POINT) -> bool {
     let Some(b) = bubbles.get(&(hwnd.0 as isize)) else {
         return false;
     };
-    let layout = layout_with_sections(
-        b.size_logical,
-        b.dpi,
-        HDC::default(),
-        b.weekly_pct.is_some(),
-        b.model,
-        b.compact,
-        card_sections(&b.today_text),
-    );
-    toggle_hit(&layout, point)
+    if b.view != 0 {
+        return false;
+    }
+    let frame = Frame::new(0, b.size_logical, b.dpi, &b.items);
+    if b.items.len() == 1 {
+        return toggle_hit(&frame.rings[0], point);
+    }
+    // With both services, a click on either gauge opens that provider.
+    let r = frame.rings[0].toggle_rect;
+    point.y >= r.top && point.y < r.bottom && point.x >= r.left && point.x < r.right
 }
 
 #[derive(Clone, Copy)]
@@ -490,6 +537,7 @@ fn move_pointer_window(hwnd: HWND, position: Option<(i32, i32)>) {
 
 pub fn update_data(
     hwnd: HWND,
+    provider: ProviderId,
     session_pct: Option<f64>,
     session_text: String,
     session_resets_at: Option<SystemTime>,
@@ -504,63 +552,47 @@ pub fn update_data(
     credits_title: String,
     credits_text: String,
 ) {
-    let resize = {
-        let mut bubbles = lock_bubbles();
-        let Some(b) = bubbles.get_mut(&(hwnd.0 as isize)) else {
+    {
+        let mut windows = lock_bubbles();
+        let Some(b) = windows.get_mut(&(hwnd.0 as isize)) else {
             return;
         };
-        let mask = card_sections(&today_text);
-        let changed = b.weekly_pct.is_some() != weekly_pct.is_some()
-            || mask != card_sections(&b.today_text);
-        b.session_pct = session_pct;
-        b.session_text = session_text;
-        b.session_resets_at = session_resets_at;
-        b.weekly_pct = weekly_pct;
-        b.weekly_text = weekly_text;
-        b.weekly_resets_at = weekly_resets_at;
-        b.today_text = today_text;
-        b.today_title = today_title;
-        b.credits_title = credits_title;
-        b.credits_text = credits_text;
-        b.quota_label = quota_label;
-        b.secondary_label = secondary_label;
-        b.quota_duration_secs = quota_duration_secs;
-        changed.then_some((b.size_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact, mask))
-    };
-    if let Some((width, dpi, dual, model, compact, mask)) = resize {
-        unsafe {
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rect);
-            let w = scale_to_dpi(width + 2 * SHADOW_MARGIN_LOGICAL, dpi);
-            let h = scale_to_dpi(bubble_height_logical(width, dual, model, compact, mask), dpi);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let y = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                rect.top.min(info.rcWork.bottom - h).max(info.rcWork.top)
-            } else {
-                rect.top
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                rect.left,
-                y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        let Some(item) = b.items.iter_mut().find(|i| i.model == provider) else {
+            return;
+        };
+        *item = PaintInputs {
+            model: provider,
+            session_pct,
+            session_text,
+            session_resets_at,
+            weekly_pct,
+            weekly_text,
+            weekly_resets_at,
+            today_text,
+            today_title,
+            quota_label,
+            secondary_label,
+            quota_duration_secs,
+            credits_title,
+            credits_text,
+            is_dark: true,
+            compact: b.compact,
+            pulse_phase: b.pulse_phase,
+        };
     }
+}
+
+/// Redraw once after all enabled providers have supplied this tick's data.
+pub fn present(hwnd: HWND) {
     sync_pulse_timer(hwnd);
     sync_time_progress_timer(hwnd);
     render(hwnd);
 }
 
 fn any_pct_in_alarm(b: &BubbleState) -> bool {
-    b.session_pct.is_some_and(|p| p >= 95.0) || b.weekly_pct.is_some_and(|p| p >= 95.0)
+    b.items.iter().any(|i| {
+        i.session_pct.is_some_and(|p| p >= 95.0) || i.weekly_pct.is_some_and(|p| p >= 95.0)
+    })
 }
 
 fn sync_pulse_timer(hwnd: HWND) {
@@ -596,7 +628,7 @@ fn sync_time_progress_timer(hwnd: HWND) {
             return;
         };
         (
-            b.session_resets_at.is_some() || b.weekly_resets_at.is_some(),
+            b.items.iter().any(|i|i.session_resets_at.is_some() || i.weekly_resets_at.is_some()),
             b.time_progress_timer_armed,
         )
     };
@@ -674,19 +706,9 @@ struct BubbleState {
     model: ProviderId,
     size_logical: i32,
     dpi: u32,
-    session_pct: Option<f64>,
-    session_text: String,
-    session_resets_at: Option<SystemTime>,
-    weekly_pct: Option<f64>,
-    weekly_text: String,
-    weekly_resets_at: Option<SystemTime>,
-    today_text: String,
-    today_title: String,
-    credits_title: String,
-    credits_text: String,
-    quota_label: String,
-    secondary_label: String,
-    quota_duration_secs: Option<u64>,
+    view: u8,
+    menu_model: ProviderId,
+    items: Vec<PaintInputs>,
     is_dark: bool,
     compact: bool,
     pointer: Option<PointerGesture>,
@@ -775,7 +797,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 } else if hit_test_point(hwnd, screen).0 == HTCLIENT as isize {
-                    if let Some(model) = model(hwnd) {
+                    if let Some(model) = provider_at(hwnd, local, false) {
                         dispatch(|cb| (cb.on_click)(hwnd, model, local));
                     }
                 }
@@ -792,8 +814,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            if let (Some(model), Some((_, screen))) = (model(hwnd), client_cursor(hwnd, lparam)) {
-                dispatch(|cb| (cb.on_right_click)(hwnd, model, screen));
+            if let Some((local, screen)) = client_cursor(hwnd, lparam) {
+                if let Some(model) = provider_at(hwnd,local,true) {
+                    dispatch(|cb| (cb.on_right_click)(hwnd, model, screen));
+                }
             }
             LRESULT(0)
         }
@@ -937,7 +961,7 @@ fn resize_step(hwnd: HWND, delta: i32) {
 }
 
 pub fn set_size_logical(hwnd: HWND, size_logical: i32) {
-    let (new_logical, dpi, dual, provider, compact, mask) = {
+    let (new_logical, width_px, height_px) = {
         let mut bubbles = lock_bubbles();
         let Some(b) = bubbles.get_mut(&(hwnd.0 as isize)) else {
             return;
@@ -947,10 +971,9 @@ pub fn set_size_logical(hwnd: HWND, size_logical: i32) {
             return;
         }
         b.size_logical = new_logical;
-        (new_logical, b.dpi, b.weekly_pct.is_some(), b.model, b.compact, card_sections(&b.today_text))
+        let frame = Frame::new(b.view,new_logical,b.dpi,&b.items);
+        (new_logical, frame.w, frame.h)
     };
-    let width_px = scale_to_dpi(new_logical, dpi) + 2 * scale_to_dpi(SHADOW_MARGIN_LOGICAL, dpi);
-    let height_px = scale_to_dpi(bubble_height_logical(new_logical, dual, provider, compact, mask), dpi);
     let mut r = RECT::default();
     unsafe {
         let _ = GetWindowRect(hwnd, &mut r);
@@ -1182,20 +1205,7 @@ fn clamp_into_work_area(hwnd: HWND) {
     let w = r.right - r.left;
     let h = r.bottom - r.top;
     let nx = r.left.clamp(wa.left, (wa.right - w).max(wa.left));
-    let mut ny = r.top.clamp(wa.top, (wa.bottom - h).max(wa.top));
-
-    // When both bubbles get clamped to the same bottom-right corner (e.g.,
-    // saved positions were on a disconnected monitor and the validator missed
-    // them), keep the Codex-above-Claude stagger that `default_position` uses
-    // so they don't visually stack.
-    let is_codex = lock_bubbles()
-        .get(&(hwnd.0 as isize))
-        .is_some_and(|b| matches!(b.model, ProviderId::ChatGpt));
-    if is_codex && nx == wa.right - w && ny == wa.bottom - h {
-        const STAGGER_GAP: i32 = 24;
-        ny = (ny - h - STAGGER_GAP).max(wa.top);
-    }
-
+    let ny = r.top.clamp(wa.top, (wa.bottom - h).max(wa.top));
     if nx != r.left || ny != r.top {
         log::warn!(
             "clamp_into_work_area moved bubble from ({}, {}) to ({nx}, {ny})",
@@ -1970,15 +1980,8 @@ fn paint_drop_shadow(
     }
 }
 
-/// Render the bubble's shape into a fresh tiny-skia `Pixmap`. The Pixmap is
-/// premultiplied RGBA at one byte per channel — the caller copies it into the
-/// GDI DIB section, then GDI text is overlaid on top.
-fn paint_bubble_pixmap(layout: &BubbleLayout, inputs: &PaintInputs) -> Option<Pixmap> {
-    let mut pixmap = Pixmap::new(layout.canvas_w as u32, layout.canvas_h as u32)?;
-    pixmap.fill(tiny_skia::Color::TRANSPARENT);
-
-    // Fork: fixed deep-navy card (dashboard look) in both OS themes.
-    let bg = Color::from_hex("#1B1B30");
+/// Draw one provider's gauge on the shared surface.
+fn paint_ring(pixmap:&mut Pixmap, layout:&BubbleLayout, inputs:&PaintInputs) {
     let track = Color::from_hex("#33334D");
     // Inner-ring / time-bar neutral track. Lifted off the background to
     // clear WCAG 1.4.11 3:1 on dark themes (#303030 on #1F1F1F was ~1.13:1).
@@ -1992,27 +1995,6 @@ fn paint_bubble_pixmap(layout: &BubbleLayout, inputs: &PaintInputs) -> Option<Pi
     } else {
         Color::from_hex("#666666")
     };
-
-    // ---- Soft drop shadow + rounded card (10%) ----
-    paint_drop_shadow(
-        &mut pixmap,
-        layout.canvas_w,
-        layout.canvas_h,
-        layout.shadow_margin,
-        layout.corner_radius,
-    );
-    {
-        let m = layout.shadow_margin as f32;
-        fill_rounded_rect(
-            &mut pixmap,
-            m,
-            m,
-            (layout.canvas_w - 2 * layout.shadow_margin) as f32,
-            (layout.canvas_h - 2 * layout.shadow_margin) as f32,
-            layout.corner_radius as f32,
-            bg,
-        );
-    }
 
     // ---- Primary quota ring ----
     {
@@ -2102,7 +2084,7 @@ fn paint_bubble_pixmap(layout: &BubbleLayout, inputs: &PaintInputs) -> Option<Pi
         }
     }
 
-    Some(pixmap)
+
 }
 
 /// Fill a horizontal pill at `(x, y, w, h)` with circular end caps of radius
@@ -2219,6 +2201,7 @@ fn measure_text_w(hdc: HDC, text: &str, font_height_px: i32, weight: i32) -> i32
     }
 }
 
+#[derive(Clone)]
 struct PaintInputs {
     model: ProviderId,
     session_pct: Option<f64>,
@@ -2239,39 +2222,168 @@ struct PaintInputs {
     pulse_phase: u32,
 }
 
+impl PaintInputs {
+    fn waiting(model: ProviderId, compact: bool) -> Self {
+        Self {
+            model,
+            compact,
+            is_dark: true,
+            pulse_phase: 0,
+            session_pct: None,
+            weekly_pct: None,
+            session_resets_at: None,
+            weekly_resets_at: None,
+            quota_duration_secs: None,
+            session_text: "…".into(),
+            weekly_text: String::new(),
+            today_text: String::new(),
+            today_title: String::new(),
+            credits_title: String::new(),
+            credits_text: String::new(),
+            quota_label: "Cota".into(),
+            secondary_label: String::new(),
+        }
+    }
+}
+
+struct Frame {
+    view: u8,
+    width: i32,
+    dpi: u32,
+    w: i32,
+    h: i32,
+    rings: Vec<BubbleLayout>,
+}
+impl Frame {
+    fn new(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) -> Self {
+        if view != 0 {
+            let (w, h) = views::size(view, width, dpi, items);
+            return Self {
+                view,
+                width,
+                dpi,
+                w,
+                h,
+                rings: Vec::new(),
+            };
+        }
+        let mut rings: Vec<_> = items
+            .iter()
+            .map(|i| {
+                layout_with_sections(
+                    width,
+                    dpi,
+                    HDC::default(),
+                    i.weekly_pct.is_some(),
+                    i.model,
+                    i.compact,
+                    card_sections(&i.today_text),
+                )
+            })
+            .collect();
+        let column = scale_to_dpi(width, dpi);
+        let w = column * items.len() as i32 + 2 * rings[0].shadow_margin;
+        let h = rings.iter().map(|r| r.canvas_h).max().unwrap();
+        if rings.len() == 2 {
+            // One shared disclosure button under the taller column.
+            let toggle = rings
+                .iter()
+                .max_by_key(|r| r.toggle_rect.top)
+                .unwrap()
+                .toggle_rect;
+            rings[0].toggle_rect = RECT {
+                right: w - toggle.left,
+                ..toggle
+            };
+            rings[1].toggle_rect = RECT::default();
+            let right = &mut rings[1];
+            right.ring_cx += column as f32;
+            for rect in [
+                &mut right.provider_rect,
+                &mut right.resta_label_rect,
+                &mut right.pct_rect,
+                &mut right.reset_title_rect,
+                &mut right.countdown_rect,
+                &mut right.secondary_title_rect,
+                &mut right.secondary_value_rect,
+                &mut right.today_title_rect,
+                &mut right.today_value_rect,
+                &mut right.cycle_value_rect,
+                &mut right.credits_title_rect,
+                &mut right.credits_value_rect,
+            ] {
+                if rect.right > rect.left {
+                    rect.left += column;
+                    rect.right += column;
+                }
+            }
+        }
+        Self {
+            view,
+            width,
+            dpi,
+            w,
+            h,
+            rings,
+        }
+    }
+    fn background(&self, items: &[PaintInputs]) -> Option<Pixmap> {
+        if self.view != 0 {
+            return views::background(self.view, self.width, self.dpi, items);
+        }
+        let mut canvas = Pixmap::new(self.w as u32, self.h as u32)?;
+        let l = &self.rings[0];
+        let m = l.shadow_margin;
+        paint_drop_shadow(&mut canvas, self.w, self.h, m, l.corner_radius);
+        fill_rounded_rect(
+            &mut canvas,
+            m as f32,
+            m as f32,
+            (self.w - 2 * m) as f32,
+            (self.h - 2 * m) as f32,
+            l.corner_radius as f32,
+            Color::from_hex("#1B1B30"),
+        );
+        if items.len() == 2 {
+            let top = m + scale_to_dpi(10, self.dpi);
+            fill_rounded_rect(
+                &mut canvas,
+                (self.w / 2) as f32,
+                top as f32,
+                scale_to_dpi(1, self.dpi).max(1) as f32,
+                (l.toggle_rect.top - top).max(1) as f32,
+                0.5,
+                Color::from_hex("#383A57"),
+            );
+        }
+        for (l, item) in self.rings.iter().zip(items) {
+            paint_ring(&mut canvas, l, item);
+        }
+        Some(canvas)
+    }
+    fn text(&self, dc: HDC, items: &[PaintInputs]) {
+        if self.view != 0 {
+            return views::text(dc, self.view, self.width, self.dpi, items);
+        }
+        for (l, item) in self.rings.iter().zip(items) {
+            paint_bubble_text(dc, l, item);
+        }
+    }
+}
+
 fn render(hwnd: HWND) {
-    let (size_logical, dpi, inputs) = {
-        let bubbles = lock_bubbles();
-        let Some(b) = bubbles.get(&(hwnd.0 as isize)) else {
+    let (size_logical, dpi, view, items) = {
+        let windows = lock_bubbles();
+        let Some(b) = windows.get(&(hwnd.0 as isize)) else {
             return;
         };
-        (
-            b.size_logical,
-            b.dpi,
-            PaintInputs {
-                model: b.model,
-                session_pct: b.session_pct,
-                session_text: b.session_text.clone(),
-                session_resets_at: b.session_resets_at,
-                weekly_pct: b.weekly_pct,
-                weekly_text: b.weekly_text.clone(),
-                weekly_resets_at: b.weekly_resets_at,
-                today_text: b.today_text.clone(),
-                today_title: b.today_title.clone(),
-                credits_title: b.credits_title.clone(),
-                credits_text: b.credits_text.clone(),
-                quota_label: b.quota_label.clone(),
-                secondary_label: b.secondary_label.clone(),
-                quota_duration_secs: b.quota_duration_secs,
-                // Fork: bubble card is always dark (dashboard look); the
-                // expanded panel keeps following the real OS theme.
-                is_dark: true,
-                compact: b.compact,
-                pulse_phase: b.pulse_phase,
-            },
-        )
+        let mut items = b.items.clone();
+        for i in &mut items {
+            i.pulse_phase = b.pulse_phase;
+        }
+        (b.size_logical, b.dpi, b.view, items)
     };
-
+    let frame = Frame::new(view, size_logical, dpi, &items);
     unsafe {
         let screen_dc = GetDC(hwnd);
         if screen_dc.is_invalid() {
@@ -2282,34 +2394,11 @@ fn render(hwnd: HWND) {
             ReleaseDC(hwnd, screen_dc);
             return;
         }
-        let layout = layout_with_sections(
-            size_logical,
-            dpi,
-            mem_dc,
-            inputs.weekly_pct.is_some(),
-            inputs.model,
-            inputs.compact,
-            card_sections(&inputs.today_text),
-        );
-
-        static RENDER_LOGGED: AtomicBool = AtomicBool::new(false);
-        if !RENDER_LOGGED.swap(true, Ordering::Relaxed) {
-            log::info!(
-                "render probe: size_logical={} dpi={} canvas={}x{} session_text_len={} today_len={}",
-                size_logical,
-                dpi,
-                layout.canvas_w,
-                layout.canvas_h,
-                inputs.session_text.len(),
-                inputs.today_text.len(),
-            );
-        }
-
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: layout.canvas_w,
-                biHeight: -layout.canvas_h,
+                biWidth: frame.w,
+                biHeight: -frame.h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: 0,
@@ -2327,18 +2416,19 @@ fn render(hwnd: HWND) {
         }
         let old_bmp = SelectObject(mem_dc, dib);
 
-        let pixel_count = (layout.canvas_w * layout.canvas_h) as usize;
+        let pixel_count = (frame.w * frame.h) as usize;
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
 
         // Paint shape via tiny-skia (AA), then copy into the DIB. GDI text
         // overlays on top of the resulting bitmap.
-        let pixmap_opt = paint_bubble_pixmap(&layout, &inputs);
+        let pixmap_opt = frame.background(&items);
         if let Some(ref pixmap) = pixmap_opt {
             copy_pixmap_to_dib(pixmap, pixels);
         } else {
             pixels.fill(0);
         }
-        paint_bubble_text(mem_dc, &layout, &inputs);
+        frame.text(mem_dc, &items);
+        let _ = GdiFlush();
         // GDI text writes RGB into the 32bpp BI_RGB DIB but does not preserve
         // the alpha byte (per the BITMAPINFOHEADER contract: byte 3 is
         // "reserved/0" for BI_RGB). UpdateLayeredWindow with AC_SRC_ALPHA then
@@ -2360,8 +2450,8 @@ fn render(hwnd: HWND) {
         };
         let pt_src = POINT { x: 0, y: 0 };
         let sz = SIZE {
-            cx: layout.canvas_w,
-            cy: layout.canvas_h,
+            cx: frame.w,
+            cy: frame.h,
         };
         let blend = BLENDFUNCTION {
             BlendOp: 0,
@@ -2381,10 +2471,14 @@ fn render(hwnd: HWND) {
             ULW_ALPHA,
         );
 
+        let resized = wr.right - wr.left != frame.w || wr.bottom - wr.top != frame.h;
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(hwnd, screen_dc);
+        if resized {
+            clamp_into_work_area(hwnd);
+        }
     }
 }
 
@@ -2608,6 +2702,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             }
         }
         // One visible affordance in both modes; ring clicks use the same action.
+        if layout.toggle_rect.right > layout.toggle_rect.left {
         let label = if inputs.compact {
             "Ver mais"
         } else {
@@ -2626,6 +2721,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
         draw_text_in_rect(hdc, &layout.toggle_rect, label, DT_CENTER);
         SelectObject(hdc, before_toggle);
         let _ = DeleteObject(toggle_font);
+        }
         SelectObject(hdc, prev_font);
         let _ = DeleteObject(big_font);
         let _ = DeleteObject(small_font);
@@ -2697,7 +2793,9 @@ mod metric_layout_tests {
         use std::sync::atomic::AtomicUsize;
         static CLICKS: AtomicUsize = AtomicUsize::new(0);
         static MOVES: AtomicUsize = AtomicUsize::new(0);
-        fn clicked(hwnd: HWND, _model: ProviderId, point: POINT) {
+        static LAST_PROVIDER: AtomicUsize = AtomicUsize::new(0);
+        fn clicked(hwnd: HWND, model: ProviderId, point: POINT) {
+            LAST_PROVIDER.store(if model==ProviderId::ChatGpt{1}else{2},Ordering::SeqCst);
             if is_toggle_point(hwnd, point) {
                 CLICKS.fetch_add(1, Ordering::SeqCst);
                 set_compact(hwnd, !is_compact(hwnd));
@@ -2814,7 +2912,68 @@ mod metric_layout_tests {
             assert_eq!(CLICKS.load(Ordering::SeqCst), 4);
             assert!(!IsWindowVisible(hwnd).as_bool());
         }
+        // A real hidden layered window must route both halves, including after resizing.
+        for compact in [true,false] {
+            set_compact(hwnd,compact);
+            for view in 0..=2 {
+                set_presentation(hwnd,view,true);
+                let mut client=RECT::default();
+                unsafe {GetClientRect(hwnd,&mut client).unwrap();}
+                let (w,h)=(client.right,client.bottom);
+                let frame={
+                    let windows=lock_bubbles();
+                    let b=&windows[&(hwnd.0 as isize)];
+                    assert_eq!(b.items.len(),2);
+                    Frame::new(view,b.size_logical,b.dpi,&b.items)
+                };
+                assert_eq!((w,h),(frame.w,frame.h));
+                for i in [0,1] {
+                    let p=if view==1 { POINT{x:w/2,y:h*(1+i*2)/4} }
+                        else { POINT{x:w*(1+i*2)/4,y:h/2} };
+                    let id=if i==0 {ProviderId::ChatGpt} else {ProviderId::Claude};
+                    assert_eq!(provider_at(hwnd,p,true),Some(id));
+                    assert_eq!(menu_model(hwnd),Some(id));
+                    assert!(!is_toggle_point(hwnd,p));
+                    unsafe{
+                        SendMessageW(hwnd,WM_LBUTTONDOWN,WPARAM(1),param(p));
+                        SendMessageW(hwnd,WM_LBUTTONUP,WPARAM(0),param(p));
+                    }
+                    assert_eq!(LAST_PROVIDER.load(Ordering::SeqCst),i as usize+1);
+                }
+                if view==0 {
+                    let r=frame.rings[0].toggle_rect;
+                    assert!(is_toggle_point(hwnd,POINT{x:w/2,y:(r.top+r.bottom)/2}));
+                }
+                set_presentation(hwnd,view,false);
+                assert_eq!(provider_at(hwnd,POINT{x:w-1,y:h-1},false),Some(ProviderId::ChatGpt));
+            }
+        }
         destroy(hwnd);
+    }
+    #[test]
+    fn shared_frame_fits_each_provider_at_all_scales() {
+        for dpi in [96,120,144,192] {
+            for width in [50,80,130,240,360] {
+                for compact in [true,false] {
+                    let mut data=[PaintInputs::waiting(ProviderId::ChatGpt,compact), PaintInputs::waiting(ProviderId::Claude,compact)];
+                    data[0].weekly_pct=Some(30.);
+                    data[0].credits_title="Resets".into();
+                    data[1].today_text="100 tokens".into();
+                    for view in 0..=2 {
+                        let f=Frame::new(view,width,dpi,&data);
+                        for item in &data {
+                            let single=Frame::new(view,width,dpi,std::slice::from_ref(item));
+                            assert!(f.w>=single.w && f.h>=single.h);
+                        }
+                        if view==0 {
+                            assert!(f.rings[0].ring_cx < (f.w/2) as f32);
+                            assert!(f.rings[1].ring_cx > (f.w/2) as f32);
+                            assert!(f.rings[0].toggle_rect.bottom<=f.h-f.rings[0].shadow_margin);
+                        }
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn compact_has_only_ring_and_button_geometry_at_all_dpis() {
@@ -3030,7 +3189,7 @@ mod metric_layout_tests {
             };
             let preview_text = std::env::var("CODEX_WIDGET_PREVIEW_TODAY").ok();
             let mask = mask | (card_sections(preview_text.as_deref().unwrap_or_default()) & CYCLE_ROW);
-            let layout = layout_with_sections(120, 144, dc, dual, model, compact, mask);
+            set_visible_sections(mask);
             let inputs = PaintInputs {
                 model,
                 session_pct: Some(64.0),
@@ -3060,11 +3219,24 @@ mod metric_layout_tests {
                 compact,
                 pulse_phase: 0,
             };
+            let mut items=vec![inputs];
+            if std::env::var_os("CODEX_WIDGET_PREVIEW_BOTH").is_some(){
+                let mut other=items[0].clone();
+                other.model=ProviderId::Claude;
+                other.session_pct=Some(27.);
+                other.quota_label="5h".into();
+                other.weekly_pct=Some(30.);
+                other.session_text="2 horas e 30 minutos".into();
+                other.today_text="2.309.587 tokens".into();
+                items.push(other);
+            }
+            let view=std::env::var("CODEX_WIDGET_PREVIEW_VIEW").ok().and_then(|n|n.parse().ok()).unwrap_or(0);
+            let frame=Frame::new(view,130,144,&items);
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: layout.canvas_w,
-                    biHeight: -layout.canvas_h,
+                    biWidth: frame.w,
+                    biHeight: -frame.h,
                     biPlanes: 1,
                     biBitCount: 32,
                     ..Default::default()
@@ -3076,11 +3248,11 @@ mod metric_layout_tests {
             let previous = SelectObject(dc, bitmap);
             let pixels = std::slice::from_raw_parts_mut(
                 bits as *mut u32,
-                (layout.canvas_w * layout.canvas_h) as usize,
+                (frame.w * frame.h) as usize,
             );
-            let mut pixmap = paint_bubble_pixmap(&layout, &inputs).unwrap();
+            let mut pixmap = frame.background(&items).unwrap();
             copy_pixmap_to_dib(&pixmap, pixels);
-            paint_bubble_text(dc, &layout, &inputs);
+            frame.text(dc,&items);
             let _ = GdiFlush();
             restore_alpha_from_pixmap(&pixmap, pixels);
             for (pixel, rgba) in pixels.iter().zip(pixmap.data_mut().chunks_exact_mut(4)) {
@@ -3099,9 +3271,8 @@ mod metric_layout_tests {
     }
 }
 
-fn default_position(width_px: i32, height_px: i32, model: ProviderId) -> (i32, i32) {
+fn default_position(width_px: i32, height_px: i32, _model: ProviderId) -> (i32, i32) {
     // Bottom-right of primary work area, with a 24-pixel gap from the edges.
-    // Stagger the Codex bubble above the Claude one if both are enabled.
     unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -3119,13 +3290,8 @@ fn default_position(width_px: i32, height_px: i32, model: ProviderId) -> (i32, i
             }
         };
         let gap = 24;
-        let stagger = match model {
-            ProviderId::Claude => 0,
-            ProviderId::ChatGpt => height_px + gap,
-            ProviderId::OpenCodeGo => 2 * (height_px + gap),
-        };
         let x = wa.right - width_px - gap;
-        let y = wa.bottom - height_px - gap - stagger;
+        let y = wa.bottom - height_px - gap;
         (x, y)
     }
 }

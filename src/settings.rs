@@ -141,6 +141,9 @@ pub struct Settings {
     pub visible_sections: u8,
     #[serde(default)]
     pub compact_mode: bool,
+    /// 0 = Anéis, 1 = Barras, 2 = Faixa.
+    #[serde(default, deserialize_with = "deserialize_widget_view")]
+    pub widget_view: u8,
     #[serde(default = "default_show_claude")]
     pub show_claude_code: bool,
     #[serde(default = "default_show_codex")]
@@ -165,6 +168,11 @@ pub struct Settings {
     pub only_over_chatgpt: bool,
 }
 
+fn deserialize_widget_view<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u8, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(value.as_u64().filter(|&n| n <= 2).unwrap_or(0) as u8)
+}
+
 fn default_visible_sections() -> u8 {
     31
 }
@@ -177,6 +185,7 @@ impl Default for Settings {
             visible_sections: default_visible_sections(),
             show_claude_code: default_show_claude(),
             compact_mode: false,
+            widget_view: 0,
             show_codex: default_show_codex(),
             show_opencode_go: default_show_opencode_go(),
             bubble_positions: BubblePositions::default(),
@@ -263,6 +272,22 @@ fn migrate_hourly_updates(settings:&mut Settings)->bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn widget_view_roundtrips_and_invalid_values_preserve_other_settings() {
+        assert_eq!(Settings::default().widget_view, 0);
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().widget_view, 0);
+        for widget_view in 0..=2 {
+            let s = Settings { widget_view, ..Settings::default() };
+            let restored: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(restored.widget_view, widget_view);
+        }
+        for invalid in ["3", "256", "-1", "null", r#""Barras""#] {
+            let json = format!(r#"{{"widget_view":{invalid},"compact_mode":true}}"#);
+            let restored: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.widget_view, 0);
+            assert!(restored.compact_mode);
+        }
+    }
     #[test]
     fn hourly_updates_migrate_existing_preferences_once() {
         for old in [None,Some(86400),Some(604800)] {

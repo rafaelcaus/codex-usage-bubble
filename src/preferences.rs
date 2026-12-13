@@ -27,6 +27,8 @@ const SYNC_INFO: u16 = 5;
 const VERSION: u16 = 6;
 const SYNC_TIMER: usize = 71;
 const NAV: u16 = 1000;
+const VIEW: u16 = 1010;
+const VIEW_END: u16 = VIEW + 2;
 const PAGE_ACCOUNTS: i32 = 2;
 const API_PAGE: i32 = 3;
 const ACCOUNT_BASE: u16 = 300;
@@ -47,7 +49,7 @@ const ACCOUNTS: [(ProviderId, &str); 2] = [(ProviderId::ChatGpt, "Codex"), (Prov
 const WIDTH: i32 = 496;
 mod toggles;
 mod selects;
-const HEIGHT: i32 = 468;
+const HEIGHT: i32 = 514;
 const CONTENT_TOP: i32 = 92;
 const API_TOP: i32 = 218;
 const API_SECTION_HEIGHT: i32 = 220;
@@ -523,40 +525,49 @@ fn build(h: HWND) {
         );
     }
 
-    label(h, "Exibição", 20, 99, 436, 0, true);
+    label(h, "Exibição", 20, 99, 84, 0, true);
+    child(h, "STATIC", "Ative Codex e Claude para vê-los juntos no widget.", 0,
+        WINDOW_STYLE(2 /* SS_RIGHT */), 106, 99, 354, 18, 0, 0, 0);
     check(h, "Mostrar Codex", 110, 32, 129, 196, 0, s.show_codex);
     check(h, "Mostrar Claude", 111, 252, 129, 196, 0, s.show_claude_code);
     check(h, "Widget visível", 112, 32, 160, 196, 0, s.widget_visible);
     check(h, "Modo compacto", 113, 252, 160, 196, 0, s.compact_mode);
     check(h, "Só sobre o ChatGPT", 114, 32, 191, 196, 0, s.only_over_chatgpt);
     check(h, "Iniciar com o Windows", 115, 252, 191, 196, 0, startup);
-    label(h, "Tamanho", 20, 239, 136, 0, false);
+    label(h, "Formato", 20, 245, 100, 0, true);
+    for (i, title) in ["Anéis", "Barras", "Faixa"].into_iter().enumerate() {
+        child(
+            h, "BUTTON", title, VIEW + i as u16, TAB_BUTTON,
+            128 + i as i32 * 109, 239, 109, 29, 0, 0, 1,
+        );
+    }
+    label(h, "Tamanho", 20, 285, 136, 0, false);
     combo(
         h, 160, &["Pequeno · 80", "110", "Padrão · 130", "160", "200", "Grande · 240"],
         SIZES.iter().position(|n| *n == s.bubble_size_logical).unwrap_or(2),
-        20, 260, 136, 0,
+        20, 306, 136, 0,
     );
-    label(h, "Consultar cota", 168, 239, 136, 0, false);
+    label(h, "Consultar cota", 168, 285, 136, 0, false);
     combo(
         h, 161, &["1 minuto", "5 minutos", "15 minutos", "1 hora"],
         POLLS.iter().position(|n| *n == s.poll_interval_ms).unwrap_or(0),
-        168, 260, 136, 0,
+        168, 306, 136, 0,
     );
-    label(h, "Atualizar widget", 316, 239, 140, 0, false);
+    label(h, "Atualizar widget", 316, 285, 140, 0, false);
     combo(
         h, 162, &["Diária", "A cada hora", "Semanal", "Somente manual"],
         UPDATES.iter().position(|n| *n == s.update_check_interval_secs).unwrap_or(0),
-        316, 260, 144, 0,
+        316, 306, 144, 0,
     );
     child(
         h, "BUTTON", "Buscar atualização", UPDATE, TAB_BUTTON,
-        20, 303, 160, 32, 0, 0, 0,
+        20, 349, 160, 32, 0, 0, 0,
     );
 
     child(h, "BUTTON", sync_button(), SYNC, TAB_BUTTON,
-        190, 303, 270, 32, 0, 0, 0);
+        190, 349, 270, 32, 0, 0, 0);
     child(h, "STATIC", crate::pc_sync::settings_status(), SYNC_INFO, WINDOW_STYLE(0),
-        20, 348, 440, 21, 0, 0, 0);
+        20, 394, 440, 21, 0, 0, 0);
     unsafe { SetTimer(h, SYNC_TIMER, 2000, None); }
 
     label(h, "O que mostrar no widget", 20, 99, 436, 1, true);
@@ -769,7 +780,7 @@ fn layout(h: HWND) {
         let Some(s) = guard.as_mut() else { return };
         let external = s.sources.iter().filter(|source| **source == Source::ExternalApi).count();
         let bottom = match s.page {
-            0 => 370,
+            0 => 416,
             1 => 335,
             _ => API_TOP + external as i32 * API_SECTION_HEIGHT,
         };
@@ -958,6 +969,10 @@ unsafe fn dialog_background(h: HWND, dc: HDC) {
     SetDCBrushColor(dc,rgb(62,69,103));
     if page==0 {
         FillRect(dc,&RECT{left:x(240),right:x(240)+1,top:px(135)-scroll,bottom:px(212)-scroll},brush);
+        let mut views = bounds(124, 235, 460, 272);
+        views.top -= scroll;
+        views.bottom -= scroll;
+        rounded(dc, views, px(16), CARD, CARD);
     } else {
         for i in 0..if page==1 {4}else{1} {
             let y=px(if page==1 {162+i*39}else{166})-scroll;
@@ -971,16 +986,19 @@ unsafe fn paint_button(h: HWND, item: &DRAWITEMSTRUCT, dpi: u32) {
     let id = item.CtlID as u16;
     let account = account_button(id);
     let active = lock().as_ref().is_some_and(|s| {
-        id == NAV + s.page as u16 || account.is_some_and(|(index, source)| s.sources[index] == source)
+        id == NAV + s.page as u16
+            || id == VIEW + u16::from(s.settings.widget_view)
+            || account.is_some_and(|(index, source)| s.sources[index] == source)
     });
     let focus = item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & 0x200 == 0;
     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
     let tab=(NAV..=NAV+2).contains(&id);
-    let segment=tab || account.is_some();
+    let view = (VIEW..=VIEW_END).contains(&id);
+    let segment = tab || view || account.is_some();
     let (fill, ink) = if id==SAVE {
         (if pressed {rgb(154,244,242)}else{ACCENT},ACCENT_INK)
     } else if active || pressed { (SELECTED, if tab {TEXT}else{ACCENT}) }
-    else if tab { (CARD,MUTED) }
+    else if tab || view { (CARD,MUTED) }
     else if id==CANCEL { (BACKGROUND,MUTED) }
     else { (SURFACE,if id==SYNC && !crate::pc_sync::enabled(){ACCENT}else{TEXT}) };
     let edge=if focus {ACCENT} else if id==CANCEL {BORDER} else {fill};
@@ -1127,6 +1145,14 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                         choose_source(h, index, source);
                     } else if (id - ACCOUNT_BASE) % ACCOUNT_STRIDE == API_HELP {
                         api_help(h);
+                    }
+                }
+                VIEW..=VIEW_END => {
+                    if let Some(s) = lock().as_mut() {
+                        s.settings.widget_view = (id - VIEW) as u8;
+                    }
+                    for button in VIEW..=VIEW_END {
+                        let _ = InvalidateRect(get(h, button), None, true);
                     }
                 }
                 NAV..=1002 => {
@@ -1277,7 +1303,7 @@ mod tests {
                 let size = RECT {left:0,top:0,right:scale(WIDTH,dpi),bottom:scale(HEIGHT,dpi)};
                 apply_dpi(h,dpi,&size);
                 layout(h);
-                for id in [110,115,160,161,162,UPDATE,SYNC,SYNC_INFO,SAVE,CANCEL] {
+                for id in [110,115,VIEW,VIEW+1,VIEW_END,160,161,162,UPDATE,SYNC,SYNC_INFO,SAVE,CANCEL] {
                     assert!(control_shown(h,id), "control {id} at {dpi} DPI");
                 }
                 let mut bottom = RECT::default();
@@ -1288,6 +1314,28 @@ mod tests {
             }
         }
         command(h,CANCEL);
+    }
+
+    #[test]
+    fn widget_view_stays_in_draft_until_save() {
+        static SAVED: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let _serial = TEST_DIALOG.lock().unwrap();
+        let open = || create(Settings::default(), false, |s, _| {
+            SAVED.store(s.widget_view.into(), Ordering::SeqCst);
+        }, action).unwrap();
+        let h = open();
+        command(h, VIEW_END);
+        command(h, CANCEL);
+        assert_eq!(SAVED.load(Ordering::SeqCst), usize::MAX);
+        for id in VIEW..=VIEW_END {
+            let h = open();
+            unsafe { SendMessageW(get(h, id), BM_CLICK, WPARAM(0), LPARAM(0)); }
+            command(h, NAV + 1);
+            command(h, NAV);
+            assert_eq!(lock().as_ref().unwrap().settings.widget_view, (id - VIEW) as u8);
+            command(h, SAVE);
+            assert_eq!(SAVED.load(Ordering::SeqCst), usize::from(id - VIEW));
+        }
     }
 
     #[test]

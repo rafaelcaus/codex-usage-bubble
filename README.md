@@ -1,6 +1,6 @@
 # WIDGET CLAUDE CODEX para Windows
 
-Widget flutuante com duas bolhas identificadas: **CODEX** e **CLAUDE**.
+Um único widget flutuante para **CODEX** e **CLAUDE**.
 Cada pessoa consulta suas próprias contas. O Claude Desktop pode mostrar a cota de 5 horas ou a semanal no indicador da conversa. Abra **Uso** para consultar as duas.
 
 ## Instalação fácil
@@ -11,6 +11,16 @@ Cada pessoa consulta suas próprias contas. O Claude Desktop pode mostrar a cota
 4. Entre nos aplicativos oficiais. Para o Claude, abra o modo Code no Desktop ou use o Claude Code autenticado.
 
 Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dados podem aparecer indisponíveis; isso não impede o outro serviço de funcionar.
+
+## Formato do widget
+
+Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** para reunir os dois na mesma janela. Escolha o formato e clique em **Salvar**.
+
+- **Anéis** coloca as cotas lado a lado. Com ambos ativos, clique no anel do serviço para abrir seus detalhes. **Ver menos** e **Ver mais** controlam o conjunto.
+- **Barras** empilha os dois serviços e mostra os limites disponíveis.
+- **Faixa** usa uma linha horizontal com o essencial de cada serviço.
+
+Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
 
 ## Escolher o que aparece
 

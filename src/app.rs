@@ -388,18 +388,51 @@ fn create_initial_bubbles() {
         .map(|s| s.settings.visible_sections)
         .unwrap_or(31);
     bubble::set_visible_sections(mask);
-    let (settings, is_dark) = match lock_state().as_ref() {
-        Some(s) => (s.settings.clone(), s.is_dark),
-        None => return,
-    };
-    for provider in ProviderId::LIVE_USAGE {
-        if settings.is_provider_enabled(provider) {
-            spawn_bubble(provider, &settings, is_dark);
-        }
-    }
+    sync_widget();
 }
 
-fn spawn_bubble(kind: ProviderId, settings: &Settings, is_dark: bool) {
+// Codex anchors the shared window when both providers are enabled.
+fn widget_providers(settings: &Settings) -> impl Iterator<Item = ProviderId> + '_ {
+    [ProviderId::ChatGpt, ProviderId::Claude]
+        .into_iter()
+        .filter(|&kind| settings.is_provider_enabled(kind))
+}
+
+fn sync_widget() {
+    let (settings, is_dark, current) = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return };
+        for kind in widget_providers(&s.settings) {
+            s.snapshots.entry(kind).or_insert_with(|| ProviderUiState {
+                status_note: "…".into(),
+                ..ProviderUiState::default()
+            });
+        }
+        let current = s.bubbles.iter().next().map(|(&kind, &h)| (kind, h.to_hwnd()));
+        (s.settings.clone(), s.is_dark, current)
+    };
+    let Some(kind) = widget_providers(&settings).next() else { return };
+    let both = settings.show_codex && settings.show_claude_code;
+    if panel::current_model().is_some_and(|id| !settings.is_provider_enabled(id)) {
+        panel::hide();
+    }
+    let mut position = settings.bubble_positions.get(kind);
+    if let Some((previous, hwnd)) = current {
+        if previous == kind {
+            bubble::set_presentation(hwnd, settings.widget_view, both);
+            return;
+        }
+        // The window's base provider is fixed at creation. Keep its screen position.
+        if let Some(pos) = bubble::position(hwnd) {
+            position = Some(pos);
+            on_bubble_moved(kind, pos);
+        }
+        panel::hide();
+        if let Some(s) = lock_state().as_mut() {
+            s.bubbles.remove(&previous);
+        }
+        bubble::destroy(hwnd);
+    }
     // "…" matches the in-flight/transient-error placeholder used by
     // `apply_results`, so the bubble has visible feedback during the first
     // poll rather than rendering with two empty grey tracks.
@@ -407,7 +440,7 @@ fn spawn_bubble(kind: ProviderId, settings: &Settings, is_dark: bool) {
     let hwnd = bubble::create(bubble::BubbleConfig {
         model: kind,
         size_logical: settings.bubble_size_logical,
-        position: settings.bubble_positions.get(kind),
+        position,
         session_pct: None,
         session_text: placeholder.clone(),
         session_resets_at: None,
@@ -425,12 +458,12 @@ fn spawn_bubble(kind: ProviderId, settings: &Settings, is_dark: bool) {
         compact: settings.compact_mode,
     });
     if hwnd != HWND::default() {
+        if !settings.widget_visible {
+            bubble::set_user_visible(hwnd, false);
+        }
+        bubble::set_presentation(hwnd, settings.widget_view, both);
         if let Some(s) = lock_state().as_mut() {
             s.bubbles.insert(kind, SendHwnd::from_hwnd(hwnd));
-            s.snapshots.entry(kind).or_insert_with(|| ProviderUiState {
-                status_note: "…".into(),
-                ..ProviderUiState::default()
-            });
         }
     }
 }
@@ -551,7 +584,7 @@ fn on_menu_command(id: u32, _owner_hwnd: HWND) {
         IDM_COMPACT => toggle_compact_mode(),
         70..=74 => toggle_section(id - 70),
         IDM_DETAILS => {
-            if let Some(model) = bubble::model(_owner_hwnd) {
+            if let Some(model) = bubble::menu_model(_owner_hwnd) {
                 panel::toggle(build_panel_data(model), _owner_hwnd);
             }
         }
@@ -1059,8 +1092,9 @@ fn propagate_to_ui() {
         return;
     };
 
-    for (kind, hwnd) in snap.bubbles.iter() {
-        let entry = snap.snapshots.get(kind);
+    for kind in widget_providers(&snap.settings) {
+        let Some(hwnd) = snap.bubbles.values().next() else { break };
+        let entry = snap.snapshots.get(&kind);
         let windows = entry.map(|e| e.windows.displayed()).unwrap_or_default();
         let first = windows.first();
         let second = windows.get(1);
@@ -1093,6 +1127,7 @@ fn propagate_to_ui() {
         }
         bubble::update_data(
             hwnd.to_hwnd(),
+            kind,
             session_pct,
             session_text,
             session_resets_at,
@@ -1107,6 +1142,9 @@ fn propagate_to_ui() {
             entry.map(|s| s.credits_title.clone()).unwrap_or_default(),
             entry.map(|s| s.credits_value.clone()).unwrap_or_default(),
         );
+    }
+    if let Some(hwnd) = snap.bubbles.values().next() {
+        bubble::present(hwnd.to_hwnd());
     }
     refresh_tray_icons_with(&snap);
 
@@ -1786,14 +1824,14 @@ fn apply_preferences(desired: Settings, startup: bool) {
     update_settings(|s| {
         s.settings.codex_api = desired.codex_api.clone();
         s.settings.claude_api = desired.claude_api.clone();
+        // Apply both flags together so switching the only enabled provider works.
+        if desired.has_enabled_live_provider() {
+            s.settings.show_codex = desired.show_codex;
+            s.settings.show_claude_code = desired.show_claude_code;
+        }
+        s.settings.widget_view = desired.widget_view;
     });
     crate::external_usage::configure(&desired);
-    if old.show_codex != desired.show_codex {
-        toggle_model(ProviderId::ChatGpt);
-    }
-    if old.show_claude_code != desired.show_claude_code {
-        toggle_model(ProviderId::Claude);
-    }
     if old.compact_mode != desired.compact_mode {
         toggle_compact_mode();
     }
@@ -1819,6 +1857,7 @@ fn apply_preferences(desired: Settings, startup: bool) {
             }
         }
     }
+    sync_widget();
     refresh_countdowns();
     spawn_poll_thread();
 }
@@ -1934,37 +1973,17 @@ fn set_poll_interval(ms: u32) {
 }
 
 fn toggle_model(model: ProviderId) {
-    let (settings, is_dark) = {
-        let mut s = lock_state();
-        let Some(s) = s.as_mut() else {
-            return;
-        };
-        if !model.metadata().live_usage {
-            return;
-        }
+    if !model.metadata().live_usage {
+        return;
+    }
+    update_settings(|s| {
         s.settings.toggle_provider(model);
         if !s.settings.has_enabled_live_provider() {
             s.settings.set_provider_enabled(model, true);
         }
-        (s.settings.clone(), s.is_dark)
-    };
-    settings::save(&settings);
-
-    let want = settings.is_provider_enabled(model);
-    let existing = lock_state()
-        .as_ref()
-        .and_then(|s| s.bubbles.get(&model).copied());
-    match (want, existing) {
-        (true, None) => spawn_bubble(model, &settings, is_dark),
-        (false, Some(h)) => {
-            bubble::destroy(h.to_hwnd());
-            if let Some(s) = lock_state().as_mut() {
-                s.bubbles.remove(&model);
-            }
-        }
-        _ => {}
-    }
-    refresh_tray_icons();
+    });
+    sync_widget();
+    propagate_to_ui();
     spawn_poll_thread();
 }
 
@@ -2345,6 +2364,20 @@ fn toggle_startup() {
 #[cfg(test)]
 mod context_menu_tests {
     use super::*;
+
+    #[test]
+    fn widget_routes_enabled_providers_in_anchor_order() {
+        use ProviderId::{ChatGpt, Claude};
+        for (show_codex, show_claude_code, expected) in [
+            (true, true, vec![ChatGpt, Claude]),
+            (true, false, vec![ChatGpt]),
+            (false, true, vec![Claude]),
+        ] {
+            let settings = Settings { show_codex, show_claude_code, ..Settings::default() };
+            assert_eq!(widget_providers(&settings).collect::<Vec<_>>(), expected);
+        }
+    }
+
     #[derive(Debug)]
     struct Entry {
         path: String,
