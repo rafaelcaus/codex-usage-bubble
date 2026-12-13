@@ -1,4 +1,4 @@
-//! Optional exchange of daily counters in a user-selected private synced folder.
+//! Optional exchange of daily counters via a private folder or a paired Tailscale device.
 //! Never add these samples to the official account total.
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+mod peers;
+mod wire;
 type Row = (String, u64, u64);
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,9 @@ pub struct Total {
 #[derive(Default)]
 struct State {
     folder: Option<PathBuf>,
+    link: Option<Link>,
+    remote: Vec<Sample>,
+    connected: Option<std::time::Instant>,
     pending: HashMap<&'static str, Sample>,
     view: HashMap<&'static str, (NaiveDate, Option<Total>)>,
 }
@@ -39,10 +44,14 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(Default::default)
 }
 pub fn enabled() -> bool {
-    state().lock().unwrap().folder.is_some()
+    let s = state().lock().unwrap();
+    s.folder.is_some() || s.link.is_some()
 }
 pub fn latest(provider: &str) -> Option<Total> {
     let s = state().lock().unwrap();
+    if s.link.is_some() {
+        return paired_total(&s, provider, Local::now());
+    }
     let (day, data) = s.view.get(provider)?;
     if *day != Local::now().date_naive() {
         return None;
@@ -69,7 +78,7 @@ fn sample(provider: &str, day: NaiveDate, rows: Vec<Row>) -> Sample {
 pub fn submit(provider: &'static str, day: NaiveDate, rows: Vec<Row>) {
     let new = sample(provider, day, rows);
     let mut s = state().lock().unwrap();
-    if s.folder.is_some() {
+    if s.folder.is_some() || s.link.is_some() {
         s.pending.insert(provider, new);
     }
 }
@@ -196,11 +205,15 @@ fn exchange(
 }
 pub fn start(notify: impl Fn() + Send + 'static) {
     let Some(file) = config() else { return };
-    if let Ok(bytes) = fs::read(file) {
+    if let Ok(bytes) = fs::read(&file) {
         state().lock().unwrap().folder = serde_json::from_slice::<PathBuf>(&bytes)
             .ok()
             .filter(|p| p.is_absolute());
     }
+    if let Ok(bytes) = fs::read(file) {
+        state().lock().unwrap().link = serde_json::from_slice::<Link>(&bytes).ok();
+    }
+    std::thread::spawn(run_link);
     let Ok(pc) = std::env::var("COMPUTERNAME") else {
         return;
     };
@@ -239,7 +252,7 @@ pub fn start(notify: impl Fn() + Send + 'static) {
         std::thread::sleep(Duration::from_secs(if enabled() { 30 } else { 2 }));
     });
 }
-pub fn configure(owner: windows::Win32::Foundation::HWND) {
+pub fn configure(owner: windows::Win32::Foundation::HWND, tailscale: bool) {
     use windows::{
         core::PCWSTR,
         Win32::{
@@ -256,6 +269,39 @@ pub fn configure(owner: windows::Win32::Foundation::HWND) {
             flags,
         )
     };
+    if tailscale && !enabled() {
+        let peers = peers::list();
+        if peers.is_empty() {
+            message("Nenhum outro PC Windows da mesma conta Tailscale foi encontrado. Confira a conexão.",MB_OK);
+            return;
+        }
+        for peer in peers {
+            let answer=message(&format!("Conectar a {} pelo Tailscale? Escolha o PC que recebe conexões. Os dois widgets trocarão contadores diários do Claude e Codex, horários e identificadores codificados, sem conversas ou chaves. Use as mesmas contas e fuso.",peer.name),MB_YESNOCANCEL|MB_DEFBUTTON2);
+            if answer == IDCANCEL {
+                return;
+            }
+            if answer != IDYES {
+                continue;
+            }
+            let link = Link {
+                peer_id: peer.id,
+                server: false,
+            };
+            if fs::create_dir_all(file.parent().unwrap())
+                .and_then(|_| replace(&file, &serde_json::to_vec(&link)?))
+                .is_err()
+            {
+                message("Não foi possível salvar a conexão.", MB_OK);
+                return;
+            }
+            *state().lock().unwrap() = State {
+                link: Some(link),
+                ..Default::default()
+            };
+            return;
+        }
+        return;
+    }
     let chosen = if enabled() {
         if message(
             "Desligar a sincronização neste PC? Os arquivos já gravados serão mantidos.",
@@ -369,5 +415,142 @@ mod tests {
         assert_eq!(merge(&[unknown]).unwrap().net, None);
         let invalid = sample("codex", day, vec![("A".into(), 101, 100)]);
         assert!(merge(&[invalid]).is_none());
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    peer_id: String,
+    server: bool,
+}
+
+pub fn status() -> &'static str {
+    let s = state().lock().unwrap();
+    if s.link.is_none() {
+        return "Sem leitura dos PCs";
+    }
+    if s.connected.is_some_and(|at| at.elapsed().as_secs() < 90) {
+        "Conectado · sem amostra"
+    } else {
+        "Aguardando outro PC"
+    }
+}
+
+fn paired_total(s: &State, provider: &str, now: chrono::DateTime<Local>) -> Option<Total> {
+    let valid = |v: &&Sample| {
+        v.day == now.date_naive() && v.provider == provider && v.at <= now.timestamp() + 60
+    };
+    let remote = s.remote.iter().find(valid)?;
+    let mut samples = vec![remote.clone()];
+    if let Some(local) = s.pending.get(provider).filter(valid) {
+        samples.push(local.clone());
+    }
+    merge(&samples)
+}
+
+fn run_link() {
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    use std::time::Instant;
+    const PORT: u16 = 47629;
+    let mut bound = None;
+    loop {
+        let link = state().lock().unwrap().link.clone();
+        let Some(link) = link else {
+            bound = None;
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let Some(peer) = peers::list().into_iter().find(|p| p.id == link.peer_id) else {
+            bound = None;
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
+        };
+        if link.server && bound.is_none() {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) {
+                Ok(l) if l.set_nonblocking(true).is_ok() => bound = Some(l),
+                _ => {
+                    log::warn!("Widget sync: loopback unavailable");
+                    std::thread::sleep(Duration::from_secs(10));
+                    continue;
+                }
+            }
+        } else if !link.server {
+            bound = None;
+        }
+        log::debug!("Widget sync: peer verified, receiver={}", link.server);
+        let begin = Instant::now();
+        let mut local = Vec::new();
+        let mut sampled = None::<Instant>;
+        while begin.elapsed().as_secs() < 60 {
+            {
+                let s = state().lock().unwrap();
+                if s.link.as_ref() != Some(&link) {
+                    break;
+                }
+                if sampled.is_none_or(|at| at.elapsed().as_secs() >= 2) {
+                    let now = Local::now();
+                    local = s
+                        .pending
+                        .values()
+                        .filter(|v| {
+                            v.day == now.date_naive() && now.timestamp().abs_diff(v.at) < 90
+                        })
+                        .cloned()
+                        .collect();
+                    sampled = Some(Instant::now());
+                }
+            }
+            let reply = if let Some(listener) = &bound {
+                wire::serve_once(listener, peer.ip, &local)
+            } else {
+                wire::client(SocketAddrV4::new(peer.ip, PORT), &local)
+            };
+            if let Ok(samples) = reply {
+                let now = Local::now();
+                let mut s = state().lock().unwrap();
+                if s.link.as_ref() != Some(&link) {
+                    break;
+                }
+                s.connected = Some(Instant::now());
+                s.remote = samples
+                    .into_iter()
+                    .filter(|v| v.day == now.date_naive() && now.timestamp().abs_diff(v.at) < 120)
+                    .collect();
+                log::debug!("Widget sync: paired exchange completed");
+            }
+            std::thread::sleep(if link.server {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(15)
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod paired_tests {
+    use super::*;
+    #[test]
+    fn empty_pc_sees_other_pc_without_adding_official_or_duplicate_counts() {
+        let mut s = State::default();
+        let now = Local::now();
+        let day = now.date_naive();
+        for p in ["claude", "codex"] {
+            let remote = sample(p, day, vec![("same".into(), 15, 1000)]);
+            s.remote.push(remote.clone());
+            assert_eq!(paired_total(&s, p, now).unwrap().net, Some(15));
+            s.pending.insert(
+                p,
+                sample(
+                    p,
+                    day,
+                    vec![("same".into(), 15, 1000), ("more".into(), 10, 100)],
+                ),
+            );
+            let t = paired_total(&s, p, now).unwrap();
+            assert_eq!((t.pcs, t.net, t.gross), (2, Some(25), 1100));
+            assert!(paired_total(&s, p, now + chrono::Duration::days(1)).is_none());
+        }
     }
 }

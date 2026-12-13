@@ -78,6 +78,7 @@ const IDM_COMPACT: u16 = 40;
 const IDM_DETAILS: u16 = 41;
 const IDM_QUICK_UPDATE: u16 = 42;
 const IDM_SYNC: u16 = 44;
+const IDM_TAILSCALE: u16 = 45;
 const IDM_PREFERENCES: u16 = 43;
 const IDM_RESTART: u16 = 33;
 const IDM_SIZE_SMALLER: u16 = 34;
@@ -532,7 +533,7 @@ fn on_menu_command(id: u32, _owner_hwnd: HWND) {
     let id = (id & 0xFFFF) as u16;
     match id {
         IDM_REFRESH => spawn_poll_thread(),
-        IDM_SYNC => { crate::pc_sync::configure(_owner_hwnd); refresh_countdowns(); }
+        IDM_SYNC | IDM_TAILSCALE => { crate::pc_sync::configure(_owner_hwnd, id == IDM_TAILSCALE); refresh_countdowns(); }
         IDM_PREFERENCES => show_preferences(),
         IDM_EXIT => unsafe { PostQuitMessage(0) },
         IDM_FREQ_1MIN => set_poll_interval(POLL_1_MIN),
@@ -935,11 +936,11 @@ fn show_synced(entry: &mut ProviderUiState, provider: &str, local: Option<u64>) 
     entry.today_title = "Hoje · PC sem cache".into();
     if !crate::pc_sync::enabled() { return; }
     let Some(data) = crate::pc_sync::latest(provider) else {
-        entry.summary.insert(0, ("Sincronização".into(), "Sem leitura dos PCs".into()));
+        entry.summary.insert(0, ("Sincronização".into(), crate::pc_sync::status().into()));
         return;
     };
     let age = chrono::Local::now().timestamp().abs_diff(data.oldest) / 60;
-    let label = format!("{} PCs · {} min", data.pcs, age);
+    let label = format!("{} {} · {} min", data.pcs, if data.pcs==1 {"PC"}else{"PCs"}, age);
     let Some(net) = data.net.filter(|&n| local.is_none_or(|v| n >= v)) else {
         entry.summary.insert(0, (label, "Parcial · usando este PC".into()));
         return;
@@ -1711,7 +1712,12 @@ fn build_context_menu(snap: &ContextMenuSnapshot, startup: bool) -> Option<Popup
         MENU_ITEM_FLAGS(0),
     );
     separator(root.0);
-    append_item(root.0, IDM_SYNC, "Sincronizar PCs...", checked(crate::pc_sync::enabled()));
+    if crate::pc_sync::enabled() {
+        append_item(root.0, IDM_SYNC, "Desligar sincronização...", checked(true));
+    } else if let Some(sync) = add_submenu(root.0, "Sincronizar PCs") {
+        append_item(sync, IDM_TAILSCALE, "Tailscale...", MENU_ITEM_FLAGS(0));
+        append_item(sync, IDM_SYNC, "Pasta privada...", MENU_ITEM_FLAGS(0));
+    }
     append_item(root.0, IDM_COMPACT, "Modo compacto", checked(snap.compact));
     append_item(
         root.0,
