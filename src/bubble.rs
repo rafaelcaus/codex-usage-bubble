@@ -2204,27 +2204,12 @@ fn restore_alpha_from_pixmap(pixmap: &Pixmap, dst: &mut [u32]) {
     }
 }
 
-fn measure_text_w(hdc: HDC, text: &str, font_height_px: i32) -> i32 {
+fn measure_text_w(hdc: HDC, text: &str, font_height_px: i32, weight: i32) -> i32 {
     use windows::Win32::Foundation::SIZE;
     let font_name = wide_str("Segoe UI");
     let mut w: Vec<u16> = text.encode_utf16().collect();
     unsafe {
-        let font = CreateFontW(
-            -font_height_px,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (FF_SWISS.0 | DEFAULT_PITCH.0) as u32,
-            PCWSTR::from_raw(font_name.as_ptr()),
-        );
+        let font = create_font(font_height_px, &font_name, weight);
         let old = SelectObject(hdc, font);
         let mut size = SIZE::default();
         let _ = GetTextExtentPoint32W(hdc, &mut w, &mut size);
@@ -2445,6 +2430,13 @@ fn draw_title_line(
 
 /// Value line: bold full-contrast, base size with shrink-to-fit so long
 /// texts never clip at small bubble sizes.
+fn value_font_size(hdc: HDC, text: &str, mut px: i32, available: i32) -> i32 {
+    while px > 4 && measure_text_w(hdc, text, px, FW_BOLD.0 as i32) > available.saturating_sub(2) {
+        px -= 1;
+    }
+    px
+}
+
 fn draw_value_line(
     hdc: HDC,
     font_name: &[u16],
@@ -2457,13 +2449,7 @@ fn draw_value_line(
         return;
     }
     let avail = (rect.right - rect.left).max(0);
-    // NOTE: no `dpi` in paint scope; shrink-to-fit guarantees no clipping.
-    // Fit target leaves a 2px breathing room: measure_text_w uses a NORMAL
-    // font while we draw BOLD (slightly wider).
-    let mut px = base_px;
-    while px > 4 && measure_text_w(hdc, text, px) > avail.saturating_sub(2) {
-        px -= 1;
-    }
+    let px = value_font_size(hdc, text, base_px, avail);
     let font = create_font(px, font_name, FW_BOLD.0 as i32);
     unsafe {
         let previous = SelectObject(hdc, font);
@@ -2558,7 +2544,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             let mut lines = inputs.today_text.lines();
             let today = lines.next().unwrap_or_default();
             let cycle = lines.next().unwrap_or_default();
-            let title = if today.starts_with('≈') || !cycle.is_empty() {
+            let title = if today.starts_with('≈') {
                 "Hoje · estimativa"
             } else {
                 &inputs.today_title
@@ -2634,7 +2620,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
         };
         let mut button_px = layout.toggle_font_px;
         while button_px > 4
-            && measure_text_w(hdc, label, button_px)
+            && measure_text_w(hdc, label, button_px, FW_NORMAL.0 as i32)
                 > layout.toggle_rect.right - layout.toggle_rect.left - 4
         {
             button_px -= 1;
@@ -2965,6 +2951,36 @@ mod metric_layout_tests {
             assert!(codex.today_value_rect.bottom < codex.credits_title_rect.top);
         }
     }
+
+    #[test]
+    fn billion_token_values_fit_at_native_bold_width() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font_name = wide_str("Segoe UI");
+            for dpi in [96, 120, 144, 192] {
+                for width in [50, 80, 120, 180, 240] {
+                    let layout = layout_with_sections(width, dpi, dc, true, ProviderId::Claude, false, 31 | CYCLE_ROW);
+                    for (rect, text, base) in [
+                        (layout.today_value_rect, "≈ 1.234.567.890 equiv.", layout.main_font_px + 3),
+                        (layout.cycle_value_rect, "7d · 1.234.567.890 equiv.", layout.main_font_px + 1),
+                    ] {
+                        let avail = rect.right - rect.left;
+                        let px = value_font_size(dc, text, base, avail);
+                        let font = create_font(px, &font_name, FW_BOLD.0 as i32);
+                        let previous = SelectObject(dc, font);
+                        let mut size = windows::Win32::Foundation::SIZE::default();
+                        let chars: Vec<u16> = text.encode_utf16().collect();
+                        let _ = GetTextExtentPoint32W(dc, &chars, &mut size);
+                        SelectObject(dc, previous);
+                        let _ = DeleteObject(font);
+                        assert!(size.cx <= avail, "{width} @ {dpi}: {text} needs {}, available {avail}", size.cx);
+                    }
+                }
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
+
 
     #[test]
     fn estimated_cycle_fits_both_cards_and_respects_toggles() {

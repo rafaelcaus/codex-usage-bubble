@@ -933,12 +933,12 @@ fn apply_estimate(
         let value = crate::codex_tokens::format_tokens(units);
         entry.today_title = "Hoje · estimativa".into();
         entry.today_micro = format!("≈ {value} equiv.");
-        if let Some(cycle) = cycle {
-            entry.today_micro.push('\n');
-            entry.today_micro.push_str(&cycle);
-        }
         let reference = if id == ProviderId::Claude { "Opus 5.5" } else { "GPT-6.3 Astra" };
         entry.token_breakdown.insert(0, format!("Hoje ≈ {value} equiv. · base {reference}"));
+    }
+    if let Some(cycle) = cycle {
+        entry.today_micro.push('\n');
+        entry.today_micro.push_str(&cycle);
     }
     entry.token_breakdown.extend(totals.details(id));
 }
@@ -2581,6 +2581,17 @@ mod update_timer_dispatch_tests {
 #[cfg(test)]
 mod local_token_display_tests {
     use super::*;
+
+    #[test]
+    fn cycle_is_visible_while_waiting_for_the_first_daily_sample() {
+        for provider in ProviderId::LIVE_USAGE {
+            let mut entry = ProviderUiState::default();
+            set_daily_token_amount(&mut entry, None);
+            apply_estimate(&mut entry, provider, &Default::default(), Some("7d · 345 equiv.".into()));
+            assert_eq!(entry.today_micro, "Indisponível\n7d · 345 equiv.");
+            assert_eq!(entry.today_title, "Hoje sem cache:");
+        }
+    }
 
     #[test]
     fn claude_card_counts_fresh_input_cache_writes_and_output() {

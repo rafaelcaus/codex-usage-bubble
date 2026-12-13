@@ -24,14 +24,23 @@ impl Counts {
             .saturating_add(self.write60)
     }
 
-    fn weighted(&self, rates: Rates) -> f64 {
+    // Keep fractional equivalents until every model has contributed. All
+    // supported coefficients, including speed factors, fit eighth-millis.
+    fn weighted(&self, rates: Rates) -> u128 {
         let Rates(base, cache, output) = rates;
-        base * (self.input as f64
-            + self.cached as f64 * cache
-            + self.output as f64 * output
-            + self.write5 as f64 * 1.25
-            + self.write60 as f64 * 2.)
+        let price = |weight: f64| (base * weight * SCALE as f64).round() as u128;
+        u128::from(self.input) * price(1.)
+            + u128::from(self.cached) * price(cache)
+            + u128::from(self.output) * price(output)
+            + u128::from(self.write5) * price(1.25)
+            + u128::from(self.write60) * price(2.)
     }
+}
+
+const SCALE: u128 = 8_000;
+
+fn rounded_units(value: u128) -> u64 {
+    u64::try_from((value + SCALE / 2) / SCALE).unwrap_or(u64::MAX)
 }
 
 // Input price relative to Astra 6.3 or Opus 5.5, cache/read ratio and output/input ratio.
@@ -112,10 +121,10 @@ impl Totals {
         let total = self
             .0
             .iter()
-            .try_fold(0., |sum, ((model, speed), counts)| {
+            .try_fold(0u128, |sum, ((model, speed), counts)| {
                 Some(sum + counts.weighted(rates(provider, model, speed)?))
             })?;
-        Some(total.round() as u64)
+        Some(rounded_units(total))
     }
 
     pub fn details(&self, provider: ProviderId) -> Vec<String> {
@@ -137,7 +146,7 @@ impl Totals {
                 .map(|r| {
                     format!(
                         "≈ {} equiv.",
-                        format_tokens(counts.weighted(r).round() as u64)
+                        format_tokens(rounded_units(counts.weighted(r)))
                     )
                 })
                 .unwrap_or_else(|| "sem peso conhecido".into());
@@ -166,6 +175,14 @@ impl Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_fractional_weights_accumulate_before_rounding() {
+        let mut totals = Totals::default();
+        totals.add("gpt-6-luna", "fast", 0, 80, 0, 0, 0);
+        totals.add("gpt-6.2-sol", "standard", 0, 20, 0, 0, 0);
+        assert_eq!(totals.estimate(ProviderId::ChatGpt), Some(1));
+    }
+
     #[test]
     fn codex_mixed_models_share_one_reference() {
         let mut totals = Totals::default();

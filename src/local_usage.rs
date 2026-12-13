@@ -365,6 +365,7 @@ impl Accumulator {
 #[derive(Default)]
 struct FileState {
     offset: u64,
+    created: Option<SystemTime>,
     modified: Option<SystemTime>,
     len: u64,
     count: Accumulator,
@@ -387,10 +388,11 @@ impl FileState {
     fn scan(&mut self, path: &Path, start: i64, end: i64) -> std::io::Result<()> {
         let meta = fs::metadata(path)?;
         let modified = meta.modified().ok();
-        if meta.len() == self.len && modified == self.modified {
+        let created = meta.created().ok();
+        if created == self.created && meta.len() == self.len && modified == self.modified {
             return Ok(());
         }
-        if meta.len() < self.len || (meta.len() == self.len && modified != self.modified) {
+        if created != self.created || meta.len() <= self.len {
             *self = Self::new(self.count.cycle.as_ref().map(|cycle| cycle.since));
         }
         let mut file = File::open(path)?;
@@ -416,6 +418,7 @@ impl FileState {
             }
         }
         self.len = meta.len();
+        self.created = created;
         self.modified = modified;
         Ok(())
     }
@@ -686,6 +689,21 @@ mod tests {
         value["payload"]["info"]["total_token_usage"] = usage(sum);
         value["payload"]["info"]["last_token_usage"] = usage(last);
         value
+    }
+
+    #[test]
+    fn replaced_file_discards_the_old_cursor_even_when_larger() {
+        let path = std::env::temp_dir().join(format!("widget-replaced-{}.jsonl", std::process::id()));
+        let mut state = FileState::new(None);
+        fs::write(&path, format!("{}\n", described_event(100, [5, 0, 0], [5, 0, 0]))).unwrap();
+        state.scan(&path, 100, 200).unwrap();
+        assert_eq!(state.count.sum.tokens, 5);
+        // Simulate a different creation timestamp without relying on filesystem precision.
+        state.created = Some(SystemTime::UNIX_EPOCH);
+        fs::write(&path, format!("{}\n", described_event(101, [123, 0, 0], [123, 0, 0]))).unwrap();
+        state.scan(&path, 100, 200).unwrap();
+        assert_eq!(state.count.sum.tokens, 123);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

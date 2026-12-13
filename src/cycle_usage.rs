@@ -123,7 +123,7 @@ pub fn lines(
             if let Some(units) = totals.estimate(provider) {
                 let value = format_tokens(units);
                 lines.push(format!("Estimativa do ciclo ≈ {value} equiv."));
-                if slot == 0 {
+                if card.is_none() {
                     card = Some(format!("{label} · {value} equiv."));
                 }
                 let ratio = crate::calibration::observe(provider, *window, units);

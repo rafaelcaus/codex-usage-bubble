@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // A one-point change is particularly sensitive to rounding in Desktop.
 const MIN_POINTS: f64 = 3.0;
+// The local cycle worker samples every ten seconds, independently of the quota.
+const LOG_GRACE_SECS: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Point {
@@ -21,6 +23,8 @@ struct Observation {
     reset: u64,
     first: Point,
     last: Point,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_since: Option<u64>,
 }
 
 type Records = BTreeMap<String, Observation>;
@@ -46,6 +50,7 @@ fn record(
         reset,
         first: current,
         last: current,
+        waiting_since: None,
     };
     let sample = records.entry(key).or_insert(baseline);
     if sample.reset != reset
@@ -59,13 +64,23 @@ fn record(
     }
     // A cached weekly reading can stay unchanged for hours. Keep the tokens
     // paired with the last actual change rather than drifting on every tick.
-    if used > sample.last.used {
-        if units == sample.last.units {
-            // Usage may come from a different machine or precede local logs.
-            *sample = baseline;
-            return None;
+    if used == sample.last.used {
+        sample.waiting_since = None;
+    } else {
+        if let Some(since) = sample.waiting_since {
+            let timestamp = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+            // A late, unrelated local request cannot validate remote usage.
+            if timestamp < since || timestamp - since >= LOG_GRACE_SECS {
+                *sample = baseline;
+                return None;
+            }
         }
-        sample.last = current;
+        if units > sample.last.units {
+            sample.last = current;
+            sample.waiting_since = None;
+        } else if sample.waiting_since.is_none() {
+            sample.waiting_since = Some(now.duration_since(UNIX_EPOCH).ok()?.as_secs());
+        }
     }
     let points = sample.last.used - sample.first.used;
     if points < MIN_POINTS {
@@ -145,6 +160,10 @@ mod tests {
     use super::*;
 
     fn sample(records: &mut Records, pct: f64, units: u64, end: u64) -> Option<u64> {
+        sample_at(records, pct, units, end, 20_000)
+    }
+
+    fn sample_at(records: &mut Records, pct: f64, units: u64, end: u64, at: u64) -> Option<u64> {
         let window = Window {
             reported: true,
             utilization: pct,
@@ -155,9 +174,40 @@ mod tests {
             records,
             ProviderId::Claude,
             window,
-            UNIX_EPOCH + Duration::from_secs(20_000),
+            UNIX_EPOCH + Duration::from_secs(at),
             units,
         )
+    }
+
+    #[test]
+    fn delayed_local_usage_preserves_baseline_across_restart() {
+        let mut records = Records::new();
+        assert_eq!(sample(&mut records, 10., 100, 21_000), None);
+        assert_eq!(sample(&mut records, 13., 100, 21_000), None);
+        let json = serde_json::to_vec(&records).unwrap();
+        let mut restored = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            sample_at(&mut restored, 13., 400, 21_000, 20_010),
+            Some(100)
+        );
+        assert_eq!(
+            sample_at(&mut restored, 14., 400, 21_000, 20_015),
+            Some(100)
+        );
+        assert_eq!(
+            sample_at(&mut restored, 14., 600, 21_000, 20_025),
+            Some(125)
+        );
+    }
+
+    #[test]
+    fn unmatched_quota_does_not_extend_grace_or_count_late_tokens() {
+        let mut records = Records::new();
+        sample(&mut records, 10., 100, 21_000);
+        sample(&mut records, 13., 100, 21_000);
+        assert_eq!(sample_at(&mut records, 14., 100, 21_000, 20_020), None);
+        assert_eq!(sample_at(&mut records, 14., 600, 21_000, 20_030), None);
+        assert_eq!(sample_at(&mut records, 17., 660, 21_000, 20_040), Some(20));
     }
 
     #[test]

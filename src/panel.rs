@@ -252,8 +252,8 @@ fn details_top(quota_count: usize, dpi: u32) -> i32 {
 
 fn detail_lines(data: &PanelData) -> impl Iterator<Item = &str> {
     std::iter::once(&data.tokens_today_text)
-        .chain(&data.cycle_lines)
         .chain(&data.token_breakdown)
+        .chain(&data.cycle_lines)
         .chain([
             &data.reset_text,
             &data.budget_text,
@@ -767,14 +767,14 @@ mod preview_tests {
     }
 
     #[test]
-    fn panel_fits_cycles_between_daily_total_and_breakdown_at_all_dpis() {
+    fn panel_groups_daily_totals_and_breakdown_before_cycles_at_all_dpis() {
         for model in [ProviderId::ChatGpt, ProviderId::Claude] {
             let mut data = fixture(model);
             let lines: Vec<_> = detail_lines(&data).collect();
-            let first_breakdown = data.cycle_lines.len() + 1;
+            let first_cycle = data.token_breakdown.len() + 1;
             assert_eq!(lines[0], data.tokens_today_text);
-            assert_eq!(&lines[1..first_breakdown], data.cycle_lines);
-            assert_eq!(lines[first_breakdown], data.token_breakdown[0]);
+            assert_eq!(&lines[1..first_cycle], data.token_breakdown);
+            assert_eq!(&lines[first_cycle..first_cycle + data.cycle_lines.len()], data.cycle_lines);
             let heights = [96, 120, 144, 192].map(|dpi| panel_height(&data, dpi));
             data.cycle_lines.clear();
             for (dpi, with_cycles) in [96, 120, 144, 192].into_iter().zip(heights) {

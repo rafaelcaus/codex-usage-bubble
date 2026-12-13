@@ -124,7 +124,11 @@ pub fn diagnose() -> io::Result<()> {
     let scan_ms = started.elapsed().as_millis();
     if let Some(summary) = totals {
         let provider = crate::usage::ProviderId::Claude;
-        println!("equivalent={:?} {:?}", summary.models.estimate(provider), summary.models.details(provider));
+        println!(
+            "equivalent={:?} {:?}",
+            summary.models.estimate(provider),
+            summary.models.details(provider)
+        );
         let totals = summary.tokens;
         println!(
             "day={day} local_tokens={} without_cache={} input={} cache_creation={} cache_read={} output={} scan_ms={scan_ms}",
@@ -326,7 +330,8 @@ enum RequestKey<'a> {
 }
 
 struct RequestUsage<'a> {
-    first_at: i64,
+    in_window: bool,
+    prior_output: Option<u64>,
     best: Option<(i64, TokenUsage)>,
     best_conflicts: bool,
     incomplete_at: Option<i64>,
@@ -347,11 +352,14 @@ fn merge_label<'a>(previous: &mut Option<&'a str>, label: &'a str) {
 }
 
 impl<'a> RequestUsage<'a> {
-    fn add(&mut self, at: i64, observation: &'a Observation) {
-        self.first_at = self.first_at.min(at);
+    fn add(&mut self, at: i64, start: i64, observation: &'a Observation) {
+        self.in_window |= at >= start;
         merge_label(&mut self.model, &observation.model);
         merge_label(&mut self.speed, &observation.speed);
         if let Some(totals) = observation.totals {
+            if at < start {
+                self.prior_output = Some(self.prior_output.unwrap_or(0).max(totals.output));
+            }
             // A request can appear across multiple streamed parts and copied
             // transcripts. Use the largest cumulative output once.
             let order = self
@@ -530,7 +538,8 @@ impl Counter {
                 requests
                     .entry(key)
                     .or_insert(RequestUsage {
-                        first_at: at,
+                        in_window: false,
+                        prior_output: None,
                         best: None,
                         best_conflicts: false,
                         incomplete_at: None,
@@ -538,7 +547,7 @@ impl Counter {
                         speed: None,
                         write_1h: None,
                     })
-                    .add(at, observation);
+                    .add(at, start, observation);
             }
         }
         if !has_usage_data {
@@ -546,12 +555,23 @@ impl Counter {
         }
         requests
             .values()
-            .filter(|request| window.contains(&request.first_at))
+            .filter(|request| request.in_window)
             .try_fold(Summary::default(), |mut summary, request| {
-                let usage = request.totals()?;
+                let mut usage = request.totals()?;
+                // A streamed response can span midnight or a quota reset. Its
+                // input and cache belong to the first observed usage only.
+                let write_1h = if let Some(previous) = request.prior_output {
+                    usage = TokenUsage {
+                        output: usage.output.checked_sub(previous)?,
+                        ..TokenUsage::default()
+                    };
+                    Some(0)
+                } else {
+                    request.write_1h
+                };
                 summary.tokens = summary.tokens.checked_add(usage)?;
-                let hourly = request.write_1h.unwrap_or_default();
-                let model = match (request.write_1h, request.speed) {
+                let hourly = write_1h.unwrap_or_default();
+                let model = match (write_1h, request.speed) {
                     (None, _) | (_, Some("")) => "",
                     _ => request.model.unwrap_or_default(),
                 };
@@ -688,8 +708,45 @@ mod tests {
         assert_eq!(summary.models, expected);
         assert_eq!(summary.tokens.without_cache(), 32);
         let mut after_reset = Totals::default();
+        after_reset.add("claude-opus-5-5", "fast", 0, 0, 6, 0, 0);
         after_reset.add("claude-sonnet-5-5", "standard", 2, 90, 6, 7, 0);
         assert_eq!(counter.summarize(101, 104).unwrap().models, after_reset);
+    }
+
+    #[test]
+    fn streamed_output_crossing_midnight_counts_only_growth_in_the_new_day() {
+        let midnight = local_midnight(Local::now().date_naive()).unwrap();
+        let mut first = event(midnight - 1, Some("r"), "msg", 3);
+        first["message"]["model"] = "claude-opus-5-5".into();
+        first["message"]["usage"]["cache_creation"] = serde_json::json!({
+            "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 7
+        });
+        let last = event(midnight, None, "msg", 10);
+        let mut counter = Counter::default();
+        counter.transcripts.insert(
+            "file".into(),
+            observations(&[
+                last.clone(),
+                first,
+                last,
+                event(midnight + 1, Some("r"), "msg", 3),
+            ]),
+        );
+        let before = counter.summarize(midnight - 1, midnight).unwrap();
+        let after = counter.summarize(midnight, midnight + 2).unwrap();
+        let whole = counter.summarize(midnight - 1, midnight + 2).unwrap();
+        assert_eq!(before.tokens.output, 3);
+        assert_eq!(
+            after.tokens,
+            TokenUsage {
+                output: 7,
+                ..TokenUsage::default()
+            }
+        );
+        assert_eq!(before.tokens.checked_add(after.tokens), Some(whole.tokens));
+        let mut models = Totals::default();
+        models.add("claude-opus-5-5", "", 0, 0, 7, 0, 0);
+        assert_eq!(after.models, models);
     }
 
     #[test]
@@ -870,7 +927,7 @@ mod tests {
             counter
                 .totals_at(&root, moment(100) + fraction, moment(200))
                 .unwrap(),
-            Some(19)
+            Some(21) // 19 from the new request plus 5 - 3 streamed tokens.
         );
         assert_eq!(
             counter
