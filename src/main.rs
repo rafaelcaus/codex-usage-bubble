@@ -17,6 +17,7 @@ mod external_usage;
 mod history;
 mod i18n;
 mod local_usage;
+mod pc_sync;
 mod net;
 mod os;
 mod reset_credits;

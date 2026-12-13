@@ -139,6 +139,7 @@ pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
         sample_on_schedule(first_sample, || {
             log::debug!("local token scan started for Codex");
             let day = Local::now().date_naive();
+            counter.sync_rows = crate::pc_sync::enabled().then(Vec::new);
             let usage = root.as_ref().and_then(|p| counter.poll(p, day).ok());
             *cell().lock().expect("local usage snapshot poisoned") = Snapshot {
                 day: Some(day),
@@ -148,6 +149,9 @@ pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
                 models: usage.map(|_| counter.models.clone()).unwrap_or_default(),
             };
             on_sample();
+            if let (Some(_), Some(rows)) = (usage, counter.sync_rows.take()) {
+                crate::pc_sync::submit("codex", day, rows);
+            }
         });
     });
 }
@@ -432,6 +436,8 @@ impl FileState {
 }
 #[derive(Default)]
 struct Counter {
+    // Opt in for one daily scan only. Diagnostics and cycle readers leave this off.
+    sync_rows: Option<Vec<(String, u64, u64)>>,
     models: Totals,
     day: Option<NaiveDate>,
     files: HashMap<PathBuf, FileState>,
@@ -476,7 +482,7 @@ impl Counter {
         }
         let known: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         self.files.retain(|path, _| known.contains(path.as_path()));
-        let mut sessions: HashMap<String, (TokenUsage, ByContext)> = HashMap::new();
+        let mut sessions = HashMap::new();
         for path in paths {
             let state = self
                 .files
@@ -502,7 +508,7 @@ impl Counter {
                 .clone()
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
             // Moving/copying an archived session must not count it twice.
-            match sessions.entry(key) {
+            match sessions.entry((state.count.session_id.is_some(), key)) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(candidate);
                 }
@@ -526,7 +532,16 @@ impl Counter {
             return Ok(None);
         }
         let mut sum = TokenUsage::default();
-        for (usage, by_context) in sessions.into_values() {
+        for ((has_session_id, id), (usage, by_context)) in sessions {
+            if let Some(rows) = &mut self.sync_rows {
+                // Leave path-only records and sessions without activity today local.
+                if has_session_id && usage.tokens > 0 {
+                    let uncached = usage
+                        .breakdown
+                        .map_or(u64::MAX, TokenBreakdown::without_cache);
+                    rows.push((id, uncached, usage.tokens));
+                }
+            }
             sum.add(usage);
             for (context, parts) in by_context {
                 self.models.add(
@@ -941,13 +956,28 @@ mod tests {
         let mut counter = Counter::default();
         let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(start as u64 + 1);
         assert_eq!(counter.poll_at(&root, day, cutoff).unwrap().tokens, 0);
+        counter.sync_rows = Some(Vec::new());
         let usage = counter.poll_at(&root, day, cutoff + Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            counter.sync_rows.take().unwrap(),
+            [("synthetic-session".into(), 8, 30)]
+        );
         assert_eq!(usage.tokens, 30);
         assert_eq!(usage.breakdown.unwrap().cached_input, 22);
         assert_eq!(usage.breakdown.unwrap().without_cache(), 8);
-        let next_usage = counter.poll_at(&root, day.succ_opt().unwrap(), SystemTime::UNIX_EPOCH + Duration::from_secs(next as u64 + 2)).unwrap();
+        let tomorrow = day.succ_opt().unwrap();
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(next as u64 + 2);
+        let next_usage = counter.poll_at(&root, tomorrow, cutoff).unwrap();
         assert_eq!(next_usage.tokens, 10);
         assert_eq!(next_usage.breakdown.unwrap().cached_input, 2);
+        fs::write(&b, format!("{}\n{}\n", header, event(next + 1, 20, 20))).unwrap();
+        fs::write(&a, format!("{}\n", event(next + 1, 3, 3))).unwrap();
+        counter.sync_rows = Some(Vec::new());
+        assert_eq!(counter.poll_at(&root, tomorrow, cutoff).unwrap().tokens, 23);
+        assert_eq!(
+            counter.sync_rows.take().unwrap(),
+            [("synthetic-session".into(), u64::MAX, 20)]
+        );
         fs::remove_file(a).unwrap();
         fs::remove_file(b).unwrap();
         fs::remove_dir(sessions).unwrap();

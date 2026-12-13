@@ -77,6 +77,7 @@ const IDM_HELP: u16 = 39;
 const IDM_COMPACT: u16 = 40;
 const IDM_DETAILS: u16 = 41;
 const IDM_QUICK_UPDATE: u16 = 42;
+const IDM_SYNC: u16 = 44;
 const IDM_PREFERENCES: u16 = 43;
 const IDM_RESTART: u16 = 33;
 const IDM_SIZE_SMALLER: u16 = 34;
@@ -298,6 +299,7 @@ pub fn run(args: crate::AppArgs) {
             LPARAM(0),
         );
     };
+    crate::pc_sync::start(on_usage_sample);
     crate::appserver::start(on_usage_sample);
     crate::usage::claude_desktop::start();
     crate::cycle_usage::start(on_usage_sample);
@@ -530,6 +532,7 @@ fn on_menu_command(id: u32, _owner_hwnd: HWND) {
     let id = (id & 0xFFFF) as u16;
     match id {
         IDM_REFRESH => spawn_poll_thread(),
+        IDM_SYNC => { crate::pc_sync::configure(_owner_hwnd); refresh_countdowns(); }
         IDM_PREFERENCES => show_preferences(),
         IDM_EXIT => unsafe { PostQuitMessage(0) },
         IDM_FREQ_1MIN => set_poll_interval(POLL_1_MIN),
@@ -868,6 +871,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         let today = chrono::Local::now().date_naive();
         let local = crate::local_usage::latest();
         let models = local.models.clone();
+        let local_net = local.breakdown.map(|usage| usage.without_cache());
         apply_local_token_usage(entry, local);
         apply_estimate(entry, id, &models, cycle_card);
         let credits = crate::reset_credits::latest();
@@ -876,6 +880,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.credits_count_text = credits.count_text;
         entry.credits_expiry_text = credits.expiry_text;
         let api = crate::appserver::latest();
+        show_synced(entry, "codex", local_net);
         show_account_usage(entry, &api, today);
         let from = today - chrono::Duration::days(7);
         let to = today - chrono::Duration::days(1);
@@ -899,7 +904,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
             apply_claude_token_usage(entry, local.totals);
             apply_estimate(entry, id, &local.models, cycle_card);
             entry.summary.insert(0, ("Tokens da conta".into(), "Só a cota está disponível".into()));
-            entry.today_title = "Hoje neste PC".into();
+            show_synced(entry, "claude", local.totals.map(|u| u.without_cache()));
         } else {
             entry.today_micro.clear();
             entry.today_title.clear();
@@ -915,31 +920,36 @@ fn show_account_usage(
 ) {
     use crate::codex_tokens::format_tokens;
     let (daily, lifetime) = api.account_totals();
-    let mut rows = Vec::new();
-    entry.today_title = "Conta Codex".into();
-    entry.today_micro = "Aguardando dados".into();
     if let Some((date, tokens)) = daily {
-        let label = format!("Conta · {}", date.format("%d/%m"));
-        let value = format!("{} tokens", format_tokens(tokens));
-        entry.today_title = label.clone();
-        entry.today_micro = value.clone();
-        rows.push((label, value));
+        entry.summary.push((format!("Bruto · {}", date.format("%d/%m")), format!("{} tokens", format_tokens(tokens))));
     }
     if daily.is_none_or(|(date, _)| date != today) {
-        rows.push(("Hoje na conta".into(), "Aguardando atualização".into()));
+        entry.summary.push(("Conta hoje".into(), "Aguardando atualização".into()));
     }
     if let Some(total) = lifetime {
-        let amount = format_tokens(total);
-        rows.push(("Total da conta".into(), format!("{amount} tokens")));
-        if daily.is_some() {
-            entry.today_micro.push_str(&format!("\nTotal · {amount}"));
-        } else {
-            entry.today_title = "Total da conta".into();
-            entry.today_micro = format!("{amount} tokens");
-        }
+        entry.summary.push(("Bruto da conta".into(), format!("{} tokens", format_tokens(total))));
     }
-    rows.append(&mut entry.summary);
-    entry.summary = rows;
+}
+
+fn show_synced(entry: &mut ProviderUiState, provider: &str, local: Option<u64>) {
+    entry.today_title = "Hoje · PC sem cache".into();
+    if !crate::pc_sync::enabled() { return; }
+    let Some(data) = crate::pc_sync::latest(provider) else {
+        entry.summary.insert(0, ("Sincronização".into(), "Sem leitura dos PCs".into()));
+        return;
+    };
+    let age = chrono::Local::now().timestamp().abs_diff(data.oldest) / 60;
+    let label = format!("{} PCs · {} min", data.pcs, age);
+    let Some(net) = data.net.filter(|&n| local.is_none_or(|v| n >= v)) else {
+        entry.summary.insert(0, (label, "Parcial · usando este PC".into()));
+        return;
+    };
+    let value = format!("{} tokens", crate::codex_tokens::format_tokens(net));
+    entry.summary.insert(0, (label, value.clone()));
+    if data.pcs > 1 || local != Some(net) {
+        entry.today_title = if age >= 3 { "PCs · parcial".into() } else { "Hoje · PCs sem cache".into() };
+        entry.today_micro = value;
+    }
 }
 
 fn apply_estimate(
@@ -950,21 +960,12 @@ fn apply_estimate(
 ) {
     if let Some(units) = totals.estimate(id) {
         let value = crate::codex_tokens::format_tokens(units);
-        entry.today_title = "Hoje · estimativa".into();
-        entry.today_micro = format!("≈ {value} equiv.");
         let reference = if id == ProviderId::Claude { "Opus 5.5" } else { "GPT-6.3 Astra" };
         entry.token_breakdown.insert(0, format!("Hoje ≈ {value} equiv. · base {reference}"));
     }
-    let local_label = if entry.today_micro.starts_with('≈') {
-        "Hoje neste PC"
-    } else {
-        "PC · sem cache"
-    };
-    entry.summary.push((local_label.into(), entry.today_micro.clone()));
+    entry.summary.push(("PC · sem cache".into(), entry.today_micro.clone()));
     if let Some(cycle) = cycle {
-        entry.summary.push(("Ciclo neste PC".into(), cycle.clone()));
-        entry.today_micro.push('\n');
-        entry.today_micro.push_str(&cycle);
+        entry.summary.push(("Ciclo neste PC".into(), cycle));
     }
     crate::cycle_usage::append_models(&mut entry.token_breakdown, totals, id);
 }
@@ -1710,6 +1711,7 @@ fn build_context_menu(snap: &ContextMenuSnapshot, startup: bool) -> Option<Popup
         MENU_ITEM_FLAGS(0),
     );
     separator(root.0);
+    append_item(root.0, IDM_SYNC, "Sincronizar PCs...", checked(crate::pc_sync::enabled()));
     append_item(root.0, IDM_COMPACT, "Modo compacto", checked(snap.compact));
     append_item(
         root.0,
@@ -2612,7 +2614,7 @@ mod local_token_display_tests {
     use super::*;
 
     #[test]
-    fn same_account_card_on_active_and_unused_computers() {
+    fn account_gross_never_replaces_uncached_card() {
         let account = crate::appserver::parse_usage(&serde_json::json!({
             "summary": {"lifetimeTokens": 45678000000u64},
             "dailyUsageBuckets": [{"startDate":"2026-12-12", "tokens":1234567890}]
@@ -2623,10 +2625,12 @@ mod local_token_display_tests {
             set_daily_token_amount(&mut entry, local);
             apply_estimate(&mut entry, ProviderId::ChatGpt, &Default::default(), None);
             show_account_usage(&mut entry, &account, today);
-            assert_eq!(entry.today_title, "Conta · 12/12");
-            assert_eq!(entry.today_micro, "1.234.567.890 tokens\nTotal · 45.678.000.000");
-            assert_eq!(entry.summary[1].1, "Aguardando atualização");
-            assert_eq!(entry.summary[3].0, "PC · sem cache");
+            assert_eq!(entry.today_title, "Hoje sem cache:");
+            assert_eq!(entry.today_micro, match local {
+                None => "Indisponível", Some(0) => "0 tokens", _ => "10.000.000 tokens"
+            });
+            assert_eq!(entry.summary[1].1, "1.234.567.890 tokens");
+            assert_eq!(entry.summary[3].1, "45.678.000.000 tokens");
         }
     }
 
@@ -2635,7 +2639,7 @@ mod local_token_display_tests {
         let mut entry = ProviderUiState::default();
         set_daily_token_amount(&mut entry, Some(500));
         show_account_usage(&mut entry, &Default::default(), chrono::Local::now().date_naive());
-        assert_eq!(entry.today_micro, "Aguardando dados");
+        assert_eq!(entry.today_micro, "500 tokens");
     }
 
     #[test]
@@ -2644,7 +2648,8 @@ mod local_token_display_tests {
             let mut entry = ProviderUiState::default();
             set_daily_token_amount(&mut entry, None);
             apply_estimate(&mut entry, provider, &Default::default(), Some("7d · 345 equiv.".into()));
-            assert_eq!(entry.today_micro, "Indisponível\n7d · 345 equiv.");
+            assert_eq!(entry.today_micro, "Indisponível");
+            assert_eq!(entry.summary[1].1, "7d · 345 equiv.");
             assert_eq!(entry.today_title, "Hoje sem cache:");
         }
     }

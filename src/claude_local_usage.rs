@@ -101,9 +101,15 @@ pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
         crate::local_usage::sample_on_schedule(first_sample, || {
             log::debug!("local token scan started for Claude");
             let day = Local::now().date_naive();
-            let summary = root
+            counter.set_sync(crate::pc_sync::enabled());
+            let mut summary = root
                 .as_ref()
                 .and_then(|root| counter.poll(root, day).ok().flatten());
+            if counter.collect_sync {
+                if let Some(sample) = &mut summary {
+                    crate::pc_sync::submit("claude", day, std::mem::take(&mut sample.rows));
+                }
+            }
             *cell().lock().expect("Claude usage snapshot poisoned") = Snapshot {
                 totals: summary.as_ref().map(|s| s.tokens),
                 models: summary.map(|s| s.models).unwrap_or_default(),
@@ -396,12 +402,14 @@ impl<'a> RequestUsage<'a> {
 
 #[derive(Default)]
 struct Counter {
+    collect_sync: bool,
     transcripts: HashMap<PathBuf, Transcript>,
     cached: [Option<CachedWindow>; 2],
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct Summary {
+    rows: Vec<(String, u64, u64)>,
     tokens: TokenUsage,
     models: Totals,
 }
@@ -422,6 +430,13 @@ impl CachedWindow {
 }
 
 impl Counter {
+    fn set_sync(&mut self, enabled: bool) {
+        if self.collect_sync != enabled {
+            self.collect_sync = enabled;
+            self.cached = [None, None];
+        }
+    }
+
     fn poll(&mut self, root: &Path, day: NaiveDate) -> io::Result<Option<Summary>> {
         let start = local_midnight(day);
         let end = day.succ_opt().and_then(local_midnight);
@@ -557,9 +572,9 @@ impl Counter {
             return None;
         }
         requests
-            .values()
-            .filter(|request| request.in_window)
-            .try_fold(Summary::default(), |mut summary, request| {
+            .iter()
+            .filter(|(_, request)| request.in_window)
+            .try_fold(Summary::default(), |mut summary, (key, request)| {
                 let mut usage = request.totals()?;
                 // Anthropic prices Haiku 5.5 by the original prompt of each
                 // request, even when only its output crosses a reset.
@@ -576,6 +591,15 @@ impl Counter {
                     request.write_1h
                 };
                 summary.tokens = summary.tokens.checked_add(usage)?;
+                if self.collect_sync && usage.gross() > 0 {
+                    let id = match key {
+                        RequestKey::Request(id) => format!("request:{id}"),
+                        RequestKey::Message(id) => format!("message:{id}"),
+                    };
+                    summary
+                        .rows
+                        .push((id, usage.without_cache(), usage.gross()));
+                }
                 let hourly = write_1h.unwrap_or_default();
                 let model = match (write_1h, request.speed) {
                     (None, _) | (_, Some("")) => "",
@@ -691,6 +715,17 @@ mod tests {
         );
         assert_eq!(totals.without_cache(), 31);
         assert_eq!(totals.gross(), 212);
+        assert!(counter.summarize(100, 200).unwrap().rows.is_empty());
+        counter.set_sync(true);
+        let mut rows = counter.summarize(100, 200).unwrap().rows;
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("message:distinct".into(), 12, 102),
+                ("request:request".into(), 19, 110),
+            ]
+        );
     }
 
     #[test]
@@ -781,8 +816,10 @@ mod tests {
                 event(midnight + 1, Some("r"), "msg", 3),
             ]),
         );
+        counter.set_sync(true);
         let before = counter.summarize(midnight - 1, midnight).unwrap();
         let after = counter.summarize(midnight, midnight + 2).unwrap();
+        assert_eq!(after.rows, vec![("request:r".into(), 7, 7)]);
         let whole = counter.summarize(midnight - 1, midnight + 2).unwrap();
         assert_eq!(before.tokens.output, 3);
         assert_eq!(
@@ -905,6 +942,12 @@ mod tests {
                 .without_cache(),
             21
         );
+        counter.set_sync(true);
+        let sample = counter.poll(&root, day).unwrap().unwrap();
+        assert_eq!(sample.rows, vec![("message:new".into(), 21, 111)]);
+        assert_eq!(counter.poll(&root, day).unwrap().unwrap(), sample);
+        counter.set_sync(false);
+        assert!(counter.poll(&root, day).unwrap().unwrap().rows.is_empty());
         assert_eq!(
             counter.poll(&root, day.succ_opt().unwrap()).unwrap(),
             Some(Summary::default())

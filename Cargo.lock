@@ -99,13 +99,14 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
 
 [[package]]
 name = "claude-code-usage-bubble"
-version = "0.6.26"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "dirs",

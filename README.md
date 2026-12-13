@@ -17,15 +17,19 @@ Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dado
 Botão direito na bolha → **Abrir configurações → Informações**:
 - Quando renova.
 - Segundo limite, quando fornecido pelo serviço.
-- Tokens da conta Codex ou estimativa do Claude Code neste PC.
+- Tokens de hoje sem leitura de cache.
 - Média bruta de 7 dias da conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
 
 As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mantém o nome e o anel.
 
-**Codex** mostra o último dia informado pela conta, com a data do serviço, e o total acumulado em todos os dispositivos. Esses números vêm de `account/usage/read` e podem chegar com atraso. Enquanto o dia atual estiver pendente, o resumo mostra “Aguardando atualização”. A soma local pode ter outra data de corte e já estar incluída na conta.
+**Codex** mostra no cartão a entrada sem cache mais a saída desde a meia-noite local. O resumo mostra separadamente o último dia bruto informado pela conta, com a data do serviço, e o total acumulado em todos os dispositivos. Esses números vêm de `account/usage/read` e podem chegar com atraso. Enquanto o dia atual estiver pendente, o resumo mostra “Aguardando atualização”. A soma local pode ter outra data de corte e já estar incluída na conta.
 
-**Claude Pro** mostra os limites compartilhados da conta e a estimativa de tokens deste PC. O indicador do plano informa percentuais e prazos. A contagem de tokens vem dos registros locais do Claude Code.
+**Claude Pro** mostra os limites compartilhados da conta e os tokens de entrada, gravação de cache e saída deste PC, excluindo a leitura de cache. O indicador do plano informa percentuais e prazos. A contagem de tokens vem dos registros locais do Claude Code.
+
+**Sincronizar PCs...** no menu de contexto é opcional. Selecione em cada PC a mesma pasta privada já sincronizada, com as mesmas contas e fuso. O widget cria arquivos diários em WidgetClaudeCodex-v1, separados por serviço e computador. Eles contêm contagens, horários e identificadores resumidos por hash, legíveis por quem tiver acesso à pasta. Nenhuma conversa ou chave é copiada. A coleta inclui os dois serviços mesmo se o cartão estiver oculto. O menu permite desligar sem apagar o histórico.
+
+A sincronização consulta a pasta a cada 30 segundos. O cartão soma os registros disponíveis de hoje sem leitura do cache e usa a maior cópia por ID de sessão do Codex ou solicitação do Claude. O resumo mostra o número de PCs e a idade da amostra mais antiga em minutos. Computadores ausentes, IDs diferentes para a mesma atividade, troca de conta e registros incompletos podem alterar a soma. Ela não é somada ao bruto oficial. Os ciclos permanecem locais.
 
 **Ver detalhes do consumo** abre em **Resumo**. Consulte **Hoje no PC** ou **Ciclos no PC** para ver o detalhamento local. Expanda **Por modelo** para consultar as entradas, as saídas e o cache de cada modelo.
 
