@@ -45,21 +45,24 @@ const UNITS: u16 = 9;
 const HEADER: u16 = 10;
 const ACCOUNTS: [(ProviderId, &str); 2] = [(ProviderId::ChatGpt, "Codex"), (ProviderId::Claude, "Claude")];
 const WIDTH: i32 = 496;
-const HEIGHT: i32 = 416;
-const HEADER_BOTTOM: i32 = 77;
-const CONTENT_TOP: i32 = 83;
-const API_TOP: i32 = 153;
-const API_SECTION_HEIGHT: i32 = 183;
-const FOOTER: i32 = 40;
+mod toggles;
+mod selects;
+const HEIGHT: i32 = 468;
+const CONTENT_TOP: i32 = 92;
+const API_TOP: i32 = 218;
+const API_SECTION_HEIGHT: i32 = 220;
+const FOOTER: i32 = 54;
 const TAB_BUTTON: WINDOW_STYLE = WINDOW_STYLE(WS_TABSTOP.0 | BS_OWNERDRAW as u32);
-const BACKGROUND: COLORREF = rgb(23, 25, 28);
-const CHROME: COLORREF = rgb(29, 31, 35);
-const SURFACE: COLORREF = rgb(38, 41, 46);
-const SELECTED: COLORREF = rgb(41, 53, 54);
-const BORDER: COLORREF = rgb(65, 70, 76);
-const TEXT: COLORREF = rgb(235, 238, 241);
-const ACCENT: COLORREF = rgb(161, 201, 193);
-const ACCENT_INK: COLORREF = rgb(23, 37, 35);
+const BACKGROUND: COLORREF = rgb(31, 34, 59);
+const CHROME: COLORREF = BACKGROUND;
+const CARD: COLORREF = rgb(44, 49, 79);
+const SURFACE: COLORREF = rgb(53, 59, 92);
+const SELECTED: COLORREF = rgb(67, 76, 114);
+const BORDER: COLORREF = rgb(77, 86, 126);
+const TEXT: COLORREF = rgb(247, 248, 255);
+const MUTED: COLORREF = rgb(195, 205, 238);
+const ACCENT: COLORREF = rgb(93, 231, 227);
+const ACCENT_INK: COLORREF = rgb(18, 36, 58);
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -310,6 +313,9 @@ fn create(
             (&dark as *const BOOL).cast(),
             std::mem::size_of_val(&dark) as u32,
         );
+        for (attr, color) in [(DWMWA_CAPTION_COLOR, CHROME), (DWMWA_BORDER_COLOR, BORDER)] {
+            let _ = DwmSetWindowAttribute(hwnd, attr, (&color as *const COLORREF).cast(), std::mem::size_of_val(&color) as u32);
+        }
         let theme = wide("DarkMode_Explorer");
         let _ = SetWindowTheme(hwnd, PCWSTR(theme.as_ptr()), PCWSTR::null());
         let api = [settings.codex_api.clone(), settings.claude_api.clone()];
@@ -358,11 +364,7 @@ fn child(
         let t = wide(text);
         let module = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
         let control = CreateWindowExW(
-            if class == "EDIT" {
-                WS_EX_CLIENTEDGE
-            } else {
-                WINDOW_EX_STYLE(0)
-            },
+            WINDOW_EX_STYLE(0),
             PCWSTR(c.as_ptr()),
             PCWSTR(t.as_ptr()),
             WS_CHILD | WS_VISIBLE | style,
@@ -422,11 +424,12 @@ fn check(h: HWND, t: &str, id: u16, x: i32, y: i32, w: i32, page: i32, on: bool)
         x,
         y,
         w,
-        23,
+        26,
         page,
         0,
         0,
     );
+    toggles::install(c);
     unsafe {
         SendMessageW(c, BM_SETCHECK, WPARAM(usize::from(on)), LPARAM(0));
     }
@@ -454,6 +457,9 @@ fn combo(h: HWND, id: u16, values: &[&str], index: usize, x: i32, y: i32, w: i32
             SendMessageW(c, CB_ADDSTRING, WPARAM(0), LPARAM(text.as_ptr() as isize));
         }
         SendMessageW(c, CB_SETCURSEL, WPARAM(index), LPARAM(0));
+        let dpi = lock().as_ref().map(|s| s.dpi).unwrap_or(96);
+        SendMessageW(c, CB_SETITEMHEIGHT, WPARAM(usize::MAX), LPARAM(scale(if page == 0 { 22 } else { 18 }, dpi) as isize));
+        selects::install(c);
     }
 }
 fn edit(h: HWND, id: u16, x: i32, y: i32, w: i32, page: i32, password: bool) {
@@ -467,12 +473,13 @@ fn edit(h: HWND, id: u16, x: i32, y: i32, w: i32, page: i32, password: bool) {
         x,
         y,
         w,
-        22,
+        24,
         page,
         0,
         0,
     );
     unsafe {
+        SendMessageW(c, 0x00D3 /* EM_SETMARGINS */, WPARAM(3), LPARAM(0x70007));
         SendMessageW(
             c,
             EM_SETLIMITTEXT,
@@ -505,60 +512,58 @@ fn build(h: HWND) {
         .map(|s| (s.settings.clone(), s.startup))
         .unwrap();
     child(
-        h, "STATIC", "Configurações", 0, WINDOW_STYLE(0), 20, 12, 300, 27, -1, 1, 2,
+        h, "STATIC", "Configurações", 0, WINDOW_STYLE(0), 58, 13, 260, 28, -1, 1, 2,
     );
     child(h, "STATIC", concat!("v", env!("CARGO_PKG_VERSION")), VERSION,
-        WINDOW_STYLE(2 /* SS_RIGHT */), 344, 18, 112, 19, -1, 1, 0);
+        WINDOW_STYLE(2 /* SS_RIGHT */), 344, 18, 116, 19, -1, 1, 0);
     for (i, title) in ["Geral", "Informações", "Contas"].into_iter().enumerate() {
         child(
             h, "BUTTON", title, NAV + i as u16, TAB_BUTTON,
-            20 + i as i32 * 104, 43, 98, 25, -1, 1, 0,
+            24 + i as i32 * 144, 51, 144, 29, -1, 1, 1,
         );
     }
 
-    label(h, "Exibição", 20, 93, 436, 0, true);
-    check(h, "Mostrar Codex", 110, 20, 119, 202, 0, s.show_codex);
-    check(h, "Mostrar Claude", 111, 241, 119, 208, 0, s.show_claude_code);
-    check(h, "Widget visível", 112, 20, 145, 202, 0, s.widget_visible);
-    check(h, "Modo compacto", 113, 241, 145, 208, 0, s.compact_mode);
-    check(
-        h, "Aparecer só sobre o ChatGPT", 114, 20, 171, 211, 0, s.only_over_chatgpt,
-    );
-    check(h, "Iniciar com o Windows", 115, 241, 171, 208, 0, startup);
-    label(h, "Tamanho", 20, 208, 136, 0, false);
+    label(h, "Exibição", 20, 99, 436, 0, true);
+    check(h, "Mostrar Codex", 110, 32, 129, 196, 0, s.show_codex);
+    check(h, "Mostrar Claude", 111, 252, 129, 196, 0, s.show_claude_code);
+    check(h, "Widget visível", 112, 32, 160, 196, 0, s.widget_visible);
+    check(h, "Modo compacto", 113, 252, 160, 196, 0, s.compact_mode);
+    check(h, "Só sobre o ChatGPT", 114, 32, 191, 196, 0, s.only_over_chatgpt);
+    check(h, "Iniciar com o Windows", 115, 252, 191, 196, 0, startup);
+    label(h, "Tamanho", 20, 239, 136, 0, false);
     combo(
         h, 160, &["Pequeno · 80", "110", "Padrão · 130", "160", "200", "Grande · 240"],
         SIZES.iter().position(|n| *n == s.bubble_size_logical).unwrap_or(2),
-        20, 226, 136, 0,
+        20, 260, 136, 0,
     );
-    label(h, "Consulta da cota", 168, 208, 136, 0, false);
+    label(h, "Consultar cota", 168, 239, 136, 0, false);
     combo(
         h, 161, &["1 minuto", "5 minutos", "15 minutos", "1 hora"],
         POLLS.iter().position(|n| *n == s.poll_interval_ms).unwrap_or(0),
-        168, 226, 136, 0,
+        168, 260, 136, 0,
     );
-    label(h, "Atualização do widget", 316, 208, 140, 0, false);
+    label(h, "Atualizar widget", 316, 239, 140, 0, false);
     combo(
         h, 162, &["Diária", "A cada hora", "Semanal", "Somente manual"],
         UPDATES.iter().position(|n| *n == s.update_check_interval_secs).unwrap_or(0),
-        316, 226, 140, 0,
+        316, 260, 144, 0,
     );
     child(
         h, "BUTTON", "Buscar atualização", UPDATE, TAB_BUTTON,
-        20, 267, 144, 26, 0, 0, 0,
+        20, 303, 160, 32, 0, 0, 0,
     );
 
     child(h, "BUTTON", sync_button(), SYNC, TAB_BUTTON,
-        174, 267, 282, 26, 0, 0, 0);
+        190, 303, 270, 32, 0, 0, 0);
     child(h, "STATIC", crate::pc_sync::settings_status(), SYNC_INFO, WINDOW_STYLE(0),
-        20, 304, 436, 21, 0, 0, 0);
+        20, 348, 440, 21, 0, 0, 0);
     unsafe { SetTimer(h, SYNC_TIMER, 2000, None); }
 
-    label(h, "No cartão e nos detalhes", 20, 93, 436, 1, true);
+    label(h, "O que mostrar no widget", 20, 99, 436, 1, true);
     for (i, title) in [
-        "Quando o limite renova",
+        "Tempo até renovar a cota",
         "Segundo limite, quando disponível",
-        "Tokens de hoje sem leitura de cache",
+        "Tokens de hoje sem cache",
         "Média bruta de 7 dias nos detalhes do Codex",
         "Resets disponíveis do Codex",
     ]
@@ -566,21 +571,22 @@ fn build(h: HWND) {
     .enumerate()
     {
         check(
-            h, title, 120 + i as u16, 20, 119 + i as i32 * 27, 436, 1,
+            h, title, 120 + i as u16, 34, 130 + i as i32 * 39, 412, 1,
             s.visible_sections & (1 << i) != 0,
         );
     }
 
+    child(h, "STATIC", "Fonte dos limites", 0, WINDOW_STYLE(0), 20, 99, 400, 18, PAGE_ACCOUNTS, 1, 1);
     for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
-        let y = 87 + index as i32 * 31;
+        let y = 131 + index as i32 * 42;
         child(
             h, "STATIC", name, 0, WINDOW_STYLE(0),
-            20, y + 5, 180, 19, PAGE_ACCOUNTS, 1, 1,
+            34, y + 5, 180, 19, PAGE_ACCOUNTS, 1, 1,
         );
-        for (choice, title, x, width) in [(OFFICIAL, "Oficial", 320, 76), (API_MODE, "API", 398, 58)] {
+        for (choice, title, x, width) in [(OFFICIAL, "Oficial", 278, 94), (API_MODE, "API", 378, 68)] {
             child(
                 h, "BUTTON", &format!("{title} — {name}"), account_id(index, choice), TAB_BUTTON,
-                x, y, width, 24, PAGE_ACCOUNTS, 1, 0,
+                x, y, width, 29, PAGE_ACCOUNTS, 1, 0,
             );
         }
     }
@@ -589,10 +595,10 @@ fn build(h: HWND) {
     }
 
     child(
-        h, "BUTTON", "Cancelar", CANCEL, TAB_BUTTON, 286, 0, 78, 27, -1, 2, 0,
+        h, "BUTTON", "Cancelar", CANCEL, TAB_BUTTON, 249, 0, 97, 32, -1, 2, 0,
     );
     child(
-        h, "BUTTON", "Salvar", SAVE, TAB_BUTTON, 374, 0, 82, 27, -1, 2, 1,
+        h, "BUTTON", "Salvar", SAVE, TAB_BUTTON, 356, 0, 104, 32, -1, 2, 1,
     );
 }
 
@@ -606,33 +612,33 @@ fn build_api_fields(h: HWND, index: usize, name: &str) {
         h, "BUTTON", "Ajuda", field(API_HELP), TAB_BUTTON,
         397, y + 2, 59, 21, page, 0, 0,
     );
-    label(h, "URL HTTPS de consumo", 20, y + 25, 436, page, false);
-    edit(h, field(URL), 20, y + 40, 436, page, false);
+    label(h, "URL HTTPS de consumo", 20, y + 30, 436, page, false);
+    edit(h, field(URL), 20, y + 49, 436, page, false);
 
-    label(h, "Autenticação", 20, y + 65, 205, page, false);
+    label(h, "Autenticação", 20, y + 77, 205, page, false);
     combo(
         h, field(HEADER), &["Bearer · Authorization", "x-api-key", "Sem autenticação"],
-        0, 20, y + 80, 205, page,
+        0, 20, y + 96, 205, page,
     );
-    label(h, "Chave da URL", 238, y + 65, 218, page, false);
-    edit(h, field(KEY), 238, y + 80, 218, page, true);
+    label(h, "Chave da URL", 238, y + 77, 218, page, false);
+    edit(h, field(KEY), 238, y + 96, 218, page, true);
 
-    label(h, "Uso (caminho JSON)", 20, y + 105, 205, page, false);
-    label(h, "Limite (caminho JSON)", 238, y + 105, 218, page, false);
-    edit(h, field(USED), 20, y + 120, 205, page, false);
-    edit(h, field(LIMIT), 238, y + 120, 218, page, false);
+    label(h, "Uso (caminho JSON)", 20, y + 124, 205, page, false);
+    label(h, "Limite (caminho JSON)", 238, y + 124, 218, page, false);
+    edit(h, field(USED), 20, y + 143, 205, page, false);
+    edit(h, field(LIMIT), 238, y + 143, 218, page, false);
 
-    label(h, "Renovação (JSON opcional)", 20, y + 145, 205, page, false);
-    label(h, "Período", 238, y + 145, 102, page, false);
-    label(h, "Unidade", 352, y + 145, 104, page, false);
-    edit(h, field(RESET), 20, y + 160, 205, page, false);
+    label(h, "Renovação (JSON opcional)", 20, y + 171, 205, page, false);
+    label(h, "Período", 238, y + 171, 102, page, false);
+    label(h, "Unidade", 352, y + 171, 104, page, false);
+    edit(h, field(RESET), 20, y + 190, 205, page, false);
     combo(
         h, field(PERIOD), &["Nenhum", "Diário", "Semanal", "30 dias"],
-        0, 238, y + 160, 102, page,
+        0, 238, y + 190, 102, page,
     );
     combo(
         h, field(UNITS), &["Tokens", "Créditos", "Requisições"],
-        0, 352, y + 160, 104, page,
+        0, 352, y + 190, 104, page,
     );
 }
 
@@ -725,8 +731,9 @@ fn resize_for_page(h: HWND) {
         (s.page, s.sources, s.dpi)
     };
     let logical_height = match page {
-        1 => 350,
-        PAGE_ACCOUNTS if sources == [Source::Subscription; 2] => 244,
+        1 => 431,
+        PAGE_ACCOUNTS if sources == [Source::Subscription; 2] => 312,
+        PAGE_ACCOUNTS => 534,
         _ => HEIGHT,
     };
     unsafe {
@@ -762,8 +769,8 @@ fn layout(h: HWND) {
         let Some(s) = guard.as_mut() else { return };
         let external = s.sources.iter().filter(|source| **source == Source::ExternalApi).count();
         let bottom = match s.page {
-            0 => 329,
-            1 => 255,
+            0 => 370,
+            1 => 335,
             _ => API_TOP + external as i32 * API_SECTION_HEIGHT,
         };
         let max = (scale(bottom + FOOTER, s.dpi) - client.bottom).max(0);
@@ -787,7 +794,7 @@ fn layout(h: HWND) {
     let horizontal = |n| scale(n, dpi) * client.right.min(nominal_width) / nominal_width;
     for c in controls {
         let y = if c.kind == 2 {
-            client.bottom - scale(35 - c.y, dpi)
+            client.bottom - scale(43 - c.y, dpi)
         } else {
             scale(logical_y(c, sources), dpi) - if c.kind == 1 { 0 } else { offset }
         };
@@ -883,33 +890,81 @@ fn save(h: HWND) {
         let _ = DestroyWindow(h);
     }
 }
+fn blend(background: COLORREF, ink: COLORREF, coverage: f32) -> COLORREF {
+    let channel = |shift:u32| {
+        let v = |c:COLORREF| ((c.0 >> shift) & 255) as f32;
+        (v(background)*(1.-coverage)+v(ink)*coverage) as u8
+    };
+    rgb(channel(0),channel(8),channel(16))
+}
+
+// The same cyan-to-violet quota ring as the card, drawn at the window DPI.
+unsafe fn draw_ring(dc: HDC, left: i32, top: i32, size: i32) {
+    let r = size as f32 / 2.;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - r;
+            let dy = y as f32 + 0.5 - r;
+            let d = dx.hypot(dy);
+            let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+            let outer = angle < 5.98 && angle > 0.08;
+            let inner = angle > 0.35 && angle < 5.4;
+            let (radius, thickness, color) = if d > 0.70 * r && outer {
+                let k = (dy / r + 1.) / 2.;
+                (0.86*r,0.112*r,rgb((68.+67.*k) as u8,(229.-121.*k) as u8,234))
+            } else if inner {
+                (0.55*r,0.065*r,MUTED)
+            } else {continue};
+            let coverage = (thickness + 0.5 - (d-radius).abs()).clamp(0.,1.);
+            if coverage > 0. {
+                let _=SetPixelV(dc,left+x,top+y,blend(BACKGROUND,color,coverage));
+            }
+        }
+    }
+}
+
+unsafe fn rounded(dc:HDC, r:RECT, radius:i32, fill:COLORREF, stroke:COLORREF) {
+    let brush=SelectObject(dc,GetStockObject(DC_BRUSH));
+    let pen=SelectObject(dc,GetStockObject(DC_PEN));
+    SetDCBrushColor(dc,fill);
+    SetDCPenColor(dc,stroke);
+    let _=RoundRect(dc,r.left,r.top,r.right,r.bottom,radius,radius);
+    SelectObject(dc,pen);
+    SelectObject(dc,brush);
+}
+
 unsafe fn dialog_background(h: HWND, dc: HDC) {
-    let dpi = lock().as_ref().map(|s| s.dpi).unwrap_or(96);
+    let (dpi,page,offset)=lock().as_ref().map(|s|(s.dpi,s.page,s.offset)).unwrap_or((96,0,0));
     let mut rect = RECT::default();
     let _ = GetClientRect(h, &mut rect);
     let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
     SetDCBrushColor(dc, BACKGROUND);
     FillRect(dc, &rect, brush);
-    let header = RECT { bottom: scale(HEADER_BOTTOM, dpi), ..rect };
-    let footer = RECT { top: rect.bottom - scale(FOOTER, dpi), ..rect };
-    SetDCBrushColor(dc, CHROME);
-    FillRect(dc, &header, brush);
-    FillRect(dc, &footer, brush);
-    SetDCBrushColor(dc, BORDER);
-    for y in [header.bottom - 1, footer.top] {
-        FillRect(dc, &RECT { top: y, bottom: y + 1, ..rect }, brush);
-    }
-    if lock().as_ref().is_some_and(|dialog| dialog.page == PAGE_ACCOUNTS) {
-        let margin = scale(20, dpi);
-        for y in [115, 147] {
-            let y = scale(y, dpi);
-            FillRect(
-                dc,
-                &RECT { left: margin, top: y, right: rect.right - margin, bottom: y + 1 },
-                brush,
-            );
+    let px=|n|scale(n,dpi);
+    let x=|n|px(n)*rect.right.min(px(WIDTH-16))/px(WIDTH-16);
+    let bounds=|l,t,r,b|RECT{left:x(l),top:px(t),right:x(r),bottom:px(b)};
+    draw_ring(dc,x(20),px(12),px(29));
+    rounded(dc,bounds(20,47,460,84),px(16),CARD,CARD);
+    let footer=rect.bottom-px(FOOTER);
+    SetDCBrushColor(dc,BORDER);
+    FillRect(dc,&RECT{left:x(20),right:x(460),top:footer,bottom:footer+1},brush);
+    let saved=SaveDC(dc);
+    let _=IntersectClipRect(dc,0,px(CONTENT_TOP),rect.right,footer);
+    let mut card=bounds(20,122,460,match page {0=>225,1=>319,_=>210});
+    let scroll=if page==PAGE_ACCOUNTS{0}else{offset};
+    card.top-=scroll;
+    card.bottom-=scroll;
+    rounded(dc,card,px(22),CARD,CARD);
+    SetDCBrushColor(dc,rgb(62,69,103));
+    if page==0 {
+        FillRect(dc,&RECT{left:x(240),right:x(240)+1,top:px(135)-scroll,bottom:px(212)-scroll},brush);
+    } else {
+        for i in 0..if page==1 {4}else{1} {
+            let y=px(if page==1 {162+i*39}else{166})-scroll;
+            FillRect(dc,&RECT{left:x(34),right:x(446),top:y,bottom:y+1},brush);
         }
     }
+    let _=RestoreDC(dc,saved);
 }
 
 unsafe fn paint_button(h: HWND, item: &DRAWITEMSTRUCT, dpi: u32) {
@@ -918,29 +973,22 @@ unsafe fn paint_button(h: HWND, item: &DRAWITEMSTRUCT, dpi: u32) {
     let active = lock().as_ref().is_some_and(|s| {
         id == NAV + s.page as u16 || account.is_some_and(|(index, source)| s.sources[index] == source)
     });
-    let focus = item.itemState.0 & ODS_FOCUS.0 != 0;
+    let focus = item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & 0x200 == 0;
     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
-    let primary = id == SAVE;
-    let (fill, ink) = match (primary, active || pressed) {
-        (true, true) => (rgb(186, 217, 211), ACCENT_INK),
-        (true, false) => (ACCENT, ACCENT_INK),
-        (false, true) => (SELECTED, ACCENT),
-        (false, false) => (SURFACE, TEXT),
-    };
-    let edge = if active || focus || primary { ACCENT } else { BORDER };
+    let tab=(NAV..=NAV+2).contains(&id);
+    let segment=tab || account.is_some();
+    let (fill, ink) = if id==SAVE {
+        (if pressed {rgb(154,244,242)}else{ACCENT},ACCENT_INK)
+    } else if active || pressed { (SELECTED, if tab {TEXT}else{ACCENT}) }
+    else if tab { (CARD,MUTED) }
+    else if id==CANCEL { (BACKGROUND,MUTED) }
+    else { (SURFACE,if id==SYNC && !crate::pc_sync::enabled(){ACCENT}else{TEXT}) };
+    let edge=if focus {ACCENT} else if id==CANCEL {BORDER} else {fill};
     let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-    let chrome = id == SAVE || id == CANCEL || (NAV..=NAV + 2).contains(&id);
-    SetDCBrushColor(item.hDC, if chrome { CHROME } else { BACKGROUND });
+    SetDCBrushColor(item.hDC, if segment { CARD } else { BACKGROUND });
     FillRect(item.hDC, &item.rcItem, brush);
-    let old_brush = SelectObject(item.hDC, GetStockObject(DC_BRUSH));
-    let old_pen = SelectObject(item.hDC, GetStockObject(DC_PEN));
-    SetDCBrushColor(item.hDC, fill);
-    SetDCPenColor(item.hDC, edge);
-    let r = item.rcItem;
-    let radius = scale(6, dpi);
-    let _ = RoundRect(item.hDC, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(item.hDC, old_pen);
-    SelectObject(item.hDC, old_brush);
+    let r=item.rcItem;
+    rounded(item.hDC,r,scale(14,dpi),fill,edge);
     let title = match account {
         Some((_, Source::Subscription)) => "Oficial".to_owned(),
         Some((_, Source::ExternalApi)) => "API".to_owned(),
@@ -956,15 +1004,7 @@ unsafe fn paint_button(h: HWND, item: &DRAWITEMSTRUCT, dpi: u32) {
         &mut bounds,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    if focus {
-        let bounds = RECT {
-            left: r.left + 3,
-            top: r.top + 3,
-            right: r.right - 3,
-            bottom: r.bottom - 3,
-        };
-        let _ = DrawFocusRect(item.hDC, &bounds);
-    }
+
 }
 
 unsafe fn paint_combo(item: &DRAWITEMSTRUCT, dpi: u32) {
@@ -1019,7 +1059,7 @@ unsafe fn apply_dpi(h: HWND, dpi: u32, bounds: &RECT) {
         if c.kind == 3 {
             let height = LPARAM(scale(19, dpi) as isize);
             SendMessageW(c.hwnd, CB_SETITEMHEIGHT, WPARAM(0), height);
-            SendMessageW(c.hwnd, CB_SETITEMHEIGHT, WPARAM(usize::MAX), height);
+            SendMessageW(c.hwnd, CB_SETITEMHEIGHT, WPARAM(usize::MAX), LPARAM(scale(if c.page == 0 { 22 } else { 18 }, dpi) as isize));
         }
     }
     for font in previous {
@@ -1165,18 +1205,19 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
             let dc = HDC(w.0 as *mut _);
             let control = HWND(l.0 as *mut _);
             let surface = matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
-            let fill = if surface {
-                SURFACE
-            } else {
-                let header = lock().as_ref().is_some_and(|s| {
-                    s.controls.iter().any(|c| c.hwnd == control && c.page < 0 && c.kind == 1)
-                });
-                if header { CHROME } else { BACKGROUND }
+            let (fill, ink) = if surface { (SURFACE, TEXT) } else {
+                let guard=lock();
+                let c=guard.as_ref().and_then(|s|s.controls.iter().find(|c| c.hwnd==control));
+                let id=GetDlgCtrlID(control) as u16;
+                if c.is_some_and(|c| c.page==PAGE_ACCOUNTS && c.y>=122) { (CARD,TEXT) }
+                else if id==SYNC_INFO && crate::pc_sync::enabled(){ (BACKGROUND,ACCENT) }
+                else if c.is_some_and(|c|c.font_index>0) { (BACKGROUND,TEXT) }
+                else { (BACKGROUND,MUTED) }
             };
-            SetBkMode(dc, if surface { OPAQUE } else { TRANSPARENT });
+            SetBkMode(dc, OPAQUE);
             SetBkColor(dc, fill);
             SetDCBrushColor(dc, fill);
-            SetTextColor(dc, TEXT);
+            SetTextColor(dc, ink);
             LRESULT(GetStockObject(DC_BRUSH).0 as isize)
         }
         WM_CLOSE => {
@@ -1217,6 +1258,38 @@ mod tests {
         assert!(control_shown(h, SYNC));
         command(h, CANCEL);
     }
+    #[test]
+    fn switches_and_dropdowns_keep_native_input() {
+        let _serial = TEST_DIALOG.lock().unwrap();
+        let h = create(Settings::default(), false, apply, action).unwrap();
+        let initial = checked(h, 113);
+        unsafe {
+            let button = get(h,113);
+            SendMessageW(button, BM_CLICK, WPARAM(0), LPARAM(0));
+            assert_ne!(checked(h,113), initial);
+            SendMessageW(button, WM_KEYDOWN, WPARAM(32), LPARAM(0));
+            SendMessageW(button, WM_KEYUP, WPARAM(32), LPARAM(0));
+            assert_eq!(checked(h,113), initial);
+            select(h,160,0);
+            SendMessageW(get(h,160), WM_KEYDOWN, WPARAM(40), LPARAM(0));
+            assert_eq!(selected(h,160), 1);
+            for dpi in [96,120,144] {
+                let size = RECT {left:0,top:0,right:scale(WIDTH,dpi),bottom:scale(HEIGHT,dpi)};
+                apply_dpi(h,dpi,&size);
+                layout(h);
+                for id in [110,115,160,161,162,UPDATE,SYNC,SYNC_INFO,SAVE,CANCEL] {
+                    assert!(control_shown(h,id), "control {id} at {dpi} DPI");
+                }
+                let mut bottom = RECT::default();
+                let mut footer = RECT::default();
+                GetWindowRect(get(h,SYNC_INFO),&mut bottom).unwrap();
+                GetWindowRect(get(h,SAVE),&mut footer).unwrap();
+                assert!(bottom.bottom <= footer.top);
+            }
+        }
+        command(h,CANCEL);
+    }
+
     #[test]
     fn native_drafts_save_and_cancel_are_distinct() {
         let _serial = TEST_DIALOG.lock().unwrap();
