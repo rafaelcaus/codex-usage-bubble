@@ -39,6 +39,18 @@ pub struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
+    /// Account aggregates are refreshed asynchronously. Never substitute a
+    /// device total for a missing account reading or replay a stale balance.
+    pub fn account_totals(&self) -> (Option<(chrono::NaiveDate, u64)>, Option<u64>) {
+        if !self.fetched_at.is_some_and(|at| at.elapsed() <= MAX_SAMPLE_AGE) {
+            return (None, None);
+        }
+        let daily = self.daily_reading_at(Instant::now());
+        let lifetime = self.lifetime_tokens.and_then(|n| u64::try_from(n).ok())
+            .filter(|&n| n > 0 || daily.is_some_and(|(_, count)| count == 0));
+        (daily, lifetime)
+    }
+
     /// Exactly the seven completed calendar dates before today. Missing is
     /// unknown, never an implicit zero, and today's partial total is excluded.
     pub fn average_previous_week(&self, today: chrono::NaiveDate) -> Option<u64> {
@@ -59,24 +71,17 @@ impl UsageSnapshot {
     }
     /// A successful read is not proof that the daily aggregate is live.
     /// Keep the service's date attached to its count, including yesterday.
-    pub fn daily_reading(&self) -> Option<(i64, String, String)> {
-        self.daily_reading_at(Instant::now())
-    }
-
-    fn daily_reading_at(&self, now: Instant) -> Option<(i64, String, String)> {
+    fn daily_reading_at(&self, now: Instant) -> Option<(chrono::NaiveDate, u64)> {
         if now.saturating_duration_since(self.fetched_at?) > MAX_SAMPLE_AGE {
             return None;
         }
         let date =
             chrono::NaiveDate::parse_from_str(self.bucket_date.as_deref()?, "%Y-%m-%d").ok()?;
-        Some((
-            self.daily_tokens?,
-            format!("Consumo {}:", date.format("%d/%m")),
-            format!(
-                "Tokens em {} (registro diario da conta)",
-                date.format("%d/%m/%Y")
-            ),
-        ))
+        let count = self.daily_tokens?;
+        if self.daily_buckets.iter().any(|&(d, n)| d == date && n != count) {
+            return None;
+        }
+        Some((date, u64::try_from(count).ok()?))
     }
 }
 
@@ -91,11 +96,11 @@ pub fn latest() -> UsageSnapshot {
 }
 
 /// Fire-and-forget worker. Safe to call once at startup.
-pub fn start() {
-    std::thread::spawn(worker);
+pub fn start(on_sample: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || worker(on_sample));
 }
 
-fn worker() {
+fn worker(on_sample: impl Fn()) {
     let client = Client::new();
     loop {
         if crate::external_usage::is_external(crate::usage::ProviderId::ChatGpt) {
@@ -115,6 +120,7 @@ fn worker() {
                 client.reset();
             }
         }
+        on_sample();
         // Independent of the daily aggregate: a usage-summary failure must
         // not hide a successful read of available reset credits.
         match client.request("account/rateLimits/read", None) {
@@ -142,7 +148,7 @@ fn as_i64(v: &serde_json::Value) -> Option<i64> {
 }
 
 /// Pick the newest daily bucket (by startDate string, YYYY-MM-DD sorts).
-fn parse_usage(v: &serde_json::Value) -> UsageSnapshot {
+pub(crate) fn parse_usage(v: &serde_json::Value) -> UsageSnapshot {
     let lifetime_tokens = v
         .pointer("/summary/lifetimeTokens")
         .and_then(as_i64)
@@ -193,7 +199,15 @@ fn codex_candidates() -> Vec<PathBuf> {
             }
         }
     }
-    // Prefer npm's native executable: logon sessions may not resolve node or
+    // Desktop's stable launcher is available even before Explorer picks up
+    // a newly installed PATH at Windows sign-in.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let desktop = PathBuf::from(local).join("Programs/OpenAI/Codex/bin/codex.exe");
+        if desktop.is_file() {
+            out.push(desktop);
+        }
+    }
+    // Also try npm's native executable: logon sessions may not resolve node or
     // .cmd shims. No credentials or machine-specific paths are distributed.
     if let Some(home) = dirs::home_dir() {
         let native = home.join("AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
@@ -405,6 +419,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_does_not_invent_zero_or_reuse_expired_snapshots() {
+        let empty = parse_usage(&serde_json::json!({"summary":{"lifetimeTokens":0}}));
+        assert_eq!(empty.account_totals(), (None, None));
+        let mut full = parse_usage(&serde_json::json!({
+            "summary":{"lifetimeTokens":45678000000u64},
+            "dailyUsageBuckets":[{"startDate":"2026-12-12","tokens":1234567890}]
+        }));
+        assert_eq!(full.account_totals().1, Some(45678000000));
+        full.fetched_at = Some(Instant::now() - MAX_SAMPLE_AGE - Duration::from_secs(1));
+        assert_eq!(full.account_totals(), (None, None));
+    }
+
+    #[test]
     fn picks_newest_bucket() {
         let v: serde_json::Value = serde_json::json!({
             "lifetimeTokens": 999,
@@ -438,11 +465,9 @@ mod tests {
                 {"startDate": "2026-10-31", "tokens": 1234567}
             ]
         }));
-        let (tokens, title, detail) = s.daily_reading().unwrap();
+        let (date, tokens) = s.account_totals().0.unwrap();
         assert_eq!(tokens, 1234567);
-        assert_eq!(title, "Consumo 31/10:");
-        assert!(detail.contains("31/10/2026"));
-        assert!(!detail.contains("hoje"));
+        assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap());
         assert_eq!(s.lifetime_tokens, Some(9999999));
     }
 
@@ -462,7 +487,7 @@ mod tests {
         assert!(parse_usage(&serde_json::json!({
             "dailyUsageBuckets": [{"startDate": "2026-11-01", "tokens": null}]
         }))
-        .daily_reading()
+        .account_totals().0
         .is_none());
     }
 
@@ -474,9 +499,9 @@ mod tests {
                 {"startDate": "2026-10-31", "tokens": 1234567}
             ]
         }));
-        let (tokens, title, _) = s.daily_reading().unwrap();
+        let (date, tokens) = s.account_totals().0.unwrap();
         assert_eq!(tokens, 0);
-        assert_eq!(title, "Consumo 01/11:");
+        assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
     }
 
     #[test]
@@ -489,7 +514,7 @@ mod tests {
         assert!(s
             .daily_reading_at(at + MAX_SAMPLE_AGE + Duration::from_secs(1))
             .is_none());
-        assert!(UsageSnapshot::default().daily_reading().is_none());
+        assert!(UsageSnapshot::default().account_totals().0.is_none());
     }
 
     #[test]

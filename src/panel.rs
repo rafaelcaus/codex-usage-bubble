@@ -1,7 +1,6 @@
 // Expanded panel shown when a bubble is left-clicked.
 //
-// Plain opaque top-most popup with two horizontal usage bars (session/5h and
-// weekly/7d) plus countdown text. Closes on focus loss.
+// Account summary and local detail tabs. The quota header stays visible while scrolling.
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -15,7 +14,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+    VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -26,20 +26,29 @@ use crate::usage::ProviderId;
 
 const CLASS_NAME: &str = "ClaudeCodeUsageBubblePanel";
 const PANEL_W_LOGICAL: i32 = 422;
-const PANEL_H_LOGICAL: i32 = 264;
-const CODEX_PANEL_H_LOGICAL: i32 = 356;
-const CLAUDE_PANEL_H_LOGICAL: i32 = 294;
-const PADDING_LOGICAL: i32 = 14;
-const HEADER_GAP_LOGICAL: i32 = 24;
+const PADDING_LOGICAL: i32 = 16;
+const HEADER_GAP_LOGICAL: i32 = 32;
 const QUOTA_STEP_LOGICAL: i32 = 30;
-const DETAILS_GAP_LOGICAL: i32 = 4;
-const DETAIL_STEP_LOGICAL: i32 = 22;
-const DETAIL_HEIGHT_LOGICAL: i32 = 18;
-const LABEL_W_LOGICAL: i32 = 28;
-const RIGHT_TEXT_W_LOGICAL: i32 = 200;
-const BAR_HEIGHT_LOGICAL: i32 = 14;
+const TAB_HEIGHT: i32 = 34;
+const DETAIL_STEP_LOGICAL: i32 = 23;
+const SUMMARY_STEP_LOGICAL: i32 = 35;
+const TAB_LABELS: [&str; 3] = ["Resumo", "Hoje no PC", "Ciclos no PC"];
+pub const MODEL_START: &str = "Por modelo";
+pub const MODEL_END: &str = "Fim dos modelos";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Tab {
+    #[default]
+    Summary,
+    Day,
+    Cycles,
+}
+
+const TABS: [Tab; 3] = [Tab::Summary, Tab::Day, Tab::Cycles];
+
+#[derive(Clone)]
 pub struct PanelData {
+    pub summary: Vec<(String, String)>,
     pub windows: crate::usage::UsageWindows,
     pub model: ProviderId,
     pub reset_text: String,
@@ -49,8 +58,8 @@ pub struct PanelData {
     pub pace_text: String,
     pub tokens_today_text: String,
     pub cycle_lines: Vec<String>,
-    pub credits_count_text:String,
-    pub credits_expiry_text:String,
+    pub credits_count_text: String,
+    pub credits_expiry_text: String,
     pub is_dark: bool,
     pub strings: LocaleStrings,
 }
@@ -59,6 +68,8 @@ struct PanelState {
     hwnd: HWND,
     anchor: RECT,
     data: PanelData,
+    tab: Tab,
+    expanded: [bool; 3],
 }
 
 // HWND wraps `*mut c_void` which is `!Send`, but the panel state is only ever
@@ -144,7 +155,13 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
 
     {
         let mut guard = lock_state();
-        *guard = Some(PanelState { hwnd, anchor: anchor_rect, data });
+        *guard = Some(PanelState {
+            hwnd,
+            anchor: anchor_rect,
+            data,
+            tab: Tab::Summary,
+            expanded: [false; 3],
+        });
     }
 
     unsafe {
@@ -165,16 +182,10 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
 }
 
 fn panel_height(data: &PanelData, dpi: u32) -> i32 {
-    let base = match data.model {
-        ProviderId::ChatGpt => CODEX_PANEL_H_LOGICAL,
-        ProviderId::Claude => CLAUDE_PANEL_H_LOGICAL,
-        ProviderId::OpenCodeGo => PANEL_H_LOGICAL,
-    };
-    let line_count = detail_lines(data).count().max(1) as i32;
-    let detail_bottom = details_top(data.windows.displayed().len(), dpi)
-        + (line_count - 1) * scale_to_dpi(DETAIL_STEP_LOGICAL, dpi)
-        + scale_to_dpi(DETAIL_HEIGHT_LOGICAL, dpi);
-    scale_to_dpi(base, dpi).max(detail_bottom + scale_to_dpi(PADDING_LOGICAL, dpi))
+    // Keep the tab strip in place when switching pages.
+    details_top(data.windows.displayed().len(), dpi)
+        + data.summary.len().clamp(4, 6) as i32 * scale_to_dpi(SUMMARY_STEP_LOGICAL, dpi)
+        + scale_to_dpi(PADDING_LOGICAL, dpi)
 }
 
 fn visible_height(data: &PanelData, dpi: u32, bounds: RECT) -> i32 {
@@ -182,12 +193,22 @@ fn visible_height(data: &PanelData, dpi: u32, bounds: RECT) -> i32 {
     panel_height(data, dpi).min(available * 4 / 5)
 }
 
-fn visible_rows(data: &PanelData, dpi: u32, height: i32) -> usize {
-    let space = height - details_top(data.windows.displayed().len(), dpi)
+fn row_height(tab: Tab, dpi: u32) -> i32 {
+    scale_to_dpi(
+        if tab == Tab::Summary {
+            SUMMARY_STEP_LOGICAL
+        } else {
+            DETAIL_STEP_LOGICAL
+        },
+        dpi,
+    )
+}
+
+fn visible_rows(data: &PanelData, tab: Tab, dpi: u32, height: i32) -> usize {
+    let space = height
+        - details_top(data.windows.displayed().len(), dpi)
         - scale_to_dpi(PADDING_LOGICAL, dpi);
-    let step = scale_to_dpi(DETAIL_STEP_LOGICAL, dpi);
-    let row = scale_to_dpi(DETAIL_HEIGHT_LOGICAL, dpi);
-    (1 + (space - row).max(0) / step) as usize
+    (space / row_height(tab, dpi)).max(1) as usize
 }
 
 fn scrollbar(hwnd: HWND) -> SCROLLINFO {
@@ -212,8 +233,11 @@ fn sync_scrollbar(hwnd: HWND, reset: bool) {
     {
         let guard = lock_state();
         let Some(panel) = guard.as_ref() else { return };
-        info.nPage = visible_rows(&panel.data, dpi, rect.bottom) as u32;
-        info.nMax = detail_lines(&panel.data).count().max(1) as i32 - 1;
+        info.nPage = visible_rows(&panel.data, panel.tab, dpi, rect.bottom) as u32;
+        info.nMax = rows(&panel.data, panel.tab, panel.expanded[panel.tab as usize])
+            .len()
+            .max(1) as i32
+            - 1;
     }
     info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
     if reset {
@@ -243,27 +267,154 @@ fn scroll(hwnd: HWND, action: SCROLLBAR_COMMAND, rows: i32) {
     }
 }
 
-fn details_top(quota_count: usize, dpi: u32) -> i32 {
-    scale_to_dpi(PADDING_LOGICAL, dpi)
-        + scale_to_dpi(HEADER_GAP_LOGICAL, dpi)
+fn tab_top(quota_count: usize, dpi: u32) -> i32 {
+    scale_to_dpi(PADDING_LOGICAL + HEADER_GAP_LOGICAL, dpi)
         + quota_count.max(1) as i32 * scale_to_dpi(QUOTA_STEP_LOGICAL, dpi)
-        + scale_to_dpi(DETAILS_GAP_LOGICAL, dpi)
 }
 
-fn detail_lines(data: &PanelData) -> impl Iterator<Item = &str> {
-    std::iter::once(&data.tokens_today_text)
-        .chain(&data.token_breakdown)
-        .chain(&data.cycle_lines)
-        .chain([
-            &data.reset_text,
-            &data.budget_text,
-            &data.pace_text,
-            &data.tokens_text,
-            &data.credits_count_text,
-            &data.credits_expiry_text,
-        ])
-        .map(String::as_str)
-        .filter(|line| !line.is_empty())
+fn details_top(quota_count: usize, dpi: u32) -> i32 {
+    tab_top(quota_count, dpi) + scale_to_dpi(TAB_HEIGHT + 9, dpi)
+}
+
+fn rows(data: &PanelData, tab: Tab, expanded: bool) -> Vec<(&str, &str)> {
+    let mut rows: Vec<_> = match tab {
+        Tab::Summary => data
+            .summary
+            .iter()
+            .map(|(label, value)| (label.as_str(), value.as_str()))
+            .collect(),
+        Tab::Day => std::iter::once(&data.tokens_today_text)
+            .chain(&data.token_breakdown)
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once(": ").unwrap_or((line, "")))
+            .collect(),
+        Tab::Cycles => data
+            .cycle_lines
+            .iter()
+            .chain([
+                &data.reset_text,
+                &data.budget_text,
+                &data.pace_text,
+                &data.tokens_text,
+                &data.credits_count_text,
+                &data.credits_expiry_text,
+            ])
+            .filter(|line| !line.is_empty())
+            .map(|line| (line.as_str(), ""))
+            .collect(),
+    };
+    if tab != Tab::Summary {
+        let mut in_block = false;
+        rows.retain(|&(label, _)| match label {
+            MODEL_START => {
+                in_block = true;
+                true
+            }
+            MODEL_END => {
+                in_block = false;
+                false
+            }
+            _ => !in_block || expanded,
+        });
+    }
+    if rows.is_empty() {
+        rows.push((
+            match tab {
+                Tab::Summary => "Aguardando dados de consumo",
+                Tab::Day => "Sem registros de hoje neste PC",
+                Tab::Cycles => "Aguardando dados do ciclo",
+            },
+            "",
+        ));
+    }
+    rows
+}
+
+fn select_tab(hwnd: HWND, tab: Tab) {
+    {
+        let mut guard = lock_state();
+        let Some(panel) = guard.as_mut() else { return };
+        if panel.tab == tab {
+            return;
+        }
+        panel.tab = tab;
+    }
+    sync_scrollbar(hwnd, true);
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn toggle_models(hwnd: HWND, clicked_row: Option<usize>) {
+    let mut scroll = scrollbar(hwnd);
+    {
+        let mut guard = lock_state();
+        let Some(panel) = guard.as_mut() else { return };
+        let tab = panel.tab;
+        if tab == Tab::Summary {
+            return;
+        }
+        let expanded = &mut panel.expanded[tab as usize];
+        let current = rows(&panel.data, tab, *expanded);
+        let Some(index) =
+            clicked_row.or_else(|| current.iter().position(|row| row.0 == MODEL_START))
+        else {
+            return;
+        };
+        if current.get(index).is_none_or(|row| row.0 != MODEL_START) {
+            return;
+        }
+        let block = current[..index]
+            .iter()
+            .filter(|row| row.0 == MODEL_START)
+            .count();
+        *expanded = !*expanded;
+        let updated = rows(&panel.data, tab, *expanded);
+        if let Some((next, _)) = updated
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.0 == MODEL_START)
+            .nth(block)
+        {
+            scroll.nPos = if *expanded {
+                next as i32
+            } else {
+                (scroll.nPos + next as i32 - index as i32).max(0)
+            };
+        }
+    }
+    sync_scrollbar(hwnd, false);
+    scroll.fMask = SIF_POS;
+    unsafe {
+        SetScrollInfo(hwnd, SB_VERT, &scroll, true);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+fn click_panel(hwnd: HWND, x: i32, y: i32) {
+    let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    let count = lock_state()
+        .as_ref()
+        .map_or(0, |p| p.data.windows.displayed().len());
+    let top = tab_top(count, dpi);
+    let pad = scale_to_dpi(PADDING_LOGICAL, dpi);
+    if (top..top + scale_to_dpi(TAB_HEIGHT, dpi)).contains(&y)
+        && (pad..rect.right - pad).contains(&x)
+    {
+        let index = (x - pad) * TABS.len() as i32 / (rect.right - 2 * pad);
+        select_tab(hwnd, TABS[index as usize]);
+    } else if (pad..rect.right - pad).contains(&x) {
+        let top = details_top(count, dpi);
+        let row = row_height(Tab::Day, dpi);
+        if (top..rect.bottom - pad).contains(&y) {
+            let first = scrollbar(hwnd).nPos.max(0) as usize;
+            toggle_models(hwnd, Some(first + ((y - top) / row) as usize));
+        }
+    }
 }
 
 fn create_panel_window(x: i32, y: i32, w: i32, h: i32) -> Option<HWND> {
@@ -353,7 +504,13 @@ pub fn refresh_data(data: PanelData) {
             let width = rect.right - rect.left;
             let (x, y) = place_near(anchor, width, height);
             let _ = SetWindowPos(
-                hwnd, HWND::default(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE,
+                hwnd,
+                HWND::default(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
         sync_scrollbar(hwnd, false);
@@ -378,6 +535,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONDOWN => {
+            click_panel(hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = (wparam.0 >> 16) as i16 as i32;
             let rows = (delta.abs() * 3 / WHEEL_DELTA as i32).max(1);
@@ -390,7 +551,17 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_LEFT | VK_RIGHT | VK_TAB => {
+                    let current = lock_state().as_ref().map_or(0, |p| p.tab as usize);
+                    let step = if wparam.0 == VK_LEFT.0 as usize {
+                        TABS.len() - 1
+                    } else {
+                        1
+                    };
+                    select_tab(hwnd, TABS[(current + step) % TABS.len()]);
+                }
                 VK_UP => scroll(hwnd, SB_LINEUP, 1),
+                VK_RETURN => toggle_models(hwnd, None),
                 VK_DOWN => scroll(hwnd, SB_LINEDOWN, 1),
                 VK_PRIOR => scroll(hwnd, SB_PAGEUP, 1),
                 VK_NEXT => scroll(hwnd, SB_PAGEDOWN, 1),
@@ -416,252 +587,341 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn paint(hwnd: HWND, hdc: HDC) {
-    let Some(data) = clone_data() else {
-        return;
+    let (data, tab, expanded) = {
+        let guard = lock_state();
+        let Some(panel) = guard.as_ref() else { return };
+        (
+            panel.data.clone(),
+            panel.tab,
+            panel.expanded[panel.tab as usize],
+        )
     };
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
     }
     let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-    let scaled = |v: i32| scale_to_dpi(v, dpi);
-
-    let bg = if data.is_dark {
-        Color::from_hex("#1F1F1F")
-    } else {
-        Color::from_hex("#FAFAFA")
+    let scaled = |v| scale_to_dpi(v, dpi);
+    let pad = scaled(PADDING_LOGICAL);
+    let width = rc.right - 2 * pad;
+    let palette = |dark, light| Color::from_hex(if data.is_dark { dark } else { light });
+    let bg = palette("#151723", "#FAFBFE");
+    let fg = palette("#F1F3FC", "#191B32");
+    let muted = palette("#AFB6CD", "#505871");
+    let surface = palette("#23273A", "#E8ECF6");
+    let rule = palette("#2F344A", "#DFE4F0");
+    let accent = match data.model {
+        ProviderId::Claude => palette("#FFB087", "#AD421B"),
+        _ => palette("#63DCD9", "#016B72"),
     };
-    let text_color = if data.is_dark {
-        Color::from_hex("#EAEAEA")
-    } else {
-        Color::from_hex("#1F1F1F")
+    let selected = palette("#393F5A", "#FFFFFF");
+    fill(hdc, rc, bg, 0);
+    let header = match data.model {
+        ProviderId::Claude => &data.strings.claude_label,
+        ProviderId::ChatGpt => &data.strings.chatgpt_label,
+        ProviderId::OpenCodeGo => &data.strings.opencode_go_label,
     };
-    let track = if data.is_dark {
-        Color::from_hex("#3A3A3A")
-    } else {
-        Color::from_hex("#D6D6D6")
-    };
-
-    unsafe {
-        let bg_brush = CreateSolidBrush(COLORREF(bg.into_colorref()));
-        FillRect(hdc, &rc, bg_brush);
-        let _ = DeleteObject(bg_brush);
-
-        let stripe_color = crate::usage_color::accent_color_for(data.model, data.is_dark);
-        let stripe_w = scaled(4);
-        let stripe_rect = RECT {
-            left: 0,
-            top: 0,
-            right: stripe_w,
-            bottom: rc.bottom,
-        };
-        let stripe_brush = CreateSolidBrush(COLORREF(stripe_color.into_colorref()));
-        FillRect(hdc, &stripe_rect, stripe_brush);
-        let _ = DeleteObject(stripe_brush);
-
-        // Header row: model label
-        let header = match data.model {
-            ProviderId::Claude => data.strings.claude_label.clone(),
-            ProviderId::ChatGpt => data.strings.chatgpt_label.clone(),
-            ProviderId::OpenCodeGo => data.strings.opencode_go_label.clone(),
-        };
+    let text = |value: &str, x, y, w, h, size, bold, color, align| {
         draw_text(
             hdc,
-            &header,
-            text_color,
-            scaled(PADDING_LOGICAL),
-            scaled(PADDING_LOGICAL),
-            rc.right - 2 * scaled(PADDING_LOGICAL),
-            scaled(18),
-            true,
-            dpi,
+            value,
+            rect(x, y, w, h),
+            scaled(size),
+            bold,
+            color,
+            align,
+        )
+    };
+    text(
+        header,
+        pad,
+        scaled(10),
+        width / 2,
+        scaled(29),
+        18,
+        true,
+        fg,
+        DT_LEFT,
+    );
+    text(
+        "Cota da conta",
+        pad + width / 2,
+        scaled(10),
+        width / 2,
+        scaled(29),
+        12,
+        true,
+        muted,
+        DT_RIGHT,
+    );
+
+    let windows = data.windows.displayed();
+    let mut y = scaled(PADDING_LOGICAL + HEADER_GAP_LOGICAL);
+    let h = scaled(22);
+    if windows.is_empty() {
+        text(
+            "Cota indisponível",
+            pad,
+            y,
+            width,
+            h,
+            13,
+            false,
+            muted,
+            DT_LEFT,
         );
-
-        let bar_x = scaled(PADDING_LOGICAL) + scaled(LABEL_W_LOGICAL) + scaled(4);
-        let bar_w =
-            rc.right - bar_x - scaled(PADDING_LOGICAL) - scaled(RIGHT_TEXT_W_LOGICAL) - scaled(4);
-        let row1_y = scaled(PADDING_LOGICAL) + scaled(HEADER_GAP_LOGICAL);
-
-        let windows=data.windows.displayed();
-        let mut next_y=row1_y;
-        for window in &windows {
-            let label=window.label();
-            let text=crate::i18n::format_window_remaining(window,&data.strings);
-            let accent=crate::usage_color::bar_fill_color(data.model,data.is_dark,window.utilization);
-            draw_row(hdc,&label,scaled(PADDING_LOGICAL),next_y,bar_x,bar_w,
-                scaled(BAR_HEIGHT_LOGICAL),window.utilization,&text,text_color,track,accent,dpi);
-            next_y+=scaled(QUOTA_STEP_LOGICAL);
-        }
-        if windows.is_empty() {
-            draw_text(hdc,"Cota indisponível",text_color,scaled(PADDING_LOGICAL),next_y,
-                rc.right-scaled(2*PADDING_LOGICAL),scaled(18),false,dpi);
-        }
-        let text_w = rc.right - 2 * scaled(PADDING_LOGICAL);
-        let mut line_y = details_top(windows.len(), dpi);
-        let line_step = scaled(DETAIL_STEP_LOGICAL);
-        let first = scrollbar(hwnd).nPos.max(0) as usize;
-        let rows = visible_rows(&data, dpi, rc.bottom);
-        for line in detail_lines(&data).skip(first).take(rows) {
-            draw_text(
+    }
+    for window in &windows {
+        let used = window.utilization.clamp(0., 100.);
+        let remaining = 100. - used;
+        let reset = crate::i18n::format_countdown(window.resets_at, &data.strings);
+        let reset_w = if reset.is_empty() { 0 } else { scaled(94) };
+        let right_w = scaled(107);
+        let label_w = scaled(38);
+        let left = pad + label_w;
+        let track_w = width - label_w - right_w - reset_w;
+        let bar_height = scaled(7);
+        let bar_y = y + (h - bar_height) / 2;
+        text(&window.label(), pad, y, label_w, h, 13, true, fg, DT_LEFT);
+        fill(
+            hdc,
+            rect(left, bar_y, track_w, bar_height),
+            rule,
+            bar_height,
+        );
+        let filled = (track_w as f64 * remaining / 100.).round() as i32;
+        if filled > 0 {
+            fill(
                 hdc,
-                line,
-                text_color,
-                scaled(PADDING_LOGICAL),
-                line_y,
-                text_w,
-                scaled(DETAIL_HEIGHT_LOGICAL),
-                false,
-                dpi,
+                rect(left, bar_y, filled, bar_height),
+                accent,
+                bar_height.min(filled),
             );
-            line_y += line_step;
         }
+        text(
+            &format!("{remaining:.0}% restantes"),
+            left + track_w,
+            y,
+            right_w,
+            h,
+            13,
+            true,
+            accent,
+            DT_RIGHT,
+        );
+        if !reset.is_empty() {
+            text(
+                &format!("renova em {reset}"),
+                left + track_w + right_w,
+                y,
+                reset_w,
+                h,
+                12,
+                false,
+                muted,
+                DT_RIGHT,
+            );
+        }
+        y += scaled(QUOTA_STEP_LOGICAL);
     }
-}
+    let top = tab_top(windows.len(), dpi);
+    let tab_h = scaled(TAB_HEIGHT);
+    fill(hdc, rect(pad, top, width, tab_h), surface, scaled(14));
+    for (index, label) in TAB_LABELS.iter().enumerate() {
+        let x = pad + width * index as i32 / TABS.len() as i32;
+        let w = width / TABS.len() as i32;
+        let active = TABS[index] == tab;
+        if active {
+            let gap = scaled(3);
+            fill(
+                hdc,
+                rect(x + gap, top + gap, w - 2 * gap, tab_h - 2 * gap),
+                selected,
+                scaled(10),
+            );
+        }
+        text(
+            label,
+            x,
+            top,
+            w,
+            tab_h,
+            13,
+            active,
+            if active { fg } else { muted },
+            DT_CENTER,
+        );
+    }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_row(
-    hdc: HDC,
-    label: &str,
-    label_x: i32,
-    row_y: i32,
-    bar_x: i32,
-    bar_w: i32,
-    bar_h: i32,
-    pct: f64,
-    right_text: &str,
-    text_color: Color,
-    track: Color,
-    accent: Color,
-    dpi: u32,
-) {
-    let scaled = |v: i32| scale_to_dpi(v, dpi);
-    let label_w = scaled(LABEL_W_LOGICAL);
-    draw_text(
-        hdc,
-        label,
-        text_color,
-        label_x,
-        row_y - scaled(2),
-        label_w,
-        bar_h + scaled(4),
-        false,
-        dpi,
-    );
-
-    unsafe {
-        let track_brush = CreateSolidBrush(COLORREF(track.into_colorref()));
-        let bar_rect = RECT {
-            left: bar_x,
-            top: row_y,
-            right: bar_x + bar_w,
-            bottom: row_y + bar_h,
-        };
-        FillRect(hdc, &bar_rect, track_brush);
-        let _ = DeleteObject(track_brush);
-
-        let fill_w = ((pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64).round() as i32;
-        if fill_w > 0 {
-            let accent_brush = CreateSolidBrush(COLORREF(accent.into_colorref()));
-            let fill_rect = RECT {
-                left: bar_x,
-                top: row_y,
-                right: bar_x + fill_w,
-                bottom: row_y + bar_h,
+    let row_h = row_height(tab, dpi);
+    let mut y = details_top(windows.len(), dpi);
+    let first = scrollbar(hwnd).nPos.max(0) as usize;
+    let visible = visible_rows(&data, tab, dpi, rc.bottom);
+    let lines = rows(&data, tab, expanded);
+    for (index, &(label, value)) in lines.iter().enumerate().skip(first).take(visible) {
+        if label == MODEL_START {
+            fill(
+                hdc,
+                rect(pad, y, width, row_h - scaled(1)),
+                surface,
+                scaled(8),
+            );
+            text(
+                if expanded {
+                    "−   Por modelo"
+                } else {
+                    "+   Por modelo"
+                },
+                pad + scaled(8),
+                y,
+                width - scaled(16),
+                row_h,
+                13,
+                true,
+                accent,
+                DT_LEFT,
+            );
+            text(
+                if expanded { "Recolher" } else { "Expandir" },
+                pad,
+                y,
+                width - scaled(8),
+                row_h,
+                12,
+                false,
+                muted,
+                DT_RIGHT,
+            );
+        } else if !value.is_empty() {
+            let label_w = width * 46 / 100;
+            text(label, pad, y, label_w, row_h, 13, false, muted, DT_LEFT);
+            let highlight = index == 0 && tab == Tab::Summary;
+            let size = if highlight {
+                16
+            } else if tab == Tab::Summary {
+                14
+            } else {
+                13
             };
-            FillRect(hdc, &fill_rect, accent_brush);
-            let _ = DeleteObject(accent_brush);
+            text(
+                value,
+                pad + label_w + scaled(4),
+                y,
+                width - label_w - scaled(4),
+                row_h,
+                size,
+                true,
+                if highlight { accent } else { fg },
+                DT_RIGHT,
+            );
+        } else {
+            let heading = index == 0
+                || label.contains("desde o reset")
+                || label.contains("após ajuste")
+                || label.starts_with("gpt-")
+                || label.starts_with("claude-")
+                || label.starts_with("Haiku ");
+            text(
+                label,
+                pad,
+                y,
+                width,
+                row_h,
+                13,
+                heading,
+                if heading { accent } else { fg },
+                DT_LEFT,
+            );
+        }
+        y += row_h;
+        if tab == Tab::Summary && index + 1 < lines.len() {
+            fill(hdc, rect(pad, y, width, 1), rule, 0);
         }
     }
-
-    let right_text_x = bar_x + bar_w + scaled(8);
-    let right_text_w = scaled(RIGHT_TEXT_W_LOGICAL);
-    draw_text(
-        hdc,
-        right_text,
-        text_color,
-        right_text_x,
-        row_y - scaled(2),
-        right_text_w,
-        bar_h + scaled(4),
-        false,
-        dpi,
-    );
 }
 
-#[allow(clippy::too_many_arguments)]
+fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn fill(hdc: HDC, bounds: RECT, color: Color, radius: i32) {
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(color.into_colorref()));
+        if radius > 0 {
+            let region = CreateRoundRectRgn(
+                bounds.left,
+                bounds.top,
+                bounds.right + 1,
+                bounds.bottom + 1,
+                radius,
+                radius,
+            );
+            let _ = FillRgn(hdc, region, brush);
+            let _ = DeleteObject(region);
+        } else {
+            FillRect(hdc, &bounds, brush);
+        }
+        let _ = DeleteObject(brush);
+    }
+}
+
 fn draw_text(
     hdc: HDC,
     text: &str,
-    color: Color,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    mut bounds: RECT,
+    size: i32,
     bold: bool,
-    dpi: u32,
+    color: Color,
+    align: DRAW_TEXT_FORMAT,
 ) {
-    let mut text_w: Vec<u16> = text.encode_utf16().collect();
-    let font_size = if bold {
-        scale_to_dpi(13, dpi)
-    } else {
-        scale_to_dpi(11, dpi)
-    };
-    let font_name = wide_str("Segoe UI");
+    let mut chars: Vec<u16> = text.encode_utf16().collect();
+    let name = wide_str("Segoe UI");
+    let weight = if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32;
     unsafe {
-        let weight = if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32;
-        let font = CreateFontW(
-            -font_size,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (FF_SWISS.0 | DEFAULT_PITCH.0) as u32,
-            PCWSTR::from_raw(font_name.as_ptr()),
-        );
-        let old_font = SelectObject(hdc, font);
         SetTextColor(hdc, COLORREF(color.into_colorref()));
         SetBkMode(hdc, TRANSPARENT);
-        let mut rect = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        let _ = DrawTextW(
-            hdc,
-            &mut text_w,
-            &mut rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(font);
+        let min_size = (size * 3 / 4).max(9);
+        for px in (min_size..=size).rev() {
+            let font = CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (FF_SWISS.0 | DEFAULT_PITCH.0) as u32,
+                PCWSTR::from_raw(name.as_ptr()),
+            );
+            let old = SelectObject(hdc, font);
+            let mut extent = SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &chars, &mut extent);
+            let fits = extent.cx <= bounds.right - bounds.left || px == min_size;
+            if fits {
+                let _ = DrawTextW(
+                    hdc,
+                    &mut chars,
+                    &mut bounds,
+                    align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            SelectObject(hdc, old);
+            let _ = DeleteObject(font);
+            if fits {
+                break;
+            }
+        }
     }
-}
-
-fn clone_data() -> Option<PanelData> {
-    let guard = lock_state();
-    let p = guard.as_ref()?;
-    Some(PanelData {
-        model: p.data.model,
-        windows: p.data.windows,
-        reset_text: p.data.reset_text.clone(),
-        tokens_text: p.data.tokens_text.clone(),
-        token_breakdown: p.data.token_breakdown.clone(),
-        budget_text: p.data.budget_text.clone(),
-        pace_text: p.data.pace_text.clone(),
-        tokens_today_text: p.data.tokens_today_text.clone(),
-        cycle_lines: p.data.cycle_lines.clone(),
-        credits_count_text:p.data.credits_count_text.clone(),credits_expiry_text:p.data.credits_expiry_text.clone(),
-        is_dark: p.data.is_dark,
-        strings: p.data.strings.clone(),
-    })
 }
 
 fn work_area(anchor: RECT) -> RECT {
@@ -709,18 +969,32 @@ mod preview_tests {
 
     fn fixture(model: ProviderId) -> PanelData {
         let mut data = PanelData {
+            summary: [
+                ("Conta · 12/12", "1.234.567.890 tokens"),
+                ("Hoje na conta", "Aguardando atualização"),
+                ("Total da conta", "45.678.000.000 tokens"),
+                ("Hoje neste PC", "≈ 100.000.000 equiv."),
+                ("Ciclo neste PC", "7d · 230.000.000 equiv."),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .collect(),
             windows: crate::usage::UsageWindows {
                 primary: crate::usage::Window {
                     reported: true,
                     utilization: 27.0,
                     duration_secs: Some(18_000),
-                    ..Default::default()
+                    resets_at: Some(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(9_000),
+                    ),
                 },
                 secondary: crate::usage::Window {
                     reported: true,
                     utilization: 52.0,
                     duration_secs: Some(604_800),
-                    ..Default::default()
+                    resets_at: Some(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(480_000),
+                    ),
                 },
             },
             model,
@@ -752,6 +1026,8 @@ mod preview_tests {
             strings: crate::i18n::I18n::load().strings().clone(),
         };
         if model == ProviderId::Claude {
+            data.summary.drain(0..2);
+            data.summary[0] = ("Tokens da conta".into(), "Só a cota está disponível".into());
             data.tokens_text.clear();
             data.pace_text.clear();
             data.credits_count_text.clear();
@@ -762,23 +1038,43 @@ mod preview_tests {
             data.token_breakdown[4] = "Total bruto registrado: 195.300.000 tokens".into();
         } else {
             data.cycle_lines.pop();
+            data.windows.primary = Default::default();
+            data.windows.secondary.utilization = 81.0;
+            data.cycle_lines.drain(0..2);
+            data.token_breakdown.extend([
+                MODEL_START.into(),
+                "gpt-6.3-astra · padrão presumido".into(),
+                "194.500.000 brutos · ≈ 16.000.000 equiv.".into(),
+                "Entrada 4.000.000 · saída 500.000".into(),
+                "Cache lido 190.000.000".into(),
+                MODEL_END.into(),
+            ]);
+            data.cycle_lines
+                .extend([MODEL_START.into(), "gpt-6.3-astra".into(), MODEL_END.into()]);
         }
         data
     }
 
     #[test]
-    fn panel_groups_daily_totals_and_breakdown_before_cycles_at_all_dpis() {
-        for model in [ProviderId::ChatGpt, ProviderId::Claude] {
-            let mut data = fixture(model);
-            let lines: Vec<_> = detail_lines(&data).collect();
-            let first_cycle = data.token_breakdown.len() + 1;
-            assert_eq!(lines[0], data.tokens_today_text);
-            assert_eq!(&lines[1..first_cycle], data.token_breakdown);
-            assert_eq!(&lines[first_cycle..first_cycle + data.cycle_lines.len()], data.cycle_lines);
-            let heights = [96, 120, 144, 192].map(|dpi| panel_height(&data, dpi));
-            data.cycle_lines.clear();
-            for (dpi, with_cycles) in [96, 120, 144, 192].into_iter().zip(heights) {
-                assert!(with_cycles > panel_height(&data, dpi));
+    fn summary_is_short_and_details_are_separate() {
+        for model in ProviderId::LIVE_USAGE {
+            let data = fixture(model);
+            assert_eq!(rows(&data, Tab::Summary, false).len(), data.summary.len());
+            let day = rows(&data, Tab::Day, false);
+            assert_eq!(day[0].0, "Hoje neste PC (sem cache)");
+            assert!(!day.iter().any(|row| row.0.starts_with("gpt-")));
+            assert_eq!(rows(&data, Tab::Cycles, false)[0].0, data.cycle_lines[0]);
+            if model == ProviderId::ChatGpt {
+                assert!(rows(&data, Tab::Day, true)
+                    .iter()
+                    .any(|r| r.0.starts_with("gpt-")));
+                assert!(!rows(&data, Tab::Cycles, false)
+                    .iter()
+                    .any(|r| r.0 == MODEL_END));
+            }
+            for dpi in [96, 120, 144, 192] {
+                let height = panel_height(&data, dpi);
+                assert!(visible_rows(&data, Tab::Summary, dpi, height) >= data.summary.len());
             }
         }
     }
@@ -787,23 +1083,81 @@ mod preview_tests {
     fn long_model_lists_scroll_to_last_row_and_clamp_after_refresh() {
         let _native = NATIVE_PANEL.lock().unwrap();
         let mut data = fixture(ProviderId::ChatGpt);
-        data.cycle_lines.extend((0..80).map(|i| format!("Modelo {i}")));
-        let count = detail_lines(&data).count();
-        let anchor = RECT { left: 0, top: 0, right: 100, bottom: 75 };
+        data.cycle_lines
+            .extend((0..80).map(|i| format!("Modelo {i}")));
+        let count = rows(&data, Tab::Cycles, false).len();
+        let anchor = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 75,
+        };
         for dpi in [96, 120, 144, 192] {
-            let bounds = RECT { bottom: 720, ..Default::default() };
+            let bounds = RECT {
+                bottom: 720,
+                ..Default::default()
+            };
             let height = visible_height(&data, dpi, bounds);
-            assert_eq!(height, 576);
-            let rows = visible_rows(&data, dpi, height);
+            assert!(height <= 576);
+            let rows = visible_rows(&data, Tab::Cycles, dpi, height);
             assert!(rows > 0 && rows < count);
         }
         register_class();
         let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, 420).unwrap();
-        *lock_state() = Some(PanelState { hwnd, anchor, data });
+        *lock_state() = Some(PanelState {
+            hwnd,
+            anchor,
+            data,
+            tab: Tab::Summary,
+            expanded: [false; 3],
+        });
+        let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
+        let y = tab_top(1, dpi) + 4;
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                WPARAM(0),
+                LPARAM(((y << 16) | 210) as isize),
+            );
+        }
+        assert_eq!(lock_state().as_ref().unwrap().tab, Tab::Day);
+        let model_y = details_top(1, dpi) + 5 * row_height(Tab::Day, dpi) + 2;
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                422,
+                model_y + 100,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                WPARAM(0),
+                LPARAM(((model_y << 16) | 100) as isize),
+            );
+        }
+        assert!(lock_state().as_ref().unwrap().expanded[Tab::Day as usize]);
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+        }
+        assert!(!lock_state().as_ref().unwrap().expanded[Tab::Day as usize]);
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_RIGHT.0 as usize), LPARAM(0));
+        }
+        assert_eq!(lock_state().as_ref().unwrap().tab, Tab::Cycles);
         sync_scrollbar(hwnd, true);
         assert_eq!(scrollbar(hwnd).nPos, 0);
         unsafe {
-            SendMessageW(hwnd, WM_MOUSEWHEEL, WPARAM(((-120i16 as u16) as usize) << 16), LPARAM(0));
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                WPARAM(((-120i16 as u16) as usize) << 16),
+                LPARAM(0),
+            );
         }
         assert_eq!(scrollbar(hwnd).nPos, 3);
         scroll(hwnd, SB_BOTTOM, 1);
@@ -837,16 +1191,41 @@ mod preview_tests {
         let hwnd = create_panel_window(0, 0, PANEL_W_LOGICAL, panel_height(&initial, 96)).unwrap();
         let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
         let width = scale_to_dpi(PANEL_W_LOGICAL, dpi);
-        let anchor = RECT { left: 0, top: 0, right: 100, bottom: 75 };
+        let anchor = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 75,
+        };
         let height = visible_height(&data, dpi, work_area(anchor));
         unsafe {
             let _ = SetWindowPos(
-                hwnd, HWND::default(), 0, 0, width, panel_height(&initial, dpi),
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                width,
+                panel_height(&initial, dpi),
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
-        *lock_state() = Some(PanelState { hwnd, anchor, data: initial });
+        *lock_state() = Some(PanelState {
+            hwnd,
+            anchor,
+            data: initial,
+            tab: Tab::Summary,
+            expanded: [false; 3],
+        });
         refresh_data(data);
+        match std::env::var("CODEX_WIDGET_PREVIEW_TAB").as_deref() {
+            Ok("day") => select_tab(hwnd, Tab::Day),
+            Ok("models") => {
+                select_tab(hwnd, Tab::Day);
+                toggle_models(hwnd, None);
+            }
+            Ok("cycles") => select_tab(hwnd, Tab::Cycles),
+            _ => (),
+        }
         let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32).unwrap();
         unsafe {
             let mut rect = RECT::default();
@@ -869,8 +1248,12 @@ mod preview_tests {
             let previous = SelectObject(dc, bmp);
             paint(hwnd, dc);
             let _ = GdiFlush();
-            let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize);
-            for (pixel, rgba) in pixels.chunks_exact(4).zip(pixmap.data_mut().chunks_exact_mut(4)) {
+            let pixels =
+                std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize);
+            for (pixel, rgba) in pixels
+                .chunks_exact(4)
+                .zip(pixmap.data_mut().chunks_exact_mut(4))
+            {
                 rgba.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
             }
             SelectObject(dc, previous);

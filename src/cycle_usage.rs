@@ -80,6 +80,18 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
     });
 }
 
+pub fn append_models(lines: &mut Vec<String>, totals: &crate::models::Totals, provider: ProviderId) {
+    let models = totals.details(provider);
+    if !models.is_empty() {
+        if totals.estimate(provider).is_none() {
+            lines.push("Estimativa indisponível para alguns modelos".into());
+        }
+        lines.push(crate::panel::MODEL_START.into());
+        lines.extend(models);
+        lines.push(crate::panel::MODEL_END.into());
+    }
+}
+
 pub fn lines(
     provider: ProviderId,
     windows: UsageWindows,
@@ -162,7 +174,7 @@ pub fn lines(
             start.format("%d/%m %H:%M")
         ));
         if let Some((_, totals)) = sample {
-            lines.extend(totals.details(provider));
+            append_models(&mut lines, totals, provider);
         }
     }
     if let Some(observed) = weekly_observed_at {

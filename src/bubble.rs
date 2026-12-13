@@ -2544,12 +2544,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             let mut lines = inputs.today_text.lines();
             let today = lines.next().unwrap_or_default();
             let cycle = lines.next().unwrap_or_default();
-            let title = if today.starts_with('≈') {
-                "Hoje · estimativa"
-            } else {
-                &inputs.today_title
-            };
-            draw_title_line(hdc, &font_name, small_font, muted_color, &layout.today_title_rect, title);
+            draw_title_line(hdc, &font_name, small_font, muted_color, &layout.today_title_rect, &inputs.today_title);
             draw_value_line(
                 hdc,
                 &font_name,

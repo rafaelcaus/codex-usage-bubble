@@ -143,6 +143,7 @@ struct ProviderUiState {
     reset_text: String,
     /// Gross seven-day account average, displayed only in the details.
     tokens_text: String,
+    summary: Vec<(String, String)>,
     token_breakdown: Vec<String>,
     cycle_lines: Vec<String>,
     desktop_quota: bool,
@@ -150,7 +151,7 @@ struct ProviderUiState {
     budget_text: String,
     /// Fork: burn-rate projection line.
     pace_text: String,
-    /// Today's local uncached input plus output, for the tray and details.
+    /// Local uncached volume, kept separate from the account card.
     tokens_today_text: String,
     today_micro: String,
     today_title: String,
@@ -287,9 +288,6 @@ pub fn run(args: crate::AppArgs) {
     });
 
     create_initial_bubbles();
-    // Fork: account data worker (daily tokens via app-server). Independent
-    // thread with its own 60s loop; the UI only reads its last snapshot.
-    crate::appserver::start();
     let sample_start = Instant::now();
     let usage_hwnd = SendHwnd::from_hwnd(msg_hwnd);
     let on_usage_sample = move || unsafe {
@@ -300,6 +298,7 @@ pub fn run(args: crate::AppArgs) {
             LPARAM(0),
         );
     };
+    crate::appserver::start(on_usage_sample);
     crate::usage::claude_desktop::start();
     crate::cycle_usage::start(on_usage_sample);
     crate::local_usage::start(sample_start, on_usage_sample);
@@ -816,6 +815,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         format!("{}: {}", strings.reset_prefix, cd)
     };
     entry.tokens_text.clear();
+    entry.summary.clear();
     entry.token_breakdown.clear();
 
     // Daily budget: remaining % spread over the exact days left.
@@ -854,6 +854,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
             "Indisponível".into()
         };
         entry.tokens_today_text = entry.today_micro.clone();
+        entry.summary.push(("Consumo da API".into(), entry.today_micro.clone()));
         entry.tokens_text = "Média não fornecida pela API".into();
         entry.credits_title = "Resets da API:".into();
         entry.credits_value = "Não informado".into();
@@ -875,12 +876,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.credits_count_text = credits.count_text;
         entry.credits_expiry_text = credits.expiry_text;
         let api = crate::appserver::latest();
-        if let (Some((tokens, _, _)), Some(day)) = (api.daily_reading(), &api.bucket_date) {
-            entry.token_breakdown.push(format!(
-                "Conta Codex · {day} · {} brutos",
-                crate::codex_tokens::format_tokens(tokens as u64)
-            ));
-        }
+        show_account_usage(entry, &api, today);
         let from = today - chrono::Duration::days(7);
         let to = today - chrono::Duration::days(1);
         if let Some(n) = api.average_previous_week(today) {
@@ -891,7 +887,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
                 crate::codex_tokens::format_tokens(n)
             );
         } else {
-            entry.tokens_text = "Média bruta da conta (7 dias): dados incompletos".into();
+            entry.tokens_text.clear();
         }
     } else {
         entry.credits_title.clear();
@@ -902,12 +898,48 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
             let local = crate::claude_local_usage::latest();
             apply_claude_token_usage(entry, local.totals);
             apply_estimate(entry, id, &local.models, cycle_card);
+            entry.summary.insert(0, ("Tokens da conta".into(), "Só a cota está disponível".into()));
+            entry.today_title = "Hoje neste PC".into();
         } else {
             entry.today_micro.clear();
             entry.today_title.clear();
             entry.tokens_today_text = format!("{}: -", strings.tokens_today_prefix);
         }
     };
+}
+
+fn show_account_usage(
+    entry: &mut ProviderUiState,
+    api: &crate::appserver::UsageSnapshot,
+    today: chrono::NaiveDate,
+) {
+    use crate::codex_tokens::format_tokens;
+    let (daily, lifetime) = api.account_totals();
+    let mut rows = Vec::new();
+    entry.today_title = "Conta Codex".into();
+    entry.today_micro = "Aguardando dados".into();
+    if let Some((date, tokens)) = daily {
+        let label = format!("Conta · {}", date.format("%d/%m"));
+        let value = format!("{} tokens", format_tokens(tokens));
+        entry.today_title = label.clone();
+        entry.today_micro = value.clone();
+        rows.push((label, value));
+    }
+    if daily.is_none_or(|(date, _)| date != today) {
+        rows.push(("Hoje na conta".into(), "Aguardando atualização".into()));
+    }
+    if let Some(total) = lifetime {
+        let amount = format_tokens(total);
+        rows.push(("Total da conta".into(), format!("{amount} tokens")));
+        if daily.is_some() {
+            entry.today_micro.push_str(&format!("\nTotal · {amount}"));
+        } else {
+            entry.today_title = "Total da conta".into();
+            entry.today_micro = format!("{amount} tokens");
+        }
+    }
+    rows.append(&mut entry.summary);
+    entry.summary = rows;
 }
 
 fn apply_estimate(
@@ -923,11 +955,18 @@ fn apply_estimate(
         let reference = if id == ProviderId::Claude { "Opus 5.5" } else { "GPT-6.3 Astra" };
         entry.token_breakdown.insert(0, format!("Hoje ≈ {value} equiv. · base {reference}"));
     }
+    let local_label = if entry.today_micro.starts_with('≈') {
+        "Hoje neste PC"
+    } else {
+        "PC · sem cache"
+    };
+    entry.summary.push((local_label.into(), entry.today_micro.clone()));
     if let Some(cycle) = cycle {
+        entry.summary.push(("Ciclo neste PC".into(), cycle.clone()));
         entry.today_micro.push('\n');
         entry.today_micro.push_str(&cycle);
     }
-    entry.token_breakdown.extend(totals.details(id));
+    crate::cycle_usage::append_models(&mut entry.token_breakdown, totals, id);
 }
 
 fn set_daily_token_amount(entry: &mut ProviderUiState, amount: Option<u64>) {
@@ -1101,6 +1140,7 @@ fn build_panel_data(model: ProviderId) -> PanelData {
     PanelData {
         model,
         windows: provider_state.windows,
+        summary: provider_state.summary,
         reset_text: provider_state.reset_text,
         tokens_text: panel_token_average(
             model,
@@ -1123,6 +1163,7 @@ fn build_panel_data_from(snap: &UiSnapshot, model: ProviderId, p: &ProviderUiSta
     PanelData {
         model,
         windows: p.windows,
+        summary: p.summary.clone(),
         reset_text: p.reset_text.clone(),
         tokens_text: panel_token_average(
             model,
@@ -1154,6 +1195,7 @@ fn placeholder_panel(model: ProviderId) -> PanelData {
         model,
         windows: UsageWindows::default(),
         reset_text: String::new(),
+        summary: Vec::new(),
         tokens_text: String::new(),
         token_breakdown: Vec::new(),
         cycle_lines: Vec::new(),
@@ -1242,11 +1284,11 @@ fn tray_tooltip(label: &str, entry: Option<&ProviderUiState>, strings: &LocaleSt
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Consultando a cota…".into());
-    let local = entry
-        .map(|e| e.tokens_today_text.as_str())
+    let consumption = entry
+        .map(|e| format!("{} {}", e.today_title, e.today_micro.lines().next().unwrap_or_default()))
         .filter(|s| !s.is_empty())
-        .unwrap_or("Consumo local: aguardando leitura");
-    format!("WIDGET CLAUDE CODEX · {label}\n{quota}\n{local}\n{}", strings.tray_left_click)
+        .unwrap_or_else(|| "Aguardando leitura".into());
+    format!("WIDGET CLAUDE CODEX · {label}\n{quota}\n{consumption}\n{}", strings.tray_left_click)
 }
 
 fn provider_label(provider: ProviderId, strings: &LocaleStrings) -> String {
@@ -2568,6 +2610,33 @@ mod update_timer_dispatch_tests {
 #[cfg(test)]
 mod local_token_display_tests {
     use super::*;
+
+    #[test]
+    fn same_account_card_on_active_and_unused_computers() {
+        let account = crate::appserver::parse_usage(&serde_json::json!({
+            "summary": {"lifetimeTokens": 45678000000u64},
+            "dailyUsageBuckets": [{"startDate":"2026-12-12", "tokens":1234567890}]
+        }));
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+        for local in [None, Some(0), Some(10_000_000)] {
+            let mut entry = ProviderUiState::default();
+            set_daily_token_amount(&mut entry, local);
+            apply_estimate(&mut entry, ProviderId::ChatGpt, &Default::default(), None);
+            show_account_usage(&mut entry, &account, today);
+            assert_eq!(entry.today_title, "Conta · 12/12");
+            assert_eq!(entry.today_micro, "1.234.567.890 tokens\nTotal · 45.678.000.000");
+            assert_eq!(entry.summary[1].1, "Aguardando atualização");
+            assert_eq!(entry.summary[3].0, "PC · sem cache");
+        }
+    }
+
+    #[test]
+    fn missing_global_reading_never_displays_a_local_count_as_account_usage() {
+        let mut entry = ProviderUiState::default();
+        set_daily_token_amount(&mut entry, Some(500));
+        show_account_usage(&mut entry, &Default::default(), chrono::Local::now().date_naive());
+        assert_eq!(entry.today_micro, "Aguardando dados");
+    }
 
     #[test]
     fn cycle_is_visible_while_waiting_for_the_first_daily_sample() {

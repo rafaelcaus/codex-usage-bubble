@@ -528,7 +528,7 @@ fn build(h: HWND) {
     for (i, title) in [
         "Quando o limite renova",
         "Segundo limite, quando disponível",
-        "Uso de hoje sem cache ou consumo da fonte",
+        "Tokens da conta Codex ou uso local do Claude",
         "Média bruta de 7 dias nos detalhes do Codex",
         "Resets disponíveis do Codex",
     ]

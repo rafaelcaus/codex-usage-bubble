@@ -170,9 +170,6 @@ impl Totals {
                 ));
             }
         }
-        if !self.0.is_empty() && self.estimate(provider).is_none() {
-            lines.push("Estimativa total indisponível · pesos incompletos".into());
-        }
         lines
     }
 }

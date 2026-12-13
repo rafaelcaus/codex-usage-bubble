@@ -17,17 +17,21 @@ Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dado
 Botão direito na bolha → **Abrir configurações → Informações**:
 - Quando renova.
 - Segundo limite, quando fornecido pelo serviço.
-- Estimativas de uso do Codex e do Claude Code neste PC desde a meia-noite local e desde o reset.
+- Tokens da conta Codex ou estimativa do Claude Code neste PC.
 - Média bruta de 7 dias da conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
 
 As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mantém o nome e o anel.
 
-O cartão mostra o percentual informado pelo serviço e uma estimativa em tokens equivalentes (≈) para hoje e para a primeira janela ativa. **Ver detalhes do consumo** separa por modelo e velocidade a entrada nova, a leitura de cache, a saída, as gravações de cache do Claude, o total bruto e a estimativa de cada período. Use a roda do mouse ou a barra de rolagem para ver todos os modelos.
+**Codex** mostra o último dia informado pela conta, com a data do serviço, e o total acumulado em todos os dispositivos. Esses números vêm de `account/usage/read` e podem chegar com atraso. Enquanto o dia atual estiver pendente, o resumo mostra “Aguardando atualização”. A soma local pode ter outra data de corte e já estar incluída na conta.
+
+**Claude Pro** mostra os limites compartilhados da conta e a estimativa de tokens deste PC. O indicador do plano informa percentuais e prazos. A contagem de tokens vem dos registros locais do Claude Code.
+
+**Ver detalhes do consumo** abre em **Resumo**. Consulte **Hoje no PC** ou **Ciclos no PC** para ver o detalhamento local. Expanda **Por modelo** para consultar as entradas, as saídas e o cache de cada modelo.
 
 Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [taxas de créditos do Codex](https://learn.chatgpt.com/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 13/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
 
-O widget assume velocidade padrão quando ausente e gravação de 5 minutos em registros antigos do Claude sem duração. Se faltar um peso, o cartão volta ao total sem leitura de cache e o painel indica a lacuna. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
+O widget assume velocidade padrão quando ausente e gravação de 5 minutos em registros antigos do Claude sem duração. Se faltar um peso, a leitura local volta ao total sem leitura de cache e o painel indica a lacuna. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
 Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. Sessões remotas sem registros neste PC ficam fora desses totais.
 
