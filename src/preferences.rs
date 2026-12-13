@@ -49,7 +49,7 @@ const ACCOUNTS: [(ProviderId, &str); 2] = [(ProviderId::ChatGpt, "Codex"), (Prov
 const WIDTH: i32 = 496;
 mod toggles;
 mod selects;
-const HEIGHT: i32 = 514;
+const HEIGHT: i32 = 468;
 const CONTENT_TOP: i32 = 92;
 const API_TOP: i32 = 218;
 const API_SECTION_HEIGHT: i32 = 220;
@@ -525,49 +525,46 @@ fn build(h: HWND) {
         );
     }
 
-    label(h, "Exibição", 20, 99, 84, 0, true);
-    child(h, "STATIC", "Ative Codex e Claude para vê-los juntos no widget.", 0,
-        WINDOW_STYLE(2 /* SS_RIGHT */), 106, 99, 354, 18, 0, 0, 0);
-    check(h, "Mostrar Codex", 110, 32, 129, 196, 0, s.show_codex);
-    check(h, "Mostrar Claude", 111, 252, 129, 196, 0, s.show_claude_code);
-    check(h, "Widget visível", 112, 32, 160, 196, 0, s.widget_visible);
-    check(h, "Modo compacto", 113, 252, 160, 196, 0, s.compact_mode);
-    check(h, "Só sobre o ChatGPT", 114, 32, 191, 196, 0, s.only_over_chatgpt);
-    check(h, "Iniciar com o Windows", 115, 252, 191, 196, 0, startup);
-    label(h, "Formato", 20, 245, 100, 0, true);
+    check(h, "Mostrar Codex", 110, 32, 104, 196, 0, s.show_codex);
+    check(h, "Mostrar Claude", 111, 252, 104, 196, 0, s.show_claude_code);
+    check(h, "Widget visível", 112, 32, 134, 196, 0, s.widget_visible);
+    check(h, "Modo compacto", 113, 252, 134, 196, 0, s.compact_mode);
+    check(h, "Só sobre o ChatGPT", 114, 32, 164, 196, 0, s.only_over_chatgpt);
+    check(h, "Iniciar com o Windows", 115, 252, 164, 196, 0, startup);
+    label(h, "Formato", 20, 216, 100, 0, true);
     for (i, title) in ["Anéis", "Barras", "Faixa"].into_iter().enumerate() {
         child(
             h, "BUTTON", title, VIEW + i as u16, TAB_BUTTON,
-            128 + i as i32 * 109, 239, 109, 29, 0, 0, 1,
+            128 + i as i32 * 109, 210, 109, 29, 0, 0, 1,
         );
     }
-    label(h, "Tamanho", 20, 285, 136, 0, false);
+    label(h, "Tamanho", 20, 250, 136, 0, false);
     combo(
         h, 160, &["Pequeno · 80", "110", "Padrão · 130", "160", "200", "Grande · 240"],
         SIZES.iter().position(|n| *n == s.bubble_size_logical).unwrap_or(2),
-        20, 306, 136, 0,
+        20, 269, 136, 0,
     );
-    label(h, "Consultar cota", 168, 285, 136, 0, false);
+    label(h, "Consultar cota", 168, 250, 136, 0, false);
     combo(
         h, 161, &["1 minuto", "5 minutos", "15 minutos", "1 hora"],
         POLLS.iter().position(|n| *n == s.poll_interval_ms).unwrap_or(0),
-        168, 306, 136, 0,
+        168, 269, 136, 0,
     );
-    label(h, "Atualizar widget", 316, 285, 140, 0, false);
+    label(h, "Atualizar widget", 316, 250, 140, 0, false);
     combo(
         h, 162, &["Diária", "A cada hora", "Semanal", "Somente manual"],
         UPDATES.iter().position(|n| *n == s.update_check_interval_secs).unwrap_or(0),
-        316, 306, 144, 0,
+        316, 269, 144, 0,
     );
     child(
         h, "BUTTON", "Buscar atualização", UPDATE, TAB_BUTTON,
-        20, 349, 160, 32, 0, 0, 0,
+        20, 307, 160, 32, 0, 0, 0,
     );
 
     child(h, "BUTTON", sync_button(), SYNC, TAB_BUTTON,
-        190, 349, 270, 32, 0, 0, 0);
+        190, 307, 270, 32, 0, 0, 0);
     child(h, "STATIC", crate::pc_sync::settings_status(), SYNC_INFO, WINDOW_STYLE(0),
-        20, 394, 440, 21, 0, 0, 0);
+        20, 347, 440, 21, 0, 0, 0);
     unsafe { SetTimer(h, SYNC_TIMER, 2000, None); }
 
     label(h, "O que mostrar no widget", 20, 99, 436, 1, true);
@@ -780,7 +777,7 @@ fn layout(h: HWND) {
         let Some(s) = guard.as_mut() else { return };
         let external = s.sources.iter().filter(|source| **source == Source::ExternalApi).count();
         let bottom = match s.page {
-            0 => 416,
+            0 => 370,
             1 => 335,
             _ => API_TOP + external as i32 * API_SECTION_HEIGHT,
         };
@@ -961,15 +958,15 @@ unsafe fn dialog_background(h: HWND, dc: HDC) {
     FillRect(dc,&RECT{left:x(20),right:x(460),top:footer,bottom:footer+1},brush);
     let saved=SaveDC(dc);
     let _=IntersectClipRect(dc,0,px(CONTENT_TOP),rect.right,footer);
-    let mut card=bounds(20,122,460,match page {0=>225,1=>319,_=>210});
+    let mut card=if page==0 {bounds(20,97,460,197)} else {bounds(20,122,460,if page==1 {319}else{210})};
     let scroll=if page==PAGE_ACCOUNTS{0}else{offset};
     card.top-=scroll;
     card.bottom-=scroll;
     rounded(dc,card,px(22),CARD,CARD);
     SetDCBrushColor(dc,rgb(62,69,103));
     if page==0 {
-        FillRect(dc,&RECT{left:x(240),right:x(240)+1,top:px(135)-scroll,bottom:px(212)-scroll},brush);
-        let mut views = bounds(124, 235, 460, 272);
+        FillRect(dc,&RECT{left:x(240),right:x(240)+1,top:px(109)-scroll,bottom:px(185)-scroll},brush);
+        let mut views = bounds(124, 206, 460, 243);
         views.top -= scroll;
         views.bottom -= scroll;
         rounded(dc, views, px(16), CARD, CARD);
@@ -1300,7 +1297,7 @@ mod tests {
             SendMessageW(get(h,160), WM_KEYDOWN, WPARAM(40), LPARAM(0));
             assert_eq!(selected(h,160), 1);
             for dpi in [96,120,144] {
-                let size = RECT {left:0,top:0,right:scale(WIDTH,dpi),bottom:scale(HEIGHT,dpi)};
+                let size = RECT {left:0,top:0,right:scale(WIDTH,dpi),bottom:scale(HEIGHT,dpi).min(690)};
                 apply_dpi(h,dpi,&size);
                 layout(h);
                 for id in [110,115,VIEW,VIEW+1,VIEW_END,160,161,162,UPDATE,SYNC,SYNC_INFO,SAVE,CANCEL] {
