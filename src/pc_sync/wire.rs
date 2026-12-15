@@ -1,7 +1,7 @@
 //! One framed exchange behind a loopback-only Tailscale Serve PROXY v1 endpoint.
 //! The greeting distinguishes protocols. Peer authorization comes from Serve and
 //! the local host is trusted to supply the PROXY header.
-use super::{valid_key, Sample};
+use super::Sample;
 use std::{
     collections::HashSet,
     io::{self, Read, Write},
@@ -11,8 +11,10 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const LIMIT: usize = 8 * 1024 * 1024;
-const HELLO: &[u8] = b"UsageBubble/1 hello\r\n";
-const READY: &[u8] = b"UsageBubble/1 ready\r\n";
+const HELLO_V1: &[u8] = b"UsageBubble/1 hello\r\n";
+const READY_V1: &[u8] = b"UsageBubble/1 ready\r\n";
+const HELLO: &[u8] = b"UsageBubble/2 hello\r\n";
+const READY: &[u8] = b"UsageBubble/2 ready\r\n";
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid counter exchange")
@@ -21,20 +23,8 @@ fn invalid() -> io::Error {
 fn validate(samples: &[Sample]) -> io::Result<()> {
     let mut providers = HashSet::new();
     for s in samples {
-        if !matches!(s.provider.as_str(), "codex" | "claude") || !providers.insert(&s.provider) {
+        if !s.valid() || !providers.insert(&s.provider) {
             return Err(invalid());
-        }
-        let mut ids = HashSet::new();
-        let mut sum = 0u64;
-        for (id, net, gross) in &s.rows {
-            if !valid_key(id)
-                || !ids.insert(id.to_ascii_lowercase())
-                || *gross == 0
-                || (*net != u64::MAX && net > gross)
-            {
-                return Err(invalid());
-            }
-            sum = sum.checked_add(*gross).ok_or_else(invalid)?;
         }
     }
     Ok(())
@@ -99,7 +89,7 @@ impl Channel {
         Ok(())
     }
 
-    fn receive(&mut self) -> io::Result<Vec<Sample>> {
+    fn frame(&mut self) -> io::Result<Vec<u8>> {
         let mut prefix = [0; 4];
         self.read_exact(&mut prefix)?;
         let size = u32::from_be_bytes(prefix) as usize;
@@ -108,14 +98,13 @@ impl Channel {
         }
         let mut bytes = vec![0; size];
         self.read_exact(&mut bytes)?;
-        let mut samples: Vec<Sample> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        Ok(bytes)
+    }
+
+    fn receive(&mut self) -> io::Result<Vec<Sample>> {
+        let bytes = self.frame()?;
+        let samples: Vec<Sample> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         validate(&samples)?;
-        // Match the canonical keys used by the local merge.
-        for sample in &mut samples {
-            for (id, _, _) in &mut sample.rows {
-                id.make_ascii_lowercase();
-            }
-        }
         self.remaining()?;
         Ok(samples)
     }
@@ -163,7 +152,19 @@ pub(super) fn serve_once(
         deadline: Instant::now() + TIMEOUT,
     };
     channel.authorize(allowed)?;
-    channel.expect(HELLO)?;
+    let mut hello = [0; HELLO.len()];
+    channel.read_exact(&mut hello)?;
+    if hello == HELLO_V1 {
+        // An empty V1 reply clears any previously cached remote counters in
+        // old clients. Never exchange session totals for V2 responses.
+        channel.write_all(READY_V1)?;
+        channel.frame()?;
+        channel.send(&[])?;
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    if hello != HELLO {
+        return Err(invalid());
+    }
     channel.write_all(READY)?;
     let remote = channel.receive()?;
     channel.send(local)?;
@@ -175,7 +176,25 @@ pub(super) fn client(peer: SocketAddrV4, local: &[Sample]) -> io::Result<Vec<Sam
     let socket = TcpStream::connect_timeout(&peer.into(), TIMEOUT)?;
     let mut channel = Channel { socket, deadline };
     channel.write_all(HELLO)?;
-    channel.expect(READY)?;
+    if let Err(e) = channel.expect(READY) {
+        // V1 servers close on unknown greetings. Probe only the greeting and
+        // exchange an empty list to clear stale V1 state, never downgrade data.
+        if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionAborted
+        ) {
+            let socket = TcpStream::connect_timeout(&peer.into(), channel.remaining()?)?;
+            let mut old = Channel { socket, deadline };
+            old.write_all(HELLO_V1)?;
+            old.expect(READY_V1)?;
+            old.send(&[])?;
+            old.frame()?;
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        return Err(e);
+    }
     channel.send(local)?;
     channel.receive()
 }
@@ -201,12 +220,23 @@ mod tests {
     }
 
     fn example() -> Sample {
-        Sample {
-            day: chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
-            provider: "codex".into(),
-            at: 1797200000,
-            rows: vec![("a".repeat(32), u64::MAX, 123)],
-        }
+        let mut s = super::super::sample(
+            "codex",
+            chrono::Local::now().date_naive(),
+            vec![super::super::tests::record("wire", 123, 30)],
+            false,
+            false,
+        );
+        s.at = 1797200000;
+        std::sync::Arc::make_mut(&mut s.records)[0].at = s
+            .day
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        s
     }
 
     fn serve(l: &TcpListener, samples: &[Sample]) -> io::Result<Vec<Sample>> {
@@ -313,14 +343,60 @@ mod tests {
         assert!(validate(std::slice::from_ref(&s)).is_err());
         s.provider = "claude".into();
         assert!(validate(&[s.clone(), example()]).is_ok());
-        for row in [
-            ("a".repeat(31), 1, 1),
-            ("z".repeat(32), 1, 1),
-            ("a".repeat(32), 2, 1),
-            ("a".repeat(32), 0, 0),
-        ] {
-            s.rows = vec![row];
-            assert!(validate(std::slice::from_ref(&s)).is_err());
+
+        let mut bad = s.clone();
+        bad.version = 1;
+        assert!(validate(&[bad]).is_err());
+        let mut bad = s.clone();
+        std::sync::Arc::make_mut(&mut bad.records)[0].read = Some(124);
+        assert!(validate(&[bad]).is_err());
+        let mut bad = s.clone();
+        std::sync::Arc::make_mut(&mut bad.records)[0].model = "private".into();
+        assert!(validate(&[bad]).is_err());
+        std::sync::Arc::make_mut(&mut s.records)[0].id = "raw-id".into();
+        assert!(validate(&[s]).is_err());
+    }
+
+    #[test]
+    fn legacy_client_receives_only_empty_list() {
+        let listener = bind();
+        let mut peer = connected(&listener);
+        peer.write_all(HEADER).unwrap();
+        peer.write_all(HELLO_V1).unwrap();
+        peer.write_all(&2_u32.to_be_bytes()).unwrap();
+        peer.write_all(b"[]").unwrap();
+        assert_eq!(
+            serve(&listener, &[example()]).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let mut answer = Vec::new();
+        peer.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer, [READY_V1, &2_u32.to_be_bytes(), b"[]"].concat());
+    }
+
+    #[test]
+    fn legacy_server_never_receives_v2_totals() {
+        let listener = bind();
+        listener.set_nonblocking(false).unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let caller = std::thread::spawn(move || client(addr, &[example()]));
+        for version in [HELLO, HELLO_V1] {
+            let mut peer = Channel {
+                socket: listener.accept().unwrap().0,
+                deadline: Instant::now() + TIMEOUT,
+            };
+            peer.expect(version).unwrap();
+            if version == HELLO_V1 {
+                peer.write_all(READY_V1).unwrap();
+                assert_eq!(peer.frame().unwrap(), b"[]");
+                peer.send(&[]).unwrap();
+            }
         }
+        assert_eq!(
+            caller.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 }

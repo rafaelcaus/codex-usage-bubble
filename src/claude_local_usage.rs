@@ -1,5 +1,6 @@
 //! Activity from local Claude Code project transcripts (desktop and CLI).
 //! Reads only the fields needed for usage and never persists transcript data.
+use crate::ledger::{Ledger, Record, Stats};
 use crate::models::Totals;
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde_json::Value;
@@ -61,10 +62,17 @@ impl TokenUsage {
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub stats: Stats,
     pub totals: Option<TokenUsage>,
     pub models: Totals,
     day: Option<NaiveDate>,
     at: Option<Instant>,
+}
+
+impl Snapshot {
+    pub fn age_secs(&self) -> i64 {
+        self.at.map_or(-1, |at| at.elapsed().as_secs() as i64)
+    }
 }
 
 fn cell() -> &'static Mutex<Snapshot> {
@@ -97,28 +105,47 @@ pub fn latest() -> Snapshot {
 pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let root = projects_root();
+        let mut ledger = Ledger::open("claude");
         let mut counter = Counter::default();
         crate::local_usage::sample_on_schedule(first_sample, || {
             log::debug!("local token scan started for Claude");
             let day = Local::now().date_naive();
-            counter.set_sync(crate::pc_sync::enabled());
-            let mut summary = root
+            let sample = root
                 .as_ref()
                 .and_then(|root| counter.poll(root, day).ok().flatten());
-            if counter.collect_sync {
-                if let Some(sample) = &mut summary {
-                    crate::pc_sync::submit("claude", day, std::mem::take(&mut sample.rows));
-                }
-            }
+            let (records, partial, inconsistent) = match sample {
+                // A final copy from the other PC can resolve a provisional
+                // record. Only gaps without a usable record are scan-level.
+                Some(s) => (s.records, s.gap, s.inconsistent),
+                None => (Vec::new(), true, false),
+            };
+            let (stats, models) = ledger.update(day, records, partial, inconsistent);
             *cell().lock().expect("Claude usage snapshot poisoned") = Snapshot {
-                totals: summary.as_ref().map(|s| s.tokens),
-                models: summary.map(|s| s.models).unwrap_or_default(),
+                stats,
+                totals: totals_from_stats(stats),
+                models,
                 day: Some(day),
                 at: Some(Instant::now()),
             };
             on_sample();
         });
     });
+}
+
+fn totals_from_stats(stats: Stats) -> Option<TokenUsage> {
+    if stats.count == 0 {
+        return (!stats.partial && !stats.inconsistent && stats.net == Some(0))
+            .then_some(TokenUsage::default());
+    }
+    let output = stats.output?;
+    let cache_creation = stats.write?;
+    let net = stats.net?;
+    Some(TokenUsage {
+        input: net.checked_sub(output)?.checked_sub(cache_creation)?,
+        cache_creation,
+        cache_read: stats.gross.checked_sub(net)?,
+        output,
+    })
 }
 
 pub fn diagnose() -> io::Result<()> {
@@ -128,7 +155,11 @@ pub fn diagnose() -> io::Result<()> {
     let started = Instant::now();
     let totals = Counter::default().poll(&root, day)?;
     let scan_ms = started.elapsed().as_millis();
-    if let Some(summary) = totals {
+    if let Some(summary) = totals.filter(|s| !(s.gap || s.inconsistent) || s.tokens.gross() > 0) {
+        println!(
+            "partial={} inconsistent={}",
+            summary.partial, summary.inconsistent
+        );
         let provider = crate::usage::ProviderId::Claude;
         println!(
             "equivalent={:?} {:?}",
@@ -161,7 +192,21 @@ impl CycleCounter {
             .ok_or_else(|| io::Error::other("Claude project directory unavailable"))?;
         Ok(self
             .summary_at(&root, from, to)?
-            .map(|s| (s.tokens.without_cache(), s.models)))
+            .filter(|s| !s.partial)
+            .map(|s| {
+                // Older transcripts can supply volume without the cache TTL.
+                // Do not expose the internal unpriced bucket as a measured 5m split.
+                let models = if s.records.iter().any(|r| {
+                    r.at >= timestamp_bound(from).unwrap_or(i64::MIN)
+                        && r.write.is_some_and(|n| n > 0)
+                        && r.write60.is_none()
+                }) {
+                    Totals::default()
+                } else {
+                    s.models
+                };
+                (s.tokens.without_cache(), models)
+            }))
     }
 
     #[cfg(test)]
@@ -187,6 +232,7 @@ impl CycleCounter {
         }
         self.counter
             .poll_range(root, timestamp_bound(from)?, timestamp_bound(to)?)
+            .map(|sample| sample.filter(|s| !s.gap && !s.inconsistent))
     }
 }
 
@@ -207,23 +253,32 @@ fn timestamp_bound(time: SystemTime) -> io::Result<i64> {
     })
 }
 
+#[derive(Default)]
 struct Observation {
     at: Option<i64>,
     request: Option<String>,
     message: Option<String>,
     totals: Option<TokenUsage>,
+    is_final: bool,
+    reasoning: Option<u64>,
+    inconsistent: bool,
     model: String,
     speed: String,
     write_1h: Option<u64>,
 }
 
-// Older transcripts only report the aggregate. Use the default 5-minute
-// price for those writes, but reject inconsistent per-duration metadata.
-fn hourly_writes(usage: &Value) -> Option<u64> {
+// An absent duration says nothing about the split of a positive aggregate.
+fn hourly_writes(usage: &Value, invalid: &mut bool) -> Option<u64> {
     let total = usage.get("cache_creation_input_tokens")?.as_u64()?;
     let Some(split) = usage.get("cache_creation").filter(|v| !v.is_null()) else {
-        return Some(0);
+        return (total == 0).then_some(0);
     };
+    let result = parse_split(split, total);
+    *invalid |= result.is_none();
+    result
+}
+
+fn parse_split(split: &Value, total: u64) -> Option<u64> {
     let split = split.as_object()?;
     let short = split.get("ephemeral_5m_input_tokens");
     let long = split.get("ephemeral_1h_input_tokens");
@@ -240,35 +295,152 @@ fn hourly_writes(usage: &Value) -> Option<u64> {
     Some(hourly)
 }
 
+// https://platform.claude.com/docs/en/build-with-claude/compaction-threshold
+// Top-level usage represents message iterations, excluding compaction. Require
+// explicit cache counters, even if zero, before trusting a transcript format.
+#[cfg(test)]
+fn measured_usage(usage: &Value) -> Option<(TokenUsage, Option<u64>)> {
+    measured_details(usage, &mut false)
+}
+
+fn measured_details(usage: &Value, invalid: &mut bool) -> Option<(TokenUsage, Option<u64>)> {
+    let top = TokenUsage::from_record(usage)?;
+    let top_hourly = hourly_writes(usage, invalid);
+    let Some(iterations) = usage.get("iterations").filter(|v| !v.is_null()) else {
+        return Some((top, top_hourly));
+    };
+    let entries = iterations.as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut messages = TokenUsage::default();
+    let mut total = TokenUsage::default();
+    let mut message_hourly = Some(0u64);
+    let mut compact_hourly = Some(0u64);
+    for entry in entries {
+        let part = TokenUsage::from_record(entry)?;
+        let subtotal = match entry.get("type")?.as_str()? {
+            "message" => {
+                messages = messages.checked_add(part)?;
+                &mut message_hourly
+            }
+            "compaction" => &mut compact_hourly,
+            _ => return None,
+        };
+        total = total.checked_add(part)?;
+        let hourly = hourly_writes(entry, invalid);
+        *subtotal = subtotal.zip(hourly).and_then(|(a, b)| a.checked_add(b));
+    }
+    if top != messages {
+        return None;
+    }
+    // Both sources describe the same message writes, never the compaction.
+    *invalid |= top_hourly.zip(message_hourly).is_some_and(|(a, b)| a != b);
+    let hourly = message_hourly
+        .or(top_hourly)
+        .zip(compact_hourly)
+        .and_then(|(a, b)| a.checked_add(b));
+    Some((total, hourly.filter(|_| !*invalid)))
+}
+
+// The top output covers only messages. Validate each detail against its
+// own output before combining disjoint scopes. Missing is not measured zero.
+fn scoped_reasoning(usage: &Value) -> Result<Option<u64>, ()> {
+    fn detail(v: &Value) -> Result<Option<u64>, ()> {
+        let output = v["output_tokens"].as_u64().ok_or(())?;
+        match v
+            .pointer("/output_tokens_details/thinking_tokens")
+            .filter(|n| !n.is_null())
+        {
+            Some(n) => n.as_u64().filter(|n| *n <= output).map(Some).ok_or(()),
+            None => Ok(None),
+        }
+    }
+    let top = detail(usage)?;
+    let Some(entries) = usage["iterations"].as_array() else {
+        return Ok(top);
+    };
+    let mut reported = top.is_some();
+    let mut messages = Some(0u64);
+    let mut compact = Some(0u64);
+    for entry in entries {
+        let slot = match entry["type"].as_str() {
+            Some("message") => &mut messages,
+            Some("compaction") => &mut compact,
+            _ => return Err(()),
+        };
+        let n = detail(entry)?;
+        reported |= n.is_some();
+        if entry["output_tokens"].as_u64() != Some(0) {
+            *slot = slot.zip(n).and_then(|(a, b)| a.checked_add(b));
+        }
+    }
+    if top.zip(messages).is_some_and(|(a, b)| a != b) {
+        return Err(());
+    }
+    Ok(top
+        .or(messages)
+        .zip(compact)
+        .and_then(|(a, b)| a.checked_add(b))
+        .filter(|_| reported))
+}
+
 impl Observation {
     fn from_line(line: &str) -> Option<Self> {
         if !line.contains("\"assistant\"") {
             return None;
         }
-        let record: Value = serde_json::from_str(line).ok()?;
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            // Preserve a coverage warning without retaining corrupted text.
+            return Some(Self::default());
+        };
         if record.get("type")?.as_str()? != "assistant" {
             return None;
         }
-        let message = record.get("message")?;
+        let message = &record["message"];
         if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
             return None;
         }
         let request = record.get("requestId").and_then(nonempty_id);
         let message_id = message.get("id").and_then(nonempty_id);
         let usage = message.get("usage");
-        if request.is_none() && message_id.is_none() && usage.is_none() {
-            return None;
-        }
         let at = record
             .get("timestamp")
             .and_then(Value::as_str)
             .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
             .map(|at| at.timestamp_millis());
+        let mut invalid_duration = false;
+        let measured = usage.and_then(|u| measured_details(u, &mut invalid_duration));
+        let is_final = matches!(
+            message.get("stop_reason").and_then(Value::as_str),
+            Some(
+                "end_turn"
+                    | "tool_use"
+                    | "max_tokens"
+                    | "stop_sequence"
+                    | "pause_turn"
+                    | "refusal"
+                    | "model_context_window_exceeded"
+                    | "compaction"
+            )
+        );
+        let reasoning = usage
+            .filter(|_| measured.is_some())
+            .map(scoped_reasoning)
+            .unwrap_or(Ok(None));
         Some(Self {
             at,
+            is_final,
+            reasoning: reasoning.ok().flatten(),
+            inconsistent: invalid_duration
+                || reasoning.is_err()
+                || (usage
+                    .and_then(|u| u.get("iterations"))
+                    .is_some_and(|v| !v.is_null())
+                    && measured.is_none()),
             request,
             message: message_id,
-            totals: usage.and_then(TokenUsage::from_record),
+            totals: measured.map(|(tokens, _)| tokens),
             model: message
                 .get("model")
                 .and_then(nonempty_id)
@@ -277,7 +449,7 @@ impl Observation {
                 .and_then(|usage| usage.get("speed"))
                 .and_then(nonempty_id)
                 .unwrap_or_default(),
-            write_1h: usage.and_then(hourly_writes),
+            write_1h: measured.and_then(|(_, hourly)| hourly),
         })
     }
 }
@@ -288,6 +460,7 @@ fn nonempty_id(id: &Value) -> Option<String> {
 
 #[derive(Default)]
 struct Transcript {
+    malformed: bool,
     offset: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
@@ -322,6 +495,10 @@ impl Transcript {
             self.offset += bytes as u64;
             if let Some(observation) = Observation::from_line(&line) {
                 self.observations.push(observation);
+            } else if line.contains("\"assistant\"")
+                && serde_json::from_str::<Value>(&line).is_err()
+            {
+                self.malformed = true;
             }
         }
         (self.len, self.modified, self.created) = (len, modified, created);
@@ -335,11 +512,18 @@ enum RequestKey<'a> {
     Message(&'a str),
 }
 
+#[derive(Default)]
 struct RequestUsage<'a> {
-    in_window: bool,
-    prior_output: Option<u64>,
+    latest: Option<i64>,
+    earliest: Option<i64>,
+    changed: bool,
+    is_final: bool,
+    inconsistent: bool,
+    reasoning: Option<u64>,
     best: Option<(i64, TokenUsage)>,
     best_conflicts: bool,
+    duration_conflict: bool,
+    reasoning_conflict: bool,
     incomplete_at: Option<i64>,
     model: Option<&'a str>,
     speed: Option<&'a str>,
@@ -357,59 +541,101 @@ fn merge_label<'a>(previous: &mut Option<&'a str>, label: &'a str) {
     }
 }
 
+// Never allow a third copy to hide a contradiction between two explicit values.
+fn merge_detail(old: &mut Option<u64>, new: Option<u64>, conflict: &mut bool) {
+    *conflict |= old.zip(new).is_some_and(|(a, b)| a != b);
+    *old = old.or(new).filter(|_| !*conflict);
+}
+
 impl<'a> RequestUsage<'a> {
-    fn add(&mut self, at: i64, start: i64, observation: &'a Observation) {
-        self.in_window |= at >= start;
+    fn add(&mut self, at: i64, observation: &'a Observation) {
+        self.latest = Some(self.latest.map_or(at, |old| old.max(at)));
         merge_label(&mut self.model, &observation.model);
         merge_label(&mut self.speed, &observation.speed);
-        if let Some(totals) = observation.totals {
-            if at < start {
-                self.prior_output = Some(self.prior_output.unwrap_or(0).max(totals.output));
-            }
-            // A request can appear across multiple streamed parts and copied
-            // transcripts. Use the largest cumulative output once.
-            let order = self
-                .best
-                .map_or(Ordering::Greater, |(previous_at, previous)| {
-                    (totals.output, at).cmp(&(previous.output, previous_at))
-                });
-            match order {
-                Ordering::Greater => {
-                    self.best = Some((at, totals));
-                    self.write_1h = observation.write_1h;
-                    self.best_conflicts = false;
-                }
-                Ordering::Equal => {
-                    if self.write_1h != observation.write_1h {
-                        self.write_1h = None;
-                    }
-                    self.best_conflicts |=
-                        self.best.is_some_and(|(_, previous)| previous != totals);
-                }
-                Ordering::Less => {}
-            }
-        } else {
+        self.inconsistent |= observation.inconsistent;
+        let Some(totals) = observation.totals else {
             self.incomplete_at = Some(self.incomplete_at.map_or(at, |previous| previous.max(at)));
+            return;
+        };
+        // A terminal observation supersedes even a larger provisional count.
+        // Equal, unmarked cumulative copies retain the first timestamp to
+        // prevent a later historical replay from moving them across midnight.
+        self.earliest = Some(self.earliest.map_or(at, |old| old.min(at)));
+        self.changed |= self.best.is_some_and(|(_, old)| old != totals);
+        let previous = self.best;
+        let order = previous.map_or(Ordering::Greater, |(previous_at, previous)| {
+            if observation.is_final && self.is_final && previous != totals {
+                self.inconsistent = true;
+            }
+            observation.is_final.cmp(&self.is_final).then_with(|| {
+                if observation.is_final {
+                    // The first complete terminal observation anchors the day.
+                    previous_at.cmp(&at)
+                } else {
+                    (totals.output, at).cmp(&(previous.output, previous_at))
+                }
+            })
+        });
+        // The prompt is fixed across streaming output updates. Reasoning is
+        // associated with a particular output and completion state.
+        if previous.is_some_and(|(_, p)| {
+            p.input == totals.input
+                && p.cache_read == totals.cache_read
+                && p.cache_creation == totals.cache_creation
+        }) {
+            merge_detail(
+                &mut self.write_1h,
+                observation.write_1h,
+                &mut self.duration_conflict,
+            );
+        } else if order == Ordering::Greater {
+            self.write_1h = observation.write_1h;
+            self.duration_conflict = false;
+        }
+        if previous.is_some_and(|(_, p)| p == totals && self.is_final == observation.is_final) {
+            merge_detail(
+                &mut self.reasoning,
+                observation.reasoning,
+                &mut self.reasoning_conflict,
+            );
+        } else if order == Ordering::Greater {
+            self.reasoning = observation.reasoning;
+            self.reasoning_conflict = false;
+        }
+        self.inconsistent |= self.duration_conflict || self.reasoning_conflict;
+        match order {
+            Ordering::Greater => {
+                self.best = Some((at, totals));
+                self.is_final = observation.is_final;
+                self.best_conflicts = false;
+            }
+            Ordering::Equal => {
+                self.best_conflicts |= previous.is_some_and(|(_, p)| p != totals);
+            }
+            Ordering::Less => {}
         }
     }
 
     fn totals(&self) -> Option<TokenUsage> {
         let (at, totals) = self.best?;
-        (!self.best_conflicts && self.incomplete_at.is_none_or(|incomplete| incomplete <= at))
-            .then_some(totals)
+        (!self.best_conflicts
+            && (self.is_final || self.incomplete_at.is_none_or(|incomplete| incomplete <= at)))
+        .then_some(totals)
     }
 }
 
 #[derive(Default)]
 struct Counter {
-    collect_sync: bool,
     transcripts: HashMap<PathBuf, Transcript>,
     cached: [Option<CachedWindow>; 2],
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct Summary {
-    rows: Vec<(String, u64, u64)>,
+    records: Vec<Record>,
+    gap: bool,
+    partial: bool,
+    inconsistent: bool,
     tokens: TokenUsage,
     models: Totals,
 }
@@ -430,13 +656,6 @@ impl CachedWindow {
 }
 
 impl Counter {
-    fn set_sync(&mut self, enabled: bool) {
-        if self.collect_sync != enabled {
-            self.collect_sync = enabled;
-            self.cached = [None, None];
-        }
-    }
-
     fn poll(&mut self, root: &Path, day: NaiveDate) -> io::Result<Option<Summary>> {
         let start = local_midnight(day);
         let end = day.succ_opt().and_then(local_midnight);
@@ -518,7 +737,8 @@ impl Counter {
             }
         }
         let window = start..end;
-        let mut requests = HashMap::new();
+        let mut requests = HashMap::<_, RequestUsage>::new();
+        let mut summary = Summary::default();
         let mut has_usage_data = false;
         for transcript in self.transcripts.values() {
             let recent_file = transcript
@@ -526,13 +746,24 @@ impl Counter {
                 .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
                 .and_then(|modified| i64::try_from(modified.as_millis()).ok())
                 .is_none_or(|modified| modified >= start);
+            summary.gap |=
+                recent_file && (transcript.malformed || transcript.offset < transcript.len);
             for observation in &transcript.observations {
                 let Some(at) = observation.at else {
-                    if recent_file {
-                        return None;
-                    }
+                    summary.gap |= recent_file;
                     continue;
                 };
+                if at >= end {
+                    continue;
+                }
+                if observation
+                    .message
+                    .as_deref()
+                    .is_some_and(|id| aliases.get(id) == Some(&None))
+                {
+                    summary.inconsistent |= window.contains(&at);
+                    continue;
+                }
                 let key = if let Some(request) = observation.request.as_deref() {
                     Some(RequestKey::Request(request))
                 } else if let Some(message) = observation.message.as_deref() {
@@ -544,81 +775,104 @@ impl Counter {
                     None
                 };
                 let Some(key) = key else {
-                    if window.contains(&at) {
-                        return None;
-                    }
+                    summary.gap |= window.contains(&at);
                     continue;
                 };
-                if at >= end {
-                    continue;
-                }
-                has_usage_data |= observation.totals.is_some();
-                requests
-                    .entry(key)
-                    .or_insert(RequestUsage {
-                        in_window: false,
-                        prior_output: None,
-                        best: None,
-                        best_conflicts: false,
-                        incomplete_at: None,
-                        model: None,
-                        speed: None,
-                        write_1h: None,
-                    })
-                    .add(at, start, observation);
+                has_usage_data |= observation.totals.is_some() || window.contains(&at);
+                requests.entry(key).or_default().add(at, observation);
             }
         }
-        if !has_usage_data {
+        if !has_usage_data && !summary.inconsistent && !summary.gap {
             return None;
         }
-        requests
-            .iter()
-            .filter(|(_, request)| request.in_window)
-            .try_fold(Summary::default(), |mut summary, (key, request)| {
-                let mut usage = request.totals()?;
-                // Anthropic prices Haiku 5.5 by the original prompt of each
-                // request, even when only its output crosses a reset.
-                let prompt = usage.input + usage.cache_read + usage.cache_creation;
-                // A streamed response can span midnight or a quota reset. Its
-                // input and cache belong to the first observed usage only.
-                let write_1h = if let Some(previous) = request.prior_output {
-                    usage = TokenUsage {
-                        output: usage.output.checked_sub(previous)?,
-                        ..TokenUsage::default()
-                    };
-                    Some(0)
-                } else {
-                    request.write_1h
-                };
-                summary.tokens = summary.tokens.checked_add(usage)?;
-                if self.collect_sync && usage.gross() > 0 {
-                    let id = match key {
-                        RequestKey::Request(id) => format!("request:{id}"),
-                        RequestKey::Message(id) => format!("message:{id}"),
-                    };
-                    summary
-                        .rows
-                        .push((id, usage.without_cache(), usage.gross()));
+        let mut by_request = HashMap::<_, Vec<String>>::new();
+        for (message, request) in aliases {
+            if let Some(request) = request {
+                by_request
+                    .entry(request)
+                    .or_default()
+                    .push(format!("message:{message}"));
+            }
+        }
+
+        // The ledger also receives yesterday's winners. Reconcile before
+        // filtering, including a response that started before local midnight.
+        let history_start = DateTime::from_timestamp_millis(start)
+            .and_then(|at| at.with_timezone(&Local).date_naive().pred_opt())
+            .and_then(local_midnight)
+            .unwrap_or(start);
+        for (key, request) in requests {
+            let Some(usage) = request.totals() else {
+                if request.latest.is_some_and(|at| window.contains(&at)) {
+                    summary.gap = true;
+                    summary.inconsistent |= request.best_conflicts || request.inconsistent;
                 }
-                let hourly = write_1h.unwrap_or_default();
-                let model = match (write_1h, request.speed) {
-                    (None, _) | (_, Some("")) => "",
-                    _ if request.model == Some("claude-haiku-5-5") && prompt > 100_000 => {
-                        "claude-haiku-5-5-long"
-                    }
-                    _ => request.model.unwrap_or_default(),
-                };
-                summary.models.add(
-                    model,
-                    request.speed.unwrap_or_default(),
-                    usage.input,
-                    usage.cache_read,
-                    usage.output,
-                    usage.cache_creation - hourly,
-                    hourly,
-                );
-                Some(summary)
-            })
+                continue;
+            };
+            let (mut at, _) = request.best?;
+            if !request.is_final && !request.changed {
+                at = request.earliest?;
+            }
+            if at < history_start {
+                continue;
+            }
+            let (id, mut aliases) = match key {
+                RequestKey::Request(id) => (
+                    format!("request:{id}"),
+                    by_request.remove(id).unwrap_or_default(),
+                ),
+                RequestKey::Message(id) => (format!("message:{id}"), Vec::new()),
+            };
+            aliases.sort_unstable();
+            let write_1h = request.write_1h;
+            let inconsistent =
+                request.inconsistent || request.model == Some("") || request.speed == Some("");
+            let partial = !request.is_final;
+            summary.records.push(Record {
+                id,
+                aliases,
+                at,
+                model: request.model.unwrap_or_default().to_owned(),
+                speed: request.speed.unwrap_or_default().to_owned(),
+                gross: usage.gross(),
+                read: Some(usage.cache_read),
+                output: Some(usage.output),
+                write: Some(usage.cache_creation),
+                write60: write_1h,
+                reasoning: request.reasoning,
+                provisional: !request.is_final,
+                legacy: false,
+                partial,
+                inconsistent,
+            });
+            if at < start {
+                continue;
+            }
+            summary.inconsistent |= inconsistent;
+            summary.partial |= partial;
+            summary.tokens = summary.tokens.checked_add(usage)?;
+            let prompt = usage.input + usage.cache_read + usage.cache_creation;
+            let hourly = write_1h.unwrap_or_default();
+            let model = match (write_1h, request.speed) {
+                (None, _) | (_, Some("")) => "",
+                _ if request.model == Some("claude-haiku-5-5") && prompt > 100_000 => {
+                    "claude-haiku-5-5-long"
+                }
+                _ => request.model.unwrap_or_default(),
+            };
+            summary.models.add(
+                model,
+                request.speed.unwrap_or_default(),
+                usage.input,
+                usage.cache_read,
+                usage.output,
+                usage.cache_creation - hourly,
+                hourly,
+            );
+        }
+        summary.partial |= summary.gap;
+        summary.records.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Some(summary)
     }
 }
 
@@ -680,6 +934,119 @@ mod tests {
     }
 
     #[test]
+    fn audited_a_r1_final_copies_and_asymmetric_pc_ids_count_once() {
+        // 2.1.345, 2026-12-13 UTC-03. Only the audited counters and aliases.
+        let line = |uuid: &str, timestamp: &str| {
+            let mut usage = serde_json::json!({
+                "input_tokens":2, "cache_creation_input_tokens":2667,
+                "cache_read_input_tokens":190035, "output_tokens":1694,
+                "cache_creation":{"ephemeral_5m_input_tokens":0, "ephemeral_1h_input_tokens":2667}
+            });
+            let mut iteration = usage.clone();
+            iteration["type"] = "message".into();
+            usage["iterations"] = serde_json::json!([iteration]);
+            usage["output_tokens_details"] = serde_json::json!({"thinking_tokens":688});
+            serde_json::json!({
+               "type":"assistant", "version":"2.1.345", "requestId":"A-R1", "uuid":uuid,
+               "timestamp":timestamp, "message":{"model":"claude-sonnet-5-5","id":"A-M1",
+                   "stop_reason":"end_turn", "usage":usage}
+            })
+        };
+        let a = line("A-L1", "2026-12-13T23:04:09.113-03:00");
+        let b = line("A-L2", "2026-12-13T23:04:09.741-03:00");
+        let mut counter = Counter::default();
+        counter
+            .transcripts
+            .insert("first".into(), observations(&[a.clone(), b.clone()]));
+        counter
+            .transcripts
+            .insert("copy".into(), observations(&[a, b.clone()]));
+        let at = DateTime::parse_from_rfc3339("2026-12-13T23:04:09.741-03:00").unwrap();
+        let end = at.timestamp_millis() + 1;
+        let day = at.with_timezone(&Local).date_naive();
+        let result = counter.summarize(end - 1000, end).unwrap();
+        assert!(!result.partial && !result.inconsistent);
+        assert_eq!(result.tokens.gross(), 194_398);
+        assert_eq!(result.tokens.without_cache(), 4_363);
+        assert_eq!(result.records.len(), 1);
+        let r = &result.records[0];
+        assert_eq!(r.id, "request:A-R1");
+        assert_eq!(r.aliases, vec!["message:A-M1"]);
+        assert_eq!(r.reasoning, Some(688));
+        assert_eq!(r.write60, Some(2667));
+        // A-L1 and A-L2 are identical terminal copies. A-L1 is the earliest
+        // valid completion (.113), while the old reader selected A-L2 (.741).
+        assert_eq!(r.at, end - 1 - 628);
+        let mut other = b;
+        other["requestId"] = Value::Null;
+        counter.transcripts.clear();
+        counter
+            .transcripts
+            .insert("other".into(), observations(&[other]));
+        let mut records = counter.summarize(end - 1000, end).unwrap().records;
+        records.extend(result.records);
+        let stats = crate::ledger::summarize(records, day);
+        assert_eq!(
+            (stats.gross, stats.net, stats.count),
+            (194_398, Some(4_363), 1)
+        );
+        assert_eq!(totals_from_stats(stats), Some(result.tokens));
+    }
+
+    #[test]
+    fn smaller_terminal_usage_supersedes_provisional_and_equal_distinct_responses_remain() {
+        let mut first = event(10, Some("a"), "x", 99);
+        first["message"]["stop_reason"] = Value::Null;
+        let mut last = event(20, None, "x", 2);
+        last["message"]["stop_reason"] = "tool_use".into();
+        let mut other = event(20, Some("b"), "y", 2);
+        other["message"]["stop_reason"] = "max_tokens".into();
+        let mut counter = Counter::default();
+        counter
+            .transcripts
+            .insert("file".into(), observations(&[first, last, other]));
+        let pending = counter.summarize(10, 20).unwrap();
+        assert!(pending.partial && pending.records[0].provisional);
+        let result = counter.summarize(10, 21).unwrap();
+        assert!(!result.partial && !result.inconsistent);
+        assert_eq!(result.records.len(), 2);
+        assert_eq!(result.tokens.gross(), 202);
+        assert_eq!(result.tokens.output, 4);
+    }
+
+    #[test]
+    fn compaction_iterations_include_all_categories_exactly_once() {
+        let mut value = event(1, Some("a"), "x", 5);
+        let usage = &mut value["message"]["usage"];
+        let mut message = usage.clone();
+        message["type"] = "message".into();
+        usage["iterations"] = serde_json::json!([{
+            "type":"compaction","input_tokens":10,"cache_read_input_tokens":30,
+            "cache_creation_input_tokens":20,"output_tokens":40
+        }, message]);
+        let (tokens, _) = measured_usage(usage).unwrap();
+        assert_eq!((tokens.gross(), tokens.without_cache()), (204, 84));
+        usage["iterations"][0]["type"] = "unknown".into();
+        assert_eq!(measured_usage(usage), None);
+        usage["iterations"][0]["type"] = "compaction".into();
+        usage["iterations"][0]["cache_read_input_tokens"] = Value::Null;
+        assert_eq!(measured_usage(usage), None);
+    }
+
+    #[test]
+    fn malformed_assistant_does_not_hide_the_valid_responses_or_look_complete() {
+        let mut file = observations(&[event(105, None, "valid", 2)]);
+        file.observations
+            .push(Observation::from_line(r#"{"type":"assistant","message":"#).unwrap());
+        let mut counter = Counter::default();
+        counter.transcripts.insert("file".into(), file);
+        let summary = counter.summarize(100, 200).unwrap();
+        assert!(summary.gap);
+        assert_eq!(summary.tokens.gross(), 101);
+        assert_eq!(summary.records.len(), 1);
+    }
+
+    #[test]
     fn deduplicates_stream_parts_clones_and_message_only_records() {
         let mut counter = Counter::default();
         let mut refined = event(108, None, "msg", 10);
@@ -715,17 +1082,18 @@ mod tests {
         );
         assert_eq!(totals.without_cache(), 31);
         assert_eq!(totals.gross(), 212);
-        assert!(counter.summarize(100, 200).unwrap().rows.is_empty());
-        counter.set_sync(true);
-        let mut rows = counter.summarize(100, 200).unwrap().rows;
-        rows.sort();
+        let summary = counter.summarize(100, 200).unwrap();
+        let rows: Vec<_> = summary
+            .records
+            .iter()
+            .filter(|r| r.at >= 100)
+            .map(|r| (r.id.as_str(), r.gross - r.read.unwrap(), r.gross))
+            .collect();
         assert_eq!(
             rows,
-            vec![
-                ("message:distinct".into(), 12, 102),
-                ("request:request".into(), 19, 110),
-            ]
+            vec![("message:distinct", 12, 102), ("request:request", 19, 110)]
         );
+        assert!(summary.partial);
     }
 
     #[test]
@@ -740,6 +1108,8 @@ mod tests {
         let mut second = event(103, Some("req2"), "msg2", 6);
         second["message"]["model"] = "claude-sonnet-5-5".into();
         second["message"]["usage"]["speed"] = "standard".into();
+        second["message"]["usage"]["cache_creation"] =
+            serde_json::json!({"ephemeral_5m_input_tokens":7});
         let mut counter = Counter::default();
         counter.transcripts.insert(
             "first".into(),
@@ -752,7 +1122,7 @@ mod tests {
         assert_eq!(summary.models, expected);
         assert_eq!(summary.tokens.without_cache(), 32);
         let mut after_reset = Totals::default();
-        after_reset.add("claude-opus-5-5", "fast", 0, 0, 6, 0, 0);
+        after_reset.add("claude-opus-5-5", "fast", 2, 90, 8, 2, 5);
         after_reset.add("claude-sonnet-5-5", "standard", 2, 90, 6, 7, 0);
         assert_eq!(counter.summarize(101, 104).unwrap().models, after_reset);
     }
@@ -763,6 +1133,8 @@ mod tests {
             let mut part = event(at, Some(id), id, output);
             part["message"]["model"] = "claude-haiku-5-5".into();
             part["message"]["usage"]["cache_read_input_tokens"] = Value::from(read);
+            part["message"]["usage"]["cache_creation"] =
+                serde_json::json!({"ephemeral_5m_input_tokens":7});
             part
         };
         let mut counter = Counter::default();
@@ -779,7 +1151,7 @@ mod tests {
         expected.add("claude-haiku-5-5-long", "", 2, 99_992, 12, 7, 0);
         assert_eq!(counter.summarize(100, 103).unwrap().models, expected);
         let mut after_reset = Totals::default();
-        after_reset.add("claude-haiku-5-5-long", "", 0, 0, 8, 0, 0);
+        after_reset.add("claude-haiku-5-5-long", "", 2, 99_992, 12, 7, 0);
         assert_eq!(counter.summarize(102, 103).unwrap().models, after_reset);
     }
 
@@ -798,14 +1170,15 @@ mod tests {
     }
 
     #[test]
-    fn streamed_output_crossing_midnight_counts_only_growth_in_the_new_day() {
+    fn streamed_response_crossing_midnight_is_assigned_to_its_final_day() {
         let midnight = local_midnight(Local::now().date_naive()).unwrap();
         let mut first = event(midnight - 1, Some("r"), "msg", 3);
         first["message"]["model"] = "claude-opus-5-5".into();
         first["message"]["usage"]["cache_creation"] = serde_json::json!({
             "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 7
         });
-        let last = event(midnight, None, "msg", 10);
+        let mut last = event(midnight, None, "msg", 10);
+        last["message"]["stop_reason"] = "tool_use".into();
         let mut counter = Counter::default();
         counter.transcripts.insert(
             "file".into(),
@@ -816,22 +1189,27 @@ mod tests {
                 event(midnight + 1, Some("r"), "msg", 3),
             ]),
         );
-        counter.set_sync(true);
         let before = counter.summarize(midnight - 1, midnight).unwrap();
         let after = counter.summarize(midnight, midnight + 2).unwrap();
-        assert_eq!(after.rows, vec![("request:r".into(), 7, 7)]);
+        assert_eq!(after.records.len(), 1);
+        assert_eq!(after.records[0].at, midnight);
+        assert!(!after.records[0].provisional);
+        assert_eq!(after.records[0].aliases, vec!["message:msg"]);
         let whole = counter.summarize(midnight - 1, midnight + 2).unwrap();
-        assert_eq!(before.tokens.output, 3);
+        assert!(before.partial);
         assert_eq!(
             after.tokens,
             TokenUsage {
-                output: 7,
-                ..TokenUsage::default()
+                input: 2,
+                cache_creation: 7,
+                cache_read: 90,
+                output: 10,
             }
         );
-        assert_eq!(before.tokens.checked_add(after.tokens), Some(whole.tokens));
+        assert_eq!(after.tokens, whole.tokens);
         let mut models = Totals::default();
-        models.add("claude-opus-5-5", "", 0, 0, 7, 0, 0);
+        // The unchanged prompt already carried explicit one-hour writes.
+        models.add("claude-opus-5-5", "", 2, 90, 10, 0, 7);
         assert_eq!(after.models, models);
     }
 
@@ -862,7 +1240,7 @@ mod tests {
         counter
             .transcripts
             .insert("first".into(), observations(&[settled, conflicting]));
-        assert_eq!(counter.summarize(100, 200), None);
+        assert!(counter.summarize(100, 200).unwrap().inconsistent);
         counter.transcripts.insert(
             "second".into(),
             observations(&[event(108, Some("request"), "msg", 10)]),
@@ -889,7 +1267,7 @@ mod tests {
                 incomplete.clone(),
             ]),
         );
-        assert_eq!(counter.summarize(100, 200), None);
+        assert!(counter.summarize(100, 200).unwrap().gap);
 
         let mut synthetic = event(110, None, "synthetic", 100);
         synthetic["message"]["model"] = "<synthetic>".into();
@@ -921,7 +1299,10 @@ mod tests {
         file.flush().unwrap();
 
         let mut counter = Counter::default();
-        assert_eq!(counter.poll(&root, day).unwrap(), Some(Summary::default()));
+        assert_eq!(
+            counter.poll(&root, day).unwrap().unwrap().tokens,
+            TokenUsage::default()
+        );
         writeln!(file).unwrap();
         file.flush().unwrap();
         assert_eq!(
@@ -942,15 +1323,19 @@ mod tests {
                 .without_cache(),
             21
         );
-        counter.set_sync(true);
         let sample = counter.poll(&root, day).unwrap().unwrap();
-        assert_eq!(sample.rows, vec![("message:new".into(), 21, 111)]);
+        assert!(sample
+            .records
+            .iter()
+            .any(|r| r.id == "message:new" && r.gross == 111));
         assert_eq!(counter.poll(&root, day).unwrap().unwrap(), sample);
-        counter.set_sync(false);
-        assert!(counter.poll(&root, day).unwrap().unwrap().rows.is_empty());
         assert_eq!(
-            counter.poll(&root, day.succ_opt().unwrap()).unwrap(),
-            Some(Summary::default())
+            counter
+                .poll(&root, day.succ_opt().unwrap())
+                .unwrap()
+                .unwrap()
+                .tokens,
+            TokenUsage::default()
         );
 
         drop(file);
@@ -1021,7 +1406,7 @@ mod tests {
             counter
                 .totals_at(&root, moment(100) + fraction, moment(200))
                 .unwrap(),
-            Some(21) // 19 from the new request plus 5 - 3 streamed tokens.
+            Some(33) // Both responses complete inside this interval.
         );
         assert_eq!(
             counter
@@ -1052,5 +1437,205 @@ mod tests {
             None
         );
         fs::remove_dir(root).unwrap();
+    }
+
+    fn terminal_sample(at: i64) -> Value {
+        let mut row = event(at, Some("r"), "m", 8);
+        row["message"]["stop_reason"] = "tool_use".into();
+        row["message"]["usage"]["cache_creation_input_tokens"] = 100.into();
+        row
+    }
+
+    fn cold_summary(rows: &[Value], start: i64, end: i64) -> Summary {
+        // No persisted ledger or previous poll may hide a lost final observation.
+        let mut counter = Counter::default();
+        counter
+            .transcripts
+            .insert("fresh".into(), observations(rows));
+        counter.summarize(start, end).unwrap()
+    }
+
+    fn assert_terminal(summary: &Summary, at: i64, conflict: bool) {
+        assert_eq!(
+            (
+                summary.tokens.gross(),
+                summary.tokens.without_cache(),
+                summary.records.len()
+            ),
+            (200, 110, 1)
+        );
+        let r = &summary.records[0];
+        assert_eq!(r.id, "request:r");
+        assert_eq!(r.aliases, ["message:m"]);
+        assert_eq!(r.at, at);
+        assert_eq!(
+            (summary.partial, summary.gap, summary.inconsistent),
+            (false, false, conflict)
+        );
+        assert_eq!(
+            (r.provisional, r.partial, r.inconsistent),
+            (false, false, conflict)
+        );
+    }
+
+    #[test]
+    fn regression_v2_final_survives_incomplete_followup_on_cold_scan() {
+        for missing in [true, false] {
+            let mut later = terminal_sample(120);
+            later["requestId"] = Value::Null;
+            if missing {
+                later["message"].as_object_mut().unwrap().remove("usage");
+            } else {
+                later["message"]["usage"]["output_tokens"] = Value::Null;
+            }
+            let rows = [terminal_sample(110), later];
+            for ordered in [rows.clone(), [rows[1].clone(), rows[0].clone()]] {
+                assert_terminal(&cold_summary(&ordered, 100, 200), 110, false);
+            }
+        }
+    }
+
+    #[test]
+    fn regression_v2_iteration_ttl_survives_absent_top_level_duration() {
+        let mut row = terminal_sample(110);
+        let usage = &mut row["message"]["usage"];
+        let mut iteration = usage.clone();
+        iteration["type"] = "message".into();
+        iteration["cache_creation"] = serde_json::json!({"ephemeral_1h_input_tokens":100});
+        usage["iterations"] = serde_json::json!([iteration]);
+        let summary = cold_summary(&[row], 100, 200);
+        assert_terminal(&summary, 110, false);
+        assert_eq!(summary.records[0].write60, Some(100));
+    }
+
+    #[test]
+    fn regression_v2_compatible_final_copies_keep_known_details() {
+        let mut first = terminal_sample(110);
+        first["message"]["usage"]["cache_creation"] =
+            serde_json::json!({"ephemeral_1h_input_tokens":100});
+        first["message"]["usage"]["output_tokens_details"] =
+            serde_json::json!({"thinking_tokens":3});
+        for rows in [
+            [first.clone(), terminal_sample(120)],
+            [terminal_sample(120), first],
+        ] {
+            let summary = cold_summary(&rows, 100, 200);
+            let r = &summary.records[0];
+            assert_eq!((r.write60, r.reasoning), (Some(100), Some(3)));
+            assert_terminal(&summary, 110, false);
+        }
+    }
+
+    #[test]
+    fn regression_v2_conflicting_final_cache_durations_are_flagged() {
+        let mut first = terminal_sample(110);
+        let mut next = terminal_sample(120);
+        first["message"]["usage"]["cache_creation"] =
+            serde_json::json!({"ephemeral_1h_input_tokens":100});
+        next["message"]["usage"]["cache_creation"] =
+            serde_json::json!({"ephemeral_1h_input_tokens":0});
+        for rows in [[first.clone(), next.clone()], [next, first]] {
+            let summary = cold_summary(&rows, 100, 200);
+            assert!(summary.inconsistent);
+            assert_terminal(&summary, 110, true);
+        }
+    }
+
+    #[test]
+    fn regression_v2_replayed_final_keeps_first_valid_completion_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let midnight = local_midnight(day).unwrap();
+        let rows = [
+            terminal_sample(midnight - 1000),
+            terminal_sample(midnight + 1000),
+        ];
+        let summary = cold_summary(&rows, midnight - 2000, midnight + 2000);
+        assert_terminal(&summary, midnight - 1000, false);
+        let today = cold_summary(&rows, midnight, midnight + 2000);
+        assert_eq!(today.tokens.gross(), 0);
+        assert!(!today.partial && !today.inconsistent);
+        assert_eq!(today.records.len(), 1);
+        assert_eq!(today.records[0].at, midnight - 1000);
+    }
+
+    #[test]
+    fn audit3_f_complete_then_incomplete_both_orders() {
+        let mut first = terminal_sample(110);
+        first["message"]["usage"] = serde_json::json!({"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":40});
+        for missing in [true, false] {
+            let mut later = first.clone();
+            later["timestamp"] = event(120, None, "m", 0)["timestamp"].clone();
+            later["message"]["stop_reason"] = Value::Null;
+            if missing {
+                later["message"].as_object_mut().unwrap().remove("usage");
+            } else {
+                later["message"]["usage"]["output_tokens"] = Value::Null;
+            }
+            for rows in [[first.clone(), later.clone()], [later, first.clone()]] {
+                let summary = cold_summary(&rows, 100, 200);
+                assert_eq!(
+                    (
+                        summary.tokens.gross(),
+                        summary.tokens.without_cache(),
+                        summary.records.len()
+                    ),
+                    (100, 70, 1)
+                );
+                assert_eq!(summary.records[0].at, 110);
+                assert!(!summary.inconsistent && !summary.partial);
+            }
+        }
+    }
+
+    fn scoped_fixture() -> Value {
+        let mut r = terminal_sample(110);
+        let u = &mut r["message"]["usage"];
+        *u = serde_json::json!({"input_tokens":1,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":1});
+        let mut it = u.clone();
+        it["type"] = "message".into();
+        it["cache_creation"] =
+            serde_json::json!({"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100});
+        u["iterations"] = serde_json::json!([it]);
+        r
+    }
+    #[test]
+    fn audit3_g_only_iteration_knows_hourly_creation() {
+        let summary = cold_summary(&[scoped_fixture()], 100, 200);
+        assert_eq!(
+            (
+                summary.tokens.gross(),
+                summary.tokens.without_cache(),
+                summary.records[0].write60
+            ),
+            (102, 102, Some(100))
+        );
+        assert!(!summary.inconsistent && !summary.partial);
+    }
+    #[test]
+    fn audit3_reasoning_matches_own_output_before_compaction() {
+        for (top, msg, compact, expected, conflict) in [
+            (2, 1, 3, None, true),
+            (1, 2, 3, None, true),
+            (1, 1, 10, None, true),
+            (1, 0, 3, None, true),
+            (1, 1, 3, Some(4), false),
+        ] {
+            let mut row = scoped_fixture();
+            let u = &mut row["message"]["usage"];
+            u["output_tokens_details"] = serde_json::json!({"thinking_tokens":top});
+            u["iterations"][0]["output_tokens_details"] =
+                serde_json::json!({"thinking_tokens":msg});
+            u["iterations"].as_array_mut().unwrap().push(serde_json::json!({"type":"compaction","input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9,"output_tokens_details":{"thinking_tokens":compact}}));
+            let summary = cold_summary(&[row], 100, 200);
+            let record = &summary.records[0];
+            assert_eq!(
+                (record.gross, record.output, record.write60),
+                (111, Some(10), Some(100))
+            );
+            assert_eq!(
+                (record.reasoning, summary.inconsistent),
+                (expected, conflict)
+            );
+        }
     }
 }

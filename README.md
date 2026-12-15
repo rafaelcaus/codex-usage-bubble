@@ -43,44 +43,51 @@ Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** p
 - **Barras** empilha os dois serviços e mostra os limites disponíveis.
 - **Faixa** usa uma linha horizontal com o essencial de cada serviço.
 
-Nos três formatos, a cota mostra a porcentagem restante. O valor em turquesa indica os tokens usados hoje. Quando há sincronização, o cartão indica a soma dos PCs ou sinaliza uma leitura parcial. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
+Nos três formatos, a cota mostra a porcentagem restante. O valor em turquesa inclui a leitura de cache de hoje. A indicação “Parcial com cache” sinaliza lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
 
 ## Escolher o que aparece
 
 Botão direito na bolha → **Abrir configurações → Informações**:
 - Quando renova.
 - Segundo limite, quando fornecido pelo serviço.
-- Tokens de hoje sem leitura de cache.
-- Média bruta de 7 dias da conta do Codex, no painel de detalhes.
+- Tokens de hoje com leitura de cache.
+- Média de 7 dias informada pela conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
 
 Em **Geral**, ative **Só no Codex e Claude** para manter o widget visível sobre os dois aplicativos de desktop. Desative a opção para deixá-lo visível sobre outros aplicativos também.
 
 As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mantém o nome e o anel.
 
-**Codex** mostra no cartão a entrada sem cache mais a saída desde a meia-noite local. O resumo mostra separadamente o último dia bruto informado pela conta, com a data do serviço, e o total acumulado em todos os dispositivos. Esses números vêm de `account/usage/read` e podem chegar com atraso. Enquanto o dia atual estiver pendente, o resumo mostra “Aguardando atualização”. A soma local pode ter outra data de corte e já estar incluída na conta.
+## Como interpretar a medição
 
-**Claude Pro** mostra os limites compartilhados da conta e os tokens de entrada, gravação de cache e saída deste PC, excluindo a leitura de cache. O indicador do plano informa percentuais e prazos. A contagem de tokens vem dos registros locais do Claude Code.
+| Serviço | Total registrado no cartão | Sem leitura de cache, nos detalhes |
+|---|---|---|
+| Codex | Entrada total + saída | Entrada total − leitura + saída |
+| Claude Code | Entrada comum + criação + leitura + saída | Entrada comum + criação + saída |
 
-**Configurações → Geral → Sincronizar PCs · Tailscale** conecta a um receptor configurado previamente na mesma conta Tailscale. A versão instalada aparece no topo da janela e o estado da conexão fica abaixo do botão. A conexão é aplicada imediatamente. No segundo PC, selecione o nome do receptor e confirme. A cada 15 segundos o widget troca apenas os contadores diários dos dois serviços, horários e hashes dos IDs. As duas máquinas devem usar as mesmas contas de consumo e o mesmo fuso. O resumo mostra a idade da amostra mais antiga. Uma amostra retida por 3 minutos ou mais fica marcada como parcial. Só entram registros locais disponíveis no dia. Reiniciar sem o outro PC conectado perde a amostra remota até reconectar.
+No Codex, a escrita de cache já pertence à entrada. O raciocínio já pertence à saída. Campos opcionais desconhecidos aparecem como não informados. A porcentagem restante vem do serviço. O resumo também identifica os tokens informados pela conta do Codex via `account/usage/read`. Esse agregado pode ter outra abrangência, data e metodologia. Ele fica fora da soma dos registros.
+
+O leitor usa o horário local do Windows. Atribui a resposta ao dia do primeiro encerramento válido. Cópias posteriores podem preencher detalhes ausentes. Valores incompatíveis sinalizam inconsistência. Observações provisórias aparecem com cobertura parcial. Os PCs trocam registros de hoje e ontem. Para reconhecer cópias mais antigas neste PC, o leitor consulta os identificadores de respostas concluídas nos históricos locais anteriores. Os arquivos diários em `%LOCALAPPDATA%\ClaudeCodeUsageBubble\measurements-v2` preservam os contadores locais, horários, modelo, origem, qualidade e identificadores transformados por hash. Não armazenam texto das conversas. O histórico fica no perfil do Windows, separado por serviço. A troca de conta no mesmo perfil pode misturar medições.
+
+**Configurações → Geral → Sincronizar PCs · Tailscale** conecta a um receptor configurado previamente na mesma conta Tailscale. A versão instalada aparece no topo da janela e o estado da conexão fica abaixo do botão. A conexão é aplicada imediatamente. No segundo PC, selecione o nome do receptor e confirme. A cada 15 segundos o widget troca apenas os contadores por resposta dos dois serviços, a qualidade, os horários e os hashes dos IDs e seus vínculos. As duas máquinas devem usar as mesmas contas de consumo e o mesmo fuso. O resumo mostra a idade da amostra mais antiga. Uma amostra retida por 3 minutos ou mais fica marcada como parcial. Atualize ambos para o protocolo V2. A versão anterior usa totais incompatíveis e fica fora da união. Reiniciar sem o outro PC conectado perde a amostra remota até reconectar.
 
 Para preparar o receptor, use o ID estável do cliente em Peer do comando tailscale status --json. Salve {"peer_id":"ID_DO_CLIENTE","server":true} em %LOCALAPPDATA%\ClaudeCodeUsageBubble\pc-sync.json e reinicie o widget. Com a porta 47629 livre e o computador local confiável, use `tailscale serve --bg --tcp=47629 --proxy-protocol=1 tcp://127.0.0.1:47629`. O receptor confia no cabeçalho PROXY v1 do encaminhador local e verifica o IPv4 Tailscale do dispositivo pareado. Não use Funnel. Para desativar o encaminhamento use `tailscale serve --tcp=47629 off` além de desligar a sincronização no menu. Não exponha essa porta local em redes públicas.
 
-**Sincronizar PCs → Pasta privada** é uma alternativa opcional. Selecione em cada PC a mesma pasta privada já sincronizada, com as mesmas contas e fuso. O widget cria arquivos diários em WidgetClaudeCodex-v1, separados por serviço e computador. Eles contêm contagens, horários e identificadores resumidos por hash, legíveis por quem tiver acesso à pasta. Nenhuma conversa ou chave é copiada. A coleta inclui os dois serviços mesmo se o cartão estiver oculto. O menu permite desligar sem apagar o histórico.
+**Sincronizar PCs → Pasta privada** é uma alternativa opcional. Selecione em cada PC a mesma pasta privada já sincronizada, com as mesmas contas e fuso. O widget cria arquivos diários em WidgetClaudeCodex-v2, separados por serviço e computador. Eles contêm contagens, horários e identificadores resumidos por hash, legíveis por quem tiver acesso à pasta. Nenhuma conversa ou chave é copiada. A coleta inclui os dois serviços mesmo se o cartão estiver oculto. O menu permite desligar sem apagar o histórico.
 
-A sincronização consulta a pasta a cada 30 segundos. O cartão soma os registros disponíveis de hoje sem leitura do cache e usa a maior cópia por ID de sessão do Codex ou solicitação do Claude. O resumo mostra o número de PCs e a idade da amostra mais antiga em minutos. Computadores ausentes, IDs diferentes para a mesma atividade, troca de conta e registros incompletos podem alterar a soma. Ela não é somada ao bruto oficial. Os ciclos permanecem locais.
+A sincronização consulta a pasta a cada 30 segundos. IDs sem vínculo conhecido entre as cópias, registros ausentes e PCs desconectados podem afetar os totais. Os modelos e ciclos permanecem locais.
 
-**Ver detalhes do consumo** abre em **Resumo**. Consulte **Hoje no PC** ou **Ciclos no PC** para ver o detalhamento local. Expanda **Por modelo** para consultar as entradas, as saídas e o cache de cada modelo.
+**Ver detalhes do consumo** abre em **Resumo**. A aba **Composição** mostra entrada, leitura, escrita, saída e raciocínio quando disponíveis. Expanda **Por modelo neste PC** para consultar os registros locais. A aba **Ciclos no PC** depende dos arquivos originais disponíveis.
 
 Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [taxas de créditos do Codex](https://learn.chatgpt.com/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 13/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
 
-O widget assume velocidade padrão quando ausente e gravação de 5 minutos em registros antigos do Claude sem duração. Se faltar um peso, a leitura local volta ao total sem leitura de cache e o painel indica a lacuna. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
+O widget assume velocidade padrão quando ausente. No Claude, usa a duração da gravação de cache informada no registro ou nas iterações. Se a duração não puder ser determinada, conserva o volume e omite a estimativa que depende dela. Quando falta um peso, a estimativa fica indisponível e o cartão mantém o total registrado. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
 Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. Sessões remotas sem registros neste PC ficam fora desses totais.
 
-No Codex, cada arquivo mantém a identidade inicial da sessão mesmo quando um subagente herda cabeçalhos do pai. O contador soma variações do acumulado e ignora repetições. Quando disponível, o total bruto da conta aparece com a data do serviço, separado do dia local. A projeção usa até 15 minutos da mesma janela semanal e recomeça após a renovação.
+No Codex, cada arquivo mantém a identidade inicial da sessão mesmo quando um subagente herda cabeçalhos do pai. O contador prioriza `token_usage_record.payload.usage` por `response_id`. Confere quais respostas um acumulado cobre e usa as diferenças em trechos antigos. Sem uma referência anterior, um saldo compatível com a última resposta pode entrar como parcial, sem criar vínculo permanente apenas pela proximidade de horário e pelo valor igual. Uma queda sem reinício comprovado deixa uma lacuna. A projeção usa até 15 minutos da mesma janela semanal e recomeça após a renovação.
 
-No Claude, partes da mesma resposta são consolidadas por identificação da requisição ou mensagem. Se a resposta atravessar um reset, a nova janela recebe o aumento da saída. Para Haiku 5.5, a faixa de preço depende da entrada de cada requisição, incluindo cache. O patamar mais alto começa acima de 100 mil tokens.
+No Claude, partes da mesma resposta são consolidadas por identificação da requisição ou mensagem. Quando uma resposta atravessa um reset, a conclusão determina a janela. Encerramentos por ferramenta também são válidos. Se houver iterações compatíveis, o leitor soma as iterações uma única vez. Para Haiku 5.5, a faixa de preço depende da entrada de cada requisição, incluindo cache. O patamar mais alto começa acima de 100 mil tokens.
 
 ## Atualizações automáticas
 
@@ -119,5 +126,5 @@ A Clipoos documenta a consulta `https://clipoos.online/usage`. O formato da resp
 
 A janela reúne **Geral**, **Informações** e **Contas**. Use **Salvar** para aplicar as escolhas ou **Cancelar** para descartar a edição. O menu curto mantém atualizar dados, detalhes, modo compacto e atualizar aplicativo. Recursos antigos continuam em Mais opções.
 
-Em **Oficial**, o widget lê os indicadores disponíveis no Claude Desktop pelo Windows. No modo Code, abra **Uso** para atualizar a janela que estiver oculta. Quando o Desktop deixa de mostrar a cota, o widget tenta consultar a sessão local do Claude Code, se disponível. Sem uma consulta mais recente, mantém a última leitura do Desktop até o reset conhecido e marca a cota com um asterisco após 90 segundos. Com o Desktop minimizado, os indicadores podem ficar inacessíveis.
+Em **Oficial**, o widget consulta a cota pela sessão do Claude Code com a tela **Uso** fechada. Quando a credencial vence, tenta renovar pelo cliente oficial em `%USERPROFILE%\.local\bin\claude.exe`, em segundo plano e sem enviar mensagens ao modelo. É necessário ter feito o login inicial no Claude Code. Uma autorização revogada pode exigir novo login. Se a consulta falhar, confira a origem, a hora e o aviso nos detalhes. A leitura dos indicadores visíveis do Claude Desktop continua disponível como alternativa.
 Na v0.6.20, instalações anteriores recebem uma migração única que ativa a checagem automática a cada hora, inclusive se antes estava diária ou desativada. Depois disso o usuário pode escolher outra frequência nas configurações. A versão antiga precisa primeiro receber essa atualização; se estava no modo manual, use Atualizar aplicativo uma vez. O widget precisa estar aberto e conectado à internet.

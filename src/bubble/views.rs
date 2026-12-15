@@ -325,7 +325,9 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
             };
             let weight = if font >= 14 { FW_BOLD } else { FW_SEMIBOLD };
             let mut px = l.px(font);
-            while px > l.px(10)
+            // A truncated token count could hide entire groups of digits.
+            let min_px = if s.ends_with(" tokens") { 4 } else { l.px(10) };
+            while px > min_px
                 && measure_text_w(dc, s, px, weight.0 as i32) > rect.right - rect.left - 1
             {
                 px -= 1;
@@ -410,18 +412,12 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
         }
 
         if l.usage(p) {
-            let raw_value = p.today_text.lines().next().unwrap_or_default();
-            let title = daily_label(&p.today_title);
-            let value = if title.starts_with("Tokens") {
-                raw_value.strip_suffix(" tokens").unwrap_or(raw_value)
-            } else {
-                raw_value
-            };
+            let (title, value) = daily_metric(&p.today_title, &p.today_text);
             let center = l.metric_top(p) + 12;
-            let split = l.column / 2;
-            label(EDGE + 8, split + 10, center, 11, MUTED, DT_LEFT, title);
+            let split = EDGE + 8 + 101;
+            label(EDGE + 8, split, center, 11, MUTED, DT_LEFT, title);
             label(
-                split + 13,
+                split + 4,
                 end - 8,
                 center,
                 14,

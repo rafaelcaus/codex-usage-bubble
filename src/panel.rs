@@ -19,7 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::codex_tokens::format_tokens;
 use crate::i18n::LocaleStrings;
+use crate::ledger::Stats;
 use crate::os::dpi::scale as scale_to_dpi;
 use crate::os::{to_utf16_nul as wide_str, Rgb as Color};
 use crate::usage::ProviderId;
@@ -29,12 +31,94 @@ const PANEL_W_LOGICAL: i32 = 422;
 const PADDING_LOGICAL: i32 = 16;
 const HEADER_GAP_LOGICAL: i32 = 32;
 const QUOTA_STEP_LOGICAL: i32 = 30;
+const QUOTA_NOTE_HEIGHT_LOGICAL: i32 = 18;
+const QUOTA_NOTE_GAP_LOGICAL: i32 = 5;
 const TAB_HEIGHT: i32 = 34;
 const DETAIL_STEP_LOGICAL: i32 = 23;
 const SUMMARY_STEP_LOGICAL: i32 = 35;
-const TAB_LABELS: [&str; 3] = ["Resumo", "Hoje no PC", "Ciclos no PC"];
+const TAB_LABELS: [&str; 3] = ["Resumo", "Composição", "Ciclos no PC"];
 pub const MODEL_START: &str = "Por modelo";
 pub const MODEL_END: &str = "Fim dos modelos";
+
+const COVERAGE: &str = "Cobertura";
+const COMPLETE: &str = "Completa nos registros";
+const NET: &str = "Sem leitura de cache";
+
+fn token_amount(count: Option<u64>) -> String {
+    match count {
+        Some(1) => "1 token".into(),
+        Some(n) => format!("{} tokens", format_tokens(n)),
+        None => "Não informado".into(),
+    }
+}
+
+fn collection_age(seconds: i64) -> String {
+    match seconds {
+        ..=-1 => "Horário indisponível".into(),
+        0 => "Agora".into(),
+        1..=59 => format!("Há {seconds} s"),
+        60..=3599 => format!("Há {} min", seconds / 60),
+        3600..=86399 => format!("Há {} h {} min", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("Há {} d", seconds / 86400),
+    }
+}
+
+/// Only describes the records eligible for today's measurement. Official quota
+/// and account activity use separate sources and don't contribute to this sum.
+pub fn summary(stats: Stats, source: &str, age_secs: i64) -> Vec<(String, String)> {
+    let quality = if stats.inconsistent {
+        "Com inconsistências"
+    } else if stats.partial || stats.net.is_none() || stats.output.is_none() {
+        "Parcial"
+    } else {
+        COMPLETE
+    };
+    vec![
+        (
+            "Hoje · inclui cache".into(),
+            token_amount(Some(stats.gross)),
+        ),
+        (NET.into(), token_amount(stats.net)),
+        (COVERAGE.into(), quality.into()),
+        ("Origem".into(), source.into()),
+        ("Idade dos dados".into(), collection_age(age_secs)),
+    ]
+}
+
+/// Present cache as a breakdown of total input for both providers. Claude's
+/// separate creation count is already part of gross, as is Codex's write count.
+pub fn composition(stats: Stats, id: ProviderId) -> Vec<String> {
+    let input = stats.output.and_then(|n| stats.gross.checked_sub(n));
+    let read = stats.net.and_then(|n| stats.gross.checked_sub(n));
+    let other = stats
+        .net
+        .zip(stats.output)
+        .and_then(|(n, output)| n.checked_sub(output))
+        .zip(stats.write)
+        .and_then(|(uncached, write)| uncached.checked_sub(write));
+    let write_label = if id == ProviderId::Claude {
+        "↳ Criação de cache"
+    } else {
+        "↳ Escrita de cache"
+    };
+    let mut lines: Vec<_> = [
+        (NET, stats.net),
+        ("Entrada total", input),
+        ("↳ Leitura de cache", read),
+        (write_label, stats.write),
+        ("↳ Demais entradas", other),
+        ("Saída total", stats.output),
+        ("↳ Raciocínio", stats.reasoning),
+    ]
+    .into_iter()
+    .map(|(label, n)| format!("{label}: {}", token_amount(n)))
+    .collect();
+    lines.push(format!(
+        "Registros únicos: {}",
+        format_tokens(stats.count as u64)
+    ));
+    lines
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Tab {
@@ -50,6 +134,7 @@ const TABS: [Tab; 3] = [Tab::Summary, Tab::Day, Tab::Cycles];
 pub struct PanelData {
     pub summary: Vec<(String, String)>,
     pub windows: crate::usage::UsageWindows,
+    pub quota_note: Option<String>,
     pub model: ProviderId,
     pub reset_text: String,
     pub tokens_text: String,
@@ -62,6 +147,21 @@ pub struct PanelData {
     pub credits_expiry_text: String,
     pub is_dark: bool,
     pub strings: LocaleStrings,
+}
+
+impl PanelData {
+    fn quota_note(&self) -> Option<&str> {
+        self.quota_note
+            .as_deref()
+            .filter(|note| !note.trim().is_empty())
+    }
+
+    fn window_title(&self) -> Vec<u16> {
+        match self.quota_note() {
+            Some(note) => wide_str(&format!("Detalhes do consumo · {note}")),
+            None => wide_str("Detalhes do consumo"),
+        }
+    }
 }
 
 struct PanelState {
@@ -152,6 +252,10 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
     };
 
     apply_win11_window_chrome(hwnd);
+    let title = data.window_title();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR::from_raw(title.as_ptr()));
+    }
 
     {
         let mut guard = lock_state();
@@ -182,10 +286,10 @@ pub fn show(data: PanelData, anchor_hwnd: HWND) {
 }
 
 fn panel_height(data: &PanelData, dpi: u32) -> i32 {
-    // Keep the tab strip in place when switching pages.
-    details_top(data.windows.displayed().len(), dpi)
-        + data.summary.len().clamp(4, 6) as i32 * scale_to_dpi(SUMMARY_STEP_LOGICAL, dpi)
-        + scale_to_dpi(PADDING_LOGICAL, dpi)
+    // Keep components together and the tab strip in place across pages.
+    let summary = data.summary.len().clamp(4, 6) as i32 * row_height(Tab::Summary, dpi);
+    let components = rows(data, Tab::Day, false).len().min(9) as i32 * row_height(Tab::Day, dpi);
+    details_top(data, dpi) + summary.max(components) + scale_to_dpi(PADDING_LOGICAL, dpi)
 }
 
 fn visible_height(data: &PanelData, dpi: u32, bounds: RECT) -> i32 {
@@ -205,9 +309,7 @@ fn row_height(tab: Tab, dpi: u32) -> i32 {
 }
 
 fn visible_rows(data: &PanelData, tab: Tab, dpi: u32, height: i32) -> usize {
-    let space = height
-        - details_top(data.windows.displayed().len(), dpi)
-        - scale_to_dpi(PADDING_LOGICAL, dpi);
+    let space = height - details_top(data, dpi) - scale_to_dpi(PADDING_LOGICAL, dpi);
     (space / row_height(tab, dpi)).max(1) as usize
 }
 
@@ -267,13 +369,22 @@ fn scroll(hwnd: HWND, action: SCROLLBAR_COMMAND, rows: i32) {
     }
 }
 
-fn tab_top(quota_count: usize, dpi: u32) -> i32 {
+fn quota_note_top(quota_count: usize, dpi: u32) -> i32 {
     scale_to_dpi(PADDING_LOGICAL + HEADER_GAP_LOGICAL, dpi)
         + quota_count.max(1) as i32 * scale_to_dpi(QUOTA_STEP_LOGICAL, dpi)
 }
 
-fn details_top(quota_count: usize, dpi: u32) -> i32 {
-    tab_top(quota_count, dpi) + scale_to_dpi(TAB_HEIGHT + 9, dpi)
+fn tab_top(data: &PanelData, dpi: u32) -> i32 {
+    let top = quota_note_top(data.windows.displayed().len(), dpi);
+    if data.quota_note().is_some() {
+        top + scale_to_dpi(QUOTA_NOTE_HEIGHT_LOGICAL + QUOTA_NOTE_GAP_LOGICAL, dpi)
+    } else {
+        top
+    }
+}
+
+fn details_top(data: &PanelData, dpi: u32) -> i32 {
+    tab_top(data, dpi) + scale_to_dpi(TAB_HEIGHT + 9, dpi)
 }
 
 fn rows(data: &PanelData, tab: Tab, expanded: bool) -> Vec<(&str, &str)> {
@@ -321,7 +432,7 @@ fn rows(data: &PanelData, tab: Tab, expanded: bool) -> Vec<(&str, &str)> {
         rows.push((
             match tab {
                 Tab::Summary => "Aguardando dados de consumo",
-                Tab::Day => "Sem registros de hoje neste PC",
+                Tab::Day => "Sem registros de hoje",
                 Tab::Cycles => "Aguardando dados do ciclo",
             },
             "",
@@ -397,10 +508,15 @@ fn click_panel(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let _ = GetClientRect(hwnd, &mut rect);
     }
-    let count = lock_state()
-        .as_ref()
-        .map_or(0, |p| p.data.windows.displayed().len());
-    let top = tab_top(count, dpi);
+    let (top, rows_top, tab) = {
+        let guard = lock_state();
+        let Some(panel) = guard.as_ref() else { return };
+        (
+            tab_top(&panel.data, dpi),
+            details_top(&panel.data, dpi),
+            panel.tab,
+        )
+    };
     let pad = scale_to_dpi(PADDING_LOGICAL, dpi);
     if (top..top + scale_to_dpi(TAB_HEIGHT, dpi)).contains(&y)
         && (pad..rect.right - pad).contains(&x)
@@ -408,11 +524,10 @@ fn click_panel(hwnd: HWND, x: i32, y: i32) {
         let index = (x - pad) * TABS.len() as i32 / (rect.right - 2 * pad);
         select_tab(hwnd, TABS[index as usize]);
     } else if (pad..rect.right - pad).contains(&x) {
-        let top = details_top(count, dpi);
-        let row = row_height(Tab::Day, dpi);
-        if (top..rect.bottom - pad).contains(&y) {
+        let row = row_height(tab, dpi);
+        if (rows_top..rect.bottom - pad).contains(&y) {
             let first = scrollbar(hwnd).nPos.max(0) as usize;
-            toggle_models(hwnd, Some(first + ((y - top) / row) as usize));
+            toggle_models(hwnd, Some(first + ((y - rows_top) / row) as usize));
         }
     }
 }
@@ -484,7 +599,7 @@ pub fn destroy() {
 
 /// Refresh the panel's data (called from app when poll cycle completes).
 pub fn refresh_data(data: PanelData) {
-    let (hwnd, anchor, height) = {
+    let (hwnd, anchor, height, title) = {
         let mut guard = lock_state();
         let Some(p) = guard.as_mut() else {
             return;
@@ -495,10 +610,14 @@ pub fn refresh_data(data: PanelData) {
         }
         let dpi = unsafe { GetDpiForWindow(p.hwnd).max(96) };
         let height = visible_height(&data, dpi, work_area(p.anchor));
+        let title = (p.data.quota_note() != data.quota_note()).then(|| data.window_title());
         p.data = data;
-        (p.hwnd, p.anchor, height)
+        (p.hwnd, p.anchor, height, title)
     };
     unsafe {
+        if let Some(title) = title {
+            let _ = SetWindowTextW(hwnd, PCWSTR::from_raw(title.as_ptr()));
+        }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() && rect.bottom - rect.top != height {
             let width = rect.right - rect.left;
@@ -724,7 +843,20 @@ fn paint(hwnd: HWND, hdc: HDC) {
         }
         y += scaled(QUOTA_STEP_LOGICAL);
     }
-    let top = tab_top(windows.len(), dpi);
+    if let Some(note) = data.quota_note() {
+        text(
+            note,
+            pad,
+            quota_note_top(windows.len(), dpi),
+            width,
+            scaled(QUOTA_NOTE_HEIGHT_LOGICAL),
+            12,
+            false,
+            muted,
+            DT_LEFT,
+        );
+    }
+    let top = tab_top(&data, dpi);
     let tab_h = scaled(TAB_HEIGHT);
     fill(hdc, rect(pad, top, width, tab_h), surface, scaled(14));
     for (index, label) in TAB_LABELS.iter().enumerate() {
@@ -754,7 +886,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
     }
 
     let row_h = row_height(tab, dpi);
-    let mut y = details_top(windows.len(), dpi);
+    let mut y = details_top(&data, dpi);
     let first = scrollbar(hwnd).nPos.max(0) as usize;
     let visible = visible_rows(&data, tab, dpi, rc.bottom);
     let lines = rows(&data, tab, expanded);
@@ -768,9 +900,9 @@ fn paint(hwnd: HWND, hdc: HDC) {
             );
             text(
                 if expanded {
-                    "−   Por modelo"
+                    "−   Por modelo neste PC"
                 } else {
-                    "+   Por modelo"
+                    "+   Por modelo neste PC"
                 },
                 pad + scaled(8),
                 y,
@@ -794,11 +926,23 @@ fn paint(hwnd: HWND, hdc: HDC) {
             );
         } else if !value.is_empty() {
             let label_w = width * 46 / 100;
-            text(label, pad, y, label_w, row_h, 13, false, muted, DT_LEFT);
-            let highlight = index == 0 && tab == Tab::Summary;
-            let size = if highlight {
+            let component = label.starts_with('↳');
+            let highlight = index == 0 && tab != Tab::Cycles;
+            let warning = label == COVERAGE && value != COMPLETE;
+            text(
+                label,
+                pad,
+                y,
+                label_w,
+                row_h,
+                if component { 12 } else { 13 },
+                false,
+                if component { muted } else { fg },
+                DT_LEFT,
+            );
+            let size = if highlight && tab == Tab::Summary {
                 16
-            } else if tab == Tab::Summary {
+            } else if tab == Tab::Summary || highlight {
                 14
             } else {
                 13
@@ -810,8 +954,16 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 width - label_w - scaled(4),
                 row_h,
                 size,
-                true,
-                if highlight { accent } else { fg },
+                !component,
+                if warning {
+                    palette("#FFCA82", "#84430A")
+                } else if highlight {
+                    accent
+                } else if component || value == "Não informado" {
+                    muted
+                } else {
+                    fg
+                },
                 DT_RIGHT,
             );
         } else {
@@ -967,18 +1119,34 @@ mod preview_tests {
 
     static NATIVE_PANEL: Mutex<()> = Mutex::new(());
 
+    fn audited_sample(model: ProviderId) -> Stats {
+        if model == ProviderId::Claude {
+            Stats {
+                gross: 194_398,
+                net: Some(4_363),
+                write: Some(2_667),
+                output: Some(1_694),
+                reasoning: Some(688),
+                count: 1,
+                ..Default::default()
+            }
+        } else {
+            Stats {
+                gross: 356_507,
+                net: Some(539),
+                write: Some(0),
+                output: Some(353),
+                reasoning: Some(224),
+                count: 1,
+                ..Default::default()
+            }
+        }
+    }
+
     fn fixture(model: ProviderId) -> PanelData {
+        let stats = audited_sample(model);
         let mut data = PanelData {
-            summary: [
-                ("PC · sem cache", "4.500.000 tokens"),
-                ("Ciclo neste PC", "7d · 230.000.000 equiv."),
-                ("Bruto · 12/12", "1.234.567.890 tokens"),
-                ("Conta hoje", "Aguardando atualização"),
-                ("Bruto da conta", "45.678.000.000 tokens"),
-            ]
-            .into_iter()
-            .map(|(a, b)| (a.to_owned(), b.to_owned()))
-            .collect(),
+            summary: summary(stats, "2 PCs", 23),
             windows: crate::usage::UsageWindows {
                 primary: crate::usage::Window {
                     reported: true,
@@ -998,11 +1166,13 @@ mod preview_tests {
                 },
             },
             model,
+            quota_note: (model == ProviderId::Claude)
+                .then(|| "Claude Desktop · última leitura às 14:23".into()),
             reset_text: "Falta para resetar: 2h 30min".into(),
-            tokens_text: "Média bruta da conta 03/12–09/12: 123.456.789 tokens/dia".into(),
+            tokens_text: "Média informada pela conta 03/12–09/12: 123.456.789 tokens/dia".into(),
             budget_text: "Orçamento: 17%/dia".into(),
             pace_text: "Ritmo: 2%/h".into(),
-            tokens_today_text: "Hoje neste PC (sem cache): 4.500.000 tokens".into(),
+            tokens_today_text: format!("Hoje · inclui cache: {}", token_amount(Some(stats.gross))),
             cycle_lines: [
                 "5h desde o reset · 123.456.789 tokens locais",
                 "Início 11/12 09:30 · 2h 42min decorridos",
@@ -1012,41 +1182,30 @@ mod preview_tests {
             ]
             .map(String::from)
             .into(),
-            token_breakdown: [
-                "Entrada sem cache: 4.000.000 tokens",
-                "Entrada reutilizada do cache: 190.000.000 tokens",
-                "Saída: 500.000 tokens",
-                "Total bruto registrado: 194.500.000 tokens",
-            ]
-            .map(String::from)
-            .into(),
+            token_breakdown: composition(stats, model),
             credits_count_text: "Resets disponíveis: 2".into(),
             credits_expiry_text: "Validade: 15/12 18:00".into(),
             is_dark: true,
             strings: crate::i18n::I18n::load().strings().clone(),
         };
         if model == ProviderId::Claude {
-            data.summary.drain(0..2);
-            data.summary[0] = ("Tokens da conta".into(), "Só a cota está disponível".into());
             data.tokens_text.clear();
             data.pace_text.clear();
             data.credits_count_text.clear();
             data.credits_expiry_text.clear();
-            data.tokens_today_text = "Hoje neste PC (sem cache): 5.300.000 tokens".into();
-            data.token_breakdown
-                .insert(1, "Gravação de cache: 800.000 tokens".into());
-            data.token_breakdown[4] = "Total bruto registrado: 195.300.000 tokens".into();
         } else {
+            data.summary
+                .push(("Conta · 12/12".into(), "1.234.567.890 tokens".into()));
             data.cycle_lines.pop();
             data.windows.primary = Default::default();
             data.windows.secondary.utilization = 81.0;
             data.cycle_lines.drain(0..2);
             data.token_breakdown.extend([
                 MODEL_START.into(),
-                "gpt-6.3-astra · padrão presumido".into(),
-                "194.500.000 brutos · ≈ 16.000.000 equiv.".into(),
-                "Entrada 4.000.000 · saída 500.000".into(),
-                "Cache lido 190.000.000".into(),
+                "gpt-6.2-sol · padrão presumido".into(),
+                "356.507 brutos".into(),
+                "Entrada 186 · saída 353".into(),
+                "Cache lido 355.968".into(),
                 MODEL_END.into(),
             ]);
             data.cycle_lines
@@ -1056,12 +1215,77 @@ mod preview_tests {
     }
 
     #[test]
+    fn audited_counts_show_included_components_without_adding_them_again() {
+        for (provider, input, read, write, other, output, reasoning) in [
+            (ProviderId::ChatGpt, 356_154, 355_968, 0, 186, 353, 224),
+            (ProviderId::Claude, 192_704, 190_035, 2_667, 2, 1_694, 688),
+        ] {
+            let data = fixture(provider);
+            let details = rows(&data, Tab::Day, false);
+            let stats = audited_sample(provider);
+            assert_eq!(input + output, stats.gross);
+            assert_eq!(read + write + other, input);
+            assert_eq!(Some(write + other + output), stats.net);
+            for (row, expected) in details[2..8]
+                .iter()
+                .zip([input, read, write, other, output, reasoning])
+            {
+                assert_eq!(row.1, token_amount(Some(expected)));
+            }
+            assert_eq!(details[8], ("Registros únicos", "1"));
+            assert_eq!(data.summary[2].1, COMPLETE);
+            assert_eq!(data.summary[3].1, "2 PCs");
+            assert_eq!(data.summary[4].1, "Há 23 s");
+        }
+    }
+
+    #[test]
+    fn missing_detail_does_not_turn_into_a_measured_zero() {
+        let mut stats = audited_sample(ProviderId::ChatGpt);
+        stats.net = None;
+        stats.write = None;
+        stats.reasoning = None;
+        let details = composition(stats, ProviderId::ChatGpt);
+        for index in [0, 2, 3, 4, 6] {
+            assert!(details[index].ends_with("Não informado"));
+        }
+        let rows = summary(stats, "Este PC", -1);
+        assert_eq!(rows[0].1, "356.507 tokens");
+        assert_eq!(rows[1].1, "Não informado");
+        assert_eq!(rows[2].1, "Parcial");
+        assert_eq!(rows[4].1, "Horário indisponível");
+        stats.inconsistent = true;
+        assert_eq!(summary(stats, "Este PC", 185)[2].1, "Com inconsistências");
+        assert_eq!(collection_age(0), "Agora");
+        assert_eq!(collection_age(60), "Há 1 min");
+        assert_eq!(collection_age(3720), "Há 1 h 2 min");
+        assert_eq!(collection_age(86400), "Há 1 d");
+    }
+
+    #[test]
+    fn quota_note_reserves_only_the_space_it_needs_on_all_tabs() {
+        let mut data = fixture(ProviderId::ChatGpt);
+        for dpi in [96, 120, 144, 192] {
+            data.quota_note = Some("  ".into());
+            let top = details_top(&data, dpi);
+            let original_height = panel_height(&data, dpi);
+            data.quota_note = Some("Codex · visto às 14:23".into());
+            let delta = scale_to_dpi(QUOTA_NOTE_HEIGHT_LOGICAL + QUOTA_NOTE_GAP_LOGICAL, dpi);
+            assert_eq!(details_top(&data, dpi), top + delta);
+            assert_eq!(panel_height(&data, dpi), original_height + delta);
+        }
+    }
+
+    #[test]
     fn summary_is_short_and_details_are_separate() {
         for model in ProviderId::LIVE_USAGE {
             let data = fixture(model);
             assert_eq!(rows(&data, Tab::Summary, false).len(), data.summary.len());
             let day = rows(&data, Tab::Day, false);
-            assert_eq!(day[0].0, "Hoje neste PC (sem cache)");
+            assert_eq!(day[0].0, "Hoje · inclui cache");
+            assert_eq!(day[1].0, NET);
+            assert_eq!(day[0].1, data.summary[0].1);
+            assert_eq!(day[1].1, data.summary[1].1);
             assert!(!day.iter().any(|row| row.0.starts_with("gpt-")));
             assert_eq!(rows(&data, Tab::Cycles, false)[0].0, data.cycle_lines[0]);
             if model == ProviderId::ChatGpt {
@@ -1075,6 +1299,7 @@ mod preview_tests {
             for dpi in [96, 120, 144, 192] {
                 let height = panel_height(&data, dpi);
                 assert!(visible_rows(&data, Tab::Summary, dpi, height) >= data.summary.len());
+                assert!(visible_rows(&data, Tab::Day, dpi, height) >= 9);
             }
         }
     }
@@ -1086,6 +1311,7 @@ mod preview_tests {
         data.cycle_lines
             .extend((0..80).map(|i| format!("Modelo {i}")));
         let count = rows(&data, Tab::Cycles, false).len();
+        data.quota_note = Some("Codex · visto às 14:23".into());
         let anchor = RECT {
             left: 0,
             top: 0,
@@ -1112,7 +1338,20 @@ mod preview_tests {
             expanded: [false; 3],
         });
         let dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
-        let y = tab_top(1, dpi) + 4;
+        let (y, model_y) = {
+            let guard = lock_state();
+            let panel = guard.as_ref().unwrap();
+            (
+                tab_top(&panel.data, dpi) + 4,
+                details_top(&panel.data, dpi)
+                    + rows(&panel.data, Tab::Day, false)
+                        .iter()
+                        .position(|row| row.0 == MODEL_START)
+                        .unwrap() as i32
+                        * row_height(Tab::Day, dpi)
+                    + 2,
+            )
+        };
         unsafe {
             SendMessageW(
                 hwnd,
@@ -1122,7 +1361,6 @@ mod preview_tests {
             );
         }
         assert_eq!(lock_state().as_ref().unwrap().tab, Tab::Day);
-        let model_y = details_top(1, dpi) + 5 * row_height(Tab::Day, dpi) + 2;
         unsafe {
             let _ = SetWindowPos(
                 hwnd,

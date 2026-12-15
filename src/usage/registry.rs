@@ -44,20 +44,7 @@ impl Registry {
                 )
             } else {
                 match provider {
-                    ProviderId::Claude => {
-                        let desktop = crate::usage::claude_desktop::reading();
-                        if desktop.is_some_and(|d| d.complete_and_fresh(std::time::SystemTime::now())) {
-                            Ok(UsageWindows::default())
-                        } else {
-                            let result = self.claude.poll(http);
-                            if desktop.is_some() {
-                                // Desktop-only users can keep their last observation without a CLI login prompt.
-                                Ok(result.unwrap_or_default())
-                            } else {
-                                result
-                            }
-                        }
-                    }
+                    ProviderId::Claude => self.claude.poll(http),
                     ProviderId::ChatGpt => self.chatgpt.poll(http),
                     ProviderId::OpenCodeGo => {
                         unreachable!("OpenCode Go has no live usage provider yet")

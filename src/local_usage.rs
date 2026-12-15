@@ -1,5 +1,5 @@
 //! Read-only, incremental token activity from the session records on this PC.
-//! Counts cumulative deltas, not repeated last-token notifications. Disk I/O
+//! Prefer individual responses, pairing legacy snapshots without adding them. Disk I/O
 //! stays on a worker; the UI reads only its last complete snapshot.
 use crate::models::Totals;
 use chrono::{Local, NaiveDate, TimeZone};
@@ -7,11 +7,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub stats: crate::ledger::Stats,
     pub day: Option<NaiveDate>,
     pub tokens: Option<u64>,
     pub breakdown: Option<TokenBreakdown>,
@@ -30,68 +31,117 @@ impl TokenBreakdown {
     pub fn without_cache(self) -> u64 {
         self.uncached_input.saturating_add(self.output)
     }
+}
 
-    fn checked_sub(self, previous: Self) -> Option<Self> {
-        Some(Self {
-            uncached_input: self.uncached_input.checked_sub(previous.uncached_input)?,
-            cached_input: self.cached_input.checked_sub(previous.cached_input)?,
-            output: self.output.checked_sub(previous.output)?,
-        })
+impl Snapshot {
+    pub fn age_secs(&self) -> i64 {
+        self.at.map_or(-1, |at| at.elapsed().as_secs() as i64)
     }
+}
 
-    fn checked_add(self, other: Self) -> Option<Self> {
-        Some(Self {
-            uncached_input: self.uncached_input.checked_add(other.uncached_input)?,
-            cached_input: self.cached_input.checked_add(other.cached_input)?,
-            output: self.output.checked_add(other.output)?,
+use crate::ledger::{Ledger, Record, Stats};
+
+impl Stats {
+    fn codex_breakdown(self) -> Option<TokenBreakdown> {
+        let net = self.net?;
+        let output = self.output?;
+        Some(TokenBreakdown {
+            uncached_input: net.checked_sub(output)?,
+            cached_input: self.gross.checked_sub(net)?,
+            output,
         })
     }
 }
 
-#[derive(Clone, Copy)]
-struct TokenUsage {
-    tokens: u64,
-    breakdown: Option<TokenBreakdown>,
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Counts {
+    gross: u64,
+    read: Option<u64>,
+    output: u64,
+    write: Option<u64>,
+    reasoning: Option<u64>,
 }
 
-impl Default for TokenUsage {
-    fn default() -> Self {
-        Self {
-            tokens: 0,
-            breakdown: Some(TokenBreakdown::default()),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gap {
+    Unknown,
+    Synthetic,
+    Inconsistent,
+    ResetOrReplay,
+}
+
+impl Counts {
+    fn parse(v: &serde_json::Value) -> Result<Self, Gap> {
+        let value = |key: &str| v[key].as_u64().ok_or(Gap::Unknown);
+        let input = value("input_tokens")?;
+        let output = value("output_tokens")?;
+        let gross = input.checked_add(output).ok_or(Gap::Inconsistent)?;
+        if v.get("total_tokens").is_some() && value("total_tokens")? != gross {
+            return Err(if gross == 0 {
+                Gap::Synthetic
+            } else {
+                Gap::Inconsistent
+            });
         }
+        let read = v["cached_input_tokens"].as_u64().filter(|n| *n <= input);
+        let write = v["cache_write_input_tokens"]
+            .as_u64()
+            .filter(|n| *n <= input - read.unwrap_or_default());
+        let reasoning = v["reasoning_output_tokens"]
+            .as_u64()
+            .filter(|n| *n <= output);
+        Ok(Self {
+            gross,
+            read,
+            output,
+            write,
+            reasoning,
+        })
+    }
+
+    fn delta(self, prev: Self) -> Option<Self> {
+        let gross = self.gross.checked_sub(prev.gross)?;
+        let output = self.output.checked_sub(prev.output)?;
+        let input = gross.checked_sub(output)?;
+        let read = self.read?.checked_sub(prev.read?).filter(|v| *v <= input)?;
+        Some(Self {
+            gross,
+            output,
+            read: Some(read),
+            write: self
+                .write
+                .zip(prev.write)
+                .and_then(|(a, b)| a.checked_sub(b))
+                .filter(|n| *n <= input - read),
+            reasoning: self
+                .reasoning
+                .zip(prev.reasoning)
+                .and_then(|(a, b)| a.checked_sub(b))
+                .filter(|n| *n <= output),
+        })
+    }
+
+    fn plus(self, other: Self) -> Option<Self> {
+        let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
+        Some(Self {
+            gross: self.gross.checked_add(other.gross)?,
+            output: self.output.checked_add(other.output)?,
+            read: add(self.read, other.read),
+            write: add(self.write, other.write),
+            reasoning: add(self.reasoning, other.reasoning),
+        })
+    }
+
+    fn agrees(self, other: Self) -> bool {
+        self.gross == other.gross
+            && self.output == other.output
+            && self.read.zip(other.read).is_none_or(|(a, b)| a == b)
     }
 }
 
-impl TokenUsage {
-    fn from_record(usage: &serde_json::Value) -> Option<Self> {
-        let tokens = usage.get("total_tokens")?.as_u64()?;
-        let breakdown = (|| {
-            let input = usage.get("input_tokens")?.as_u64()?;
-            let cached_input = usage.get("cached_input_tokens")?.as_u64()?;
-            let output = usage.get("output_tokens")?.as_u64()?;
-            if input.checked_add(output)? != tokens {
-                return None;
-            }
-            Some(TokenBreakdown {
-                uncached_input: input.checked_sub(cached_input)?,
-                cached_input,
-                output,
-            })
-        })();
-        Some(Self { tokens, breakdown })
-    }
-
-    fn add(&mut self, other: Self) {
-        self.breakdown = self
-            .tokens
-            .checked_add(other.tokens)
-            .and_then(|_| self.breakdown.zip(other.breakdown))
-            .and_then(|(a, b)| a.checked_add(b));
-        self.tokens = self.tokens.saturating_add(other.tokens);
-    }
+fn millis(at: SystemTime) -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(at).timestamp_millis()
 }
-
 fn cell() -> &'static Mutex<Snapshot> {
     static CELL: OnceLock<Mutex<Snapshot>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(Snapshot::default()))
@@ -132,57 +182,72 @@ pub(crate) fn sample_on_schedule(first_sample: Instant, mut sample: impl FnMut()
 
 pub fn start(first_sample: Instant, on_sample: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
-        let root = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|p| p.join(".codex")));
+        let root = codex_root();
         let mut counter = Counter::default();
+        let mut ledger = Ledger::open("codex");
         sample_on_schedule(first_sample, || {
-            log::debug!("local token scan started for Codex");
             let day = Local::now().date_naive();
-            counter.sync_rows = crate::pc_sync::enabled().then(Vec::new);
-            let usage = root.as_ref().and_then(|p| counter.poll(p, day).ok());
+            let raw = root
+                .as_ref()
+                .and_then(|p| counter.daily(p, day, SystemTime::now()).ok())
+                .unwrap_or_else(|| Batch {
+                    partial: true,
+                    ..Default::default()
+                });
+            let (stats, models) = ledger.update(day, raw.records, raw.partial, raw.inconsistent);
+            let available = stats.count > 0 || !(stats.partial || stats.inconsistent);
             *cell().lock().expect("local usage snapshot poisoned") = Snapshot {
                 day: Some(day),
-                tokens: usage.map(|usage| usage.tokens),
-                breakdown: usage.and_then(|usage| usage.breakdown),
+                tokens: available.then_some(stats.gross),
+                breakdown: available.then(|| stats.codex_breakdown()).flatten(),
                 at: Some(Instant::now()),
-                models: usage.map(|_| counter.models.clone()).unwrap_or_default(),
+                models,
+                stats,
             };
             on_sample();
-            if let (Some(_), Some(rows)) = (usage, counter.sync_rows.take()) {
-                crate::pc_sync::submit("codex", day, rows);
-            }
         });
     });
 }
 
-/// Support probe: no UI, authentication, message contents, or settings writes.
-pub fn diagnose() -> std::io::Result<()> {
-    let root = std::env::var_os("CODEX_HOME")
+fn codex_root() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
-        .ok_or_else(|| std::io::Error::other("Codex home unavailable"))?;
+}
+
+/// Support probe: no UI, authentication, message contents, or settings writes.
+pub fn diagnose() -> std::io::Result<()> {
+    let root = codex_root().ok_or_else(|| std::io::Error::other("Codex home unavailable"))?;
     let mut counter = Counter::default();
     for sample in 0..4 {
         let started = Instant::now();
         let day = Local::now().date_naive();
-        let usage = counter.poll(&root, day)?;
+        let now = SystemTime::now();
+        let batch = counter.daily(&root, day, now)?;
+        let (stats, models) = batch.summarize(midnight(day)?, now);
         if sample == 0 {
             let provider = crate::usage::ProviderId::ChatGpt;
-            println!("equivalent={:?} {:?}", counter.models.estimate(provider), counter.models.details(provider));
+            println!(
+                "equivalent={:?} {:?}",
+                models.estimate(provider),
+                models.details(provider)
+            );
         }
-        let tokens = usage.tokens;
         println!(
-            "day={day} local_tokens={tokens} scan_ms={}",
-            started.elapsed().as_millis()
+            "day={day} local_tokens={} scan_ms={} partial={} inconsistent={}",
+            stats.gross,
+            started.elapsed().as_millis(),
+            stats.partial,
+            stats.inconsistent
         );
-        if let Some(breakdown) = usage.breakdown {
+        if let Some(b) = stats.codex_breakdown() {
             println!(
                 "without_cache={} uncached_input={} output={} cached_input={}",
-                breakdown.without_cache(),
-                breakdown.uncached_input,
-                breakdown.output,
-                breakdown.cached_input
+                b.without_cache(),
+                b.uncached_input,
+                b.output,
+                b.cached_input
             );
         } else {
             println!("token_breakdown=unavailable");
@@ -193,184 +258,374 @@ pub fn diagnose() -> std::io::Result<()> {
     }
     Ok(())
 }
-
-#[derive(Debug, Default, Hash, PartialEq, Eq)]
-struct Context {
-    model: String,
-    speed: String,
-}
-
-type ByContext = HashMap<Arc<Context>, TokenBreakdown>;
-
-fn record(by_context: &mut ByContext, context: &Arc<Context>, delta: TokenUsage) {
-    if let Some(parts) = delta.breakdown {
-        let entry = by_context.entry(context.clone()).or_default();
-        // Overflow also invalidates the overall breakdown, which gates publication.
-        *entry = entry.checked_add(parts).unwrap_or_default();
-    }
+struct Pending {
+    id: String,
+    usage: Counts,
+    endpoint: Option<Counts>,
+    index: Option<usize>,
 }
 
 #[derive(Default)]
 struct Accumulator {
-    context: Arc<Context>,
-    daily: ByContext,
-    high_water: Option<TokenUsage>,
-    sum: TokenUsage,
+    model: String,
+    speed: String,
     session_id: Option<String>,
     created_at: Option<SystemTime>,
-    cycle: Option<CycleDeltas>,
-}
-
-struct CycleDeltas {
-    since: SystemTime,
-    first_observation: Option<SystemTime>,
-    deltas: Vec<(SystemTime, TokenUsage, Arc<Context>)>,
-}
-
-impl CycleDeltas {
-    fn observe(&mut self, at: SystemTime) {
-        self.first_observation = Some(self.first_observation.map_or(at, |first| first.min(at)));
-    }
-
-    fn total(&self, from: SystemTime, to: SystemTime) -> Option<(TokenUsage, ByContext)> {
-        if self.first_observation.is_none_or(|first| first >= to) {
-            return None;
-        }
-        let mut total = TokenUsage::default();
-        let mut by_context = ByContext::new();
-        for &(at, delta, ref context) in &self.deltas {
-            if from <= at && at < to {
-                total.add(delta);
-                record(&mut by_context, context, delta);
-            }
-        }
-        Some((total, by_context))
-    }
+    since: i64,
+    first: Option<i64>,
+    baseline: Option<Counts>,
+    reset: i64,
+    // Per-file offsets only advance on newline. Pending pair state survives polls.
+    pending: std::collections::VecDeque<Pending>,
+    pending_ids: HashSet<String>,
+    records: Vec<Record>,
+    gaps: Vec<(i64, Gap)>,
+    malformed: bool,
 }
 
 impl Accumulator {
-    fn ingest(&mut self, v: &serde_json::Value, start: i64, end: i64) {
-        let timestamp = v
-            .get("timestamp")
-            .and_then(|s| s.as_str())
+    fn gap(&mut self, at: i64, why: Gap) {
+        if at >= self.since {
+            self.gaps.push((at, why));
+        }
+    }
+
+    fn push(&mut self, at: i64, id: String, c: Counts, legacy: bool) -> Option<usize> {
+        if at < self.since || c.gross == 0 {
+            return None;
+        }
+        self.records.push(Record {
+            id,
+            at,
+            gross: c.gross,
+            read: c.read,
+            output: Some(c.output),
+            write: c.write,
+            reasoning: c.reasoning,
+            model: self.model.clone(),
+            speed: self.speed.clone(),
+            legacy,
+            partial: legacy || c.read.is_none(),
+            ..Default::default()
+        });
+        Some(self.records.len() - 1)
+    }
+
+    fn ingest(&mut self, v: &serde_json::Value) {
+        let timestamp = v["timestamp"]
+            .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-        if v.get("type").and_then(|s| s.as_str()) == Some("session_meta") {
-            // A subagent rollout starts with its own header, then may replay
-            // parent headers. Replacing its identity merges it with the parent
-            // during archive deduplication and loses independent requests.
-            if self.session_id.is_some() {
-                return;
-            }
-            self.session_id = v
-                .pointer("/payload/id")
-                .and_then(|s| s.as_str())
-                .filter(|id| !id.trim().is_empty())
-                .map(str::to_owned);
-            self.created_at = timestamp.map(SystemTime::from);
-            return;
-        }
-        if v.get("type").and_then(|s| s.as_str()) == Some("turn_context") {
-            if self
-                .created_at
-                .zip(timestamp.map(SystemTime::from))
-                .is_some_and(|(created, at)| at < created)
-            {
-                return;
-            }
-            let payload = &v["payload"];
-            self.context = Arc::new(Context {
-                model: payload["model"].as_str().unwrap_or_default().to_owned(),
-                speed: payload["service_tier"]
+        let p = &v["payload"];
+        let kind = v["type"].as_str().unwrap_or_default();
+        if kind == "session_meta" {
+            // Subagents can replay the parent header. Keep the first identity.
+            if self.session_id.is_none() {
+                self.session_id = p["id"]
                     .as_str()
-                    .or_else(|| payload["speed"].as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-            });
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.created_at = timestamp.map(SystemTime::from);
+            }
             return;
         }
-        if v.get("type").and_then(|s| s.as_str()) != Some("event_msg")
-            || v.pointer("/payload/type").and_then(|s| s.as_str()) != Some("token_count")
+        if self
+            .created_at
+            .zip(timestamp.map(SystemTime::from))
+            .is_some_and(|(created, at)| at < created)
         {
             return;
         }
-        let Some(timestamp) = timestamp else { return };
-        let ts = timestamp.timestamp();
-        let exact_time = SystemTime::from(timestamp);
-        // A fork can carry copied history from before its own creation.
-        if self.created_at.is_some_and(|created| exact_time < created) {
+        if kind == "turn_context" {
+            self.model = p["model"].as_str().unwrap_or_default().to_owned();
+            self.speed = p["service_tier"]
+                .as_str()
+                .or_else(|| p["speed"].as_str())
+                .unwrap_or_default()
+                .to_owned();
             return;
         }
-        let Some(info) = v.pointer("/payload/info") else {
+        let modern = kind == "token_usage_record";
+        if !modern && (kind != "event_msg" || p["type"] != "token_count") {
+            if kind.starts_with("token_usage") {
+                self.malformed = true;
+            }
             return;
-        };
-        let Some(total) = info
-            .get("total_token_usage")
-            .and_then(TokenUsage::from_record)
-        else {
-            return;
-        };
-        if let Some(cycle) = &mut self.cycle {
-            cycle.observe(exact_time);
         }
-        let last = info
-            .get("last_token_usage")
-            .and_then(TokenUsage::from_record);
-        let delta = match self.high_water {
-            Some(previous) if total.tokens < previous.tokens => return,
-            Some(previous) if total.tokens == previous.tokens => {
-                if previous.breakdown.is_none() && total.breakdown.is_some() {
-                    self.high_water = Some(total);
+        let Some(timestamp) = timestamp else {
+            self.malformed = true;
+            return;
+        };
+        let at = timestamp.timestamp_millis();
+        if modern {
+            let Some(id) = p["response_id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                self.gap(at, Gap::Unknown);
+                return;
+            };
+            let c = match Counts::parse(&p["usage"]) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.gap(at, e);
+                    return;
+                }
+            };
+            self.first = Some(self.first.map_or(at, |first| first.min(at)));
+            let index = self.push(at, format!("response:{id}"), c, false);
+            if let Some(i) = index {
+                if let Some(model) = p["model"].as_str() {
+                    self.records[i].model = model.to_owned();
+                }
+                if (p["usage"].get("cache_write_input_tokens").is_some() && c.write.is_none())
+                    || (p["usage"].get("reasoning_output_tokens").is_some()
+                        && c.reasoning.is_none())
+                {
+                    self.records[i].partial = true;
+                }
+            }
+            // A foreign response is still an individual measurement. Its
+            // cumulative endpoint cannot acknowledge this file's snapshots.
+            if self
+                .session_id
+                .as_deref()
+                .zip(p["thread_id"].as_str())
+                .is_some_and(|(s, t)| s != t)
+            {
+                self.gap(at, Gap::Unknown);
+                if let Some(i) = index {
+                    self.records[i].partial = true;
                 }
                 return;
             }
-            Some(previous) => {
-                let tokens = total.tokens - previous.tokens;
-                let breakdown = match (total.breakdown, previous.breakdown) {
-                    (Some(current), Some(previous)) => current.checked_sub(previous),
-                    // A fully described request can account for the entire delta.
-                    _ => last
-                        .filter(|last| last.tokens == tokens)
-                        .and_then(|last| last.breakdown),
-                };
-                TokenUsage { tokens, breakdown }
-            }
-            // A partial/resumed log may start with lifetime history. Only
-            // its last recorded request is attributable without a baseline.
-            None => match last {
-                Some(mut last) if last.tokens <= total.tokens => {
-                    if total
-                        .breakdown
-                        .zip(last.breakdown)
-                        .is_some_and(|(total, last)| total.checked_sub(last).is_none())
-                    {
-                        last.breakdown = None;
+            let endpoint = Counts::parse(&p["thread_token_usage"]).ok();
+            // A contradictory thread endpoint rules out a reverse pairing.
+            // Without an endpoint, a close match is only a provisional
+            // exclusion. Never publish an alias based solely on proximity.
+            if let Some(i) = index.filter(|&i| i > 0) {
+                let prev = &self.records[i - 1];
+                let verified = self
+                    .baseline
+                    .zip(endpoint)
+                    .is_some_and(|(b, t)| b.agrees(t));
+                if prev.legacy
+                    && prev.gross == c.gross
+                    && prev.output == Some(c.output)
+                    && prev.read.zip(c.read).is_none_or(|(a, b)| a == b)
+                    && (verified
+                        || (endpoint.is_none()
+                            && prev.at == at
+                            && self.baseline.is_some_and(|b| b.agrees(c))))
+                {
+                    let legacy = self.records.remove(i - 1);
+                    if verified {
+                        self.records[i - 1].aliases.push(legacy.id);
+                    } else {
+                        self.records[i - 1].partial = true;
+                        self.gap(at, Gap::Unknown);
                     }
-                    last
+                    return;
                 }
-                Some(_) => TokenUsage {
-                    tokens: total.tokens,
-                    breakdown: None,
-                },
-                None => TokenUsage {
-                    tokens: 0,
-                    breakdown: None,
-                },
-            },
-        };
-        self.high_water = Some(total);
-        // A first positive total without an attributable request can hide
-        // activity in this window, even when the legacy gross delta is zero.
-        if delta.tokens > 0 || total.tokens > 0 && delta.breakdown.is_none() {
-            if ts >= start && ts < end {
-                self.sum.add(delta);
-                record(&mut self.daily, &self.context, delta);
             }
-            if let Some(cycle) = &mut self.cycle {
-                if exact_time >= cycle.since {
-                    cycle.deltas.push((exact_time, delta, self.context.clone()));
+            if c.gross > 0 && self.pending_ids.insert(id.to_owned()) {
+                self.pending.push_back(Pending {
+                    id: id.to_owned(),
+                    usage: c,
+                    endpoint,
+                    index,
+                });
+            }
+            return;
+        }
+
+        // A token_count carrying only rate limits is not a usage observation.
+        let info = &p["info"];
+        if info.is_null() {
+            return;
+        }
+        let total = match Counts::parse(&info["total_token_usage"]) {
+            Ok(total) => total,
+            Err(e) => {
+                self.gap(at, e);
+                return;
+            }
+        };
+        self.first = Some(self.first.map_or(at, |first| first.min(at)));
+        let last = Counts::parse(&info["last_token_usage"]).ok();
+        let previous = self.baseline;
+        if let Some(prev) = previous {
+            if total.gross == 0
+                && prev.gross > 0
+                && last.is_none_or(|l| l.gross == 0)
+                && total.read == Some(0)
+            {
+                // Only a fully zeroed baseline establishes a new segment.
+                self.baseline = Some(total);
+                self.reset = at;
+                self.pending.clear();
+                self.pending_ids.clear();
+                self.gap(at, Gap::ResetOrReplay);
+                return;
+            }
+            if total.gross < prev.gross {
+                self.gap(at, Gap::ResetOrReplay);
+                return;
+            }
+            if total.gross == prev.gross {
+                if !prev.agrees(total) {
+                    self.gap(at, Gap::Inconsistent);
                 }
+                if prev.read.is_none() {
+                    self.baseline = Some(total);
+                }
+                // An unchanged endpoint cannot acknowledge a pending
+                // response, even if its last usage is numerically equal.
+                return;
             }
         }
+        self.baseline = Some(total);
+        if total.gross == 0 {
+            return;
+        }
+        let diff = previous.and_then(|prev| total.delta(prev));
+        let gross = total.gross - previous.map_or(0, |prev| prev.gross);
+        let session = self.session_id.as_deref().unwrap_or("unknown");
+        let key = format!("legacy:{session}:{}:{at}:{}", self.reset, total.gross);
+        if !self.pending.is_empty() {
+            // A snapshot may cover a prefix of pending responses (delayed
+            // delivery) or several distinct responses at once.
+            let mut covered = Counts {
+                read: Some(0),
+                write: Some(0),
+                reasoning: Some(0),
+                ..Default::default()
+            };
+            let mut matched = 0;
+            for pending in &self.pending {
+                let Some(sum) = covered.plus(pending.usage) else {
+                    self.gap(at, Gap::Inconsistent);
+                    return;
+                };
+                covered = sum;
+                matched += 1;
+                if covered.gross >= gross
+                    || (previous.is_none() && pending.endpoint.is_some_and(|t| t.agrees(total)))
+                {
+                    break;
+                }
+            }
+            let tail = &self.pending[matched - 1];
+            let usage = tail.usage;
+            let index = tail.index;
+            let endpoint = tail.endpoint;
+            let anchored = previous.is_some() || endpoint.is_some();
+            // Only subtract known coverage, never import the full lifetime
+            // counter when a log begins in the middle of a thread.
+            let remainder = match previous {
+                Some(_) => diff.and_then(|d| d.delta(covered)),
+                None => total.delta(endpoint.unwrap_or(covered)),
+            };
+            if covered.gross > gross {
+                self.gap(at, Gap::Unknown);
+                return;
+            }
+            let indices: Vec<_> = self
+                .pending
+                .iter()
+                .take(matched)
+                .filter_map(|p| p.index)
+                .collect();
+            for pending in self.pending.drain(..matched) {
+                self.pending_ids.remove(&pending.id);
+            }
+            if let Some(extra) =
+                remainder.filter(|d| d.gross > 0 && last.is_some_and(|l| l.agrees(*d)))
+            {
+                if !anchored {
+                    self.gap(at, Gap::Unknown);
+                }
+                self.push(at, key, extra, true);
+                return;
+            }
+            if covered.gross == gross
+                || (previous.is_none() && endpoint.is_some_and(|t| t.agrees(total)))
+            {
+                // With no previous baseline the full snapshot can be checked
+                // only if it spans exactly the observed modern usage.
+                let comparable = diff.or_else(|| {
+                    (previous.is_none() && total.gross == covered.gross).then_some(total)
+                });
+                if comparable.is_some_and(|d| !d.agrees(covered))
+                    || last.is_some_and(|l| l.gross == usage.gross && !l.agrees(usage))
+                {
+                    // Equal gross alone does not establish any split. Preserve
+                    // the validated volume but withhold disputed components.
+                    for i in indices {
+                        let r = &mut self.records[i];
+                        r.partial = true;
+                        r.inconsistent = true;
+                        r.output = None;
+                        r.read = None;
+                        r.write = None;
+                        r.reasoning = None;
+                    }
+                    self.gap(at, Gap::Inconsistent);
+                } else if last.is_some_and(|l| !l.agrees(usage)) {
+                    self.gap(at, Gap::Unknown);
+                } else if matched > 1 {
+                    // The legacy delta covers the group, not just its tail.
+                    if indices.len() == matched && covered.gross == gross {
+                        for i in indices {
+                            self.records[i].aliases.push(format!("interval:{key}"));
+                        }
+                    } else {
+                        self.gap(at, Gap::Unknown);
+                    }
+                } else if let Some(i) = index {
+                    self.records[i].aliases.push(key);
+                }
+                return;
+            }
+            self.gap(at, Gap::Unknown);
+            return;
+        }
+
+        let mut delta = match previous {
+            None => match last {
+                Some(mut c) if c.gross > 0 && c.gross <= total.gross => {
+                    if total.read.is_some() && c.read.is_some() && total.delta(c).is_none() {
+                        c.read = None;
+                        self.gap(at, Gap::Inconsistent);
+                    }
+                    c
+                }
+                _ => {
+                    self.gap(at, Gap::Unknown);
+                    return;
+                }
+            },
+            Some(prev) => {
+                let Some(output) = total
+                    .output
+                    .checked_sub(prev.output)
+                    .filter(|n| *n <= gross)
+                else {
+                    self.gap(at, Gap::Inconsistent);
+                    return;
+                };
+                diff.or_else(|| last.filter(|l| l.gross == gross && l.output == output))
+                    .unwrap_or(Counts {
+                        gross,
+                        output,
+                        ..Default::default()
+                    })
+            }
+        };
+        if last.is_some_and(|l| l.gross == gross && !l.agrees(delta)) {
+            self.gap(at, Gap::Inconsistent);
+            delta.read = None;
+        }
+        if delta.read.is_none() {
+            delta.write = None;
+        }
+        self.push(at, key, delta, true);
     }
 }
 #[derive(Default)]
@@ -385,18 +640,14 @@ impl FileState {
     fn new(cycle_since: Option<SystemTime>) -> Self {
         Self {
             count: Accumulator {
-                cycle: cycle_since.map(|since| CycleDeltas {
-                    since,
-                    first_observation: None,
-                    deltas: Vec::new(),
-                }),
+                since: cycle_since.map_or(0, millis),
                 ..Accumulator::default()
             },
             ..Self::default()
         }
     }
 
-    fn scan(&mut self, path: &Path, start: i64, end: i64) -> std::io::Result<()> {
+    fn scan(&mut self, path: &Path) -> std::io::Result<()> {
         let meta = fs::metadata(path)?;
         let modified = meta.modified().ok();
         let created = meta.created().ok();
@@ -404,7 +655,9 @@ impl FileState {
             return Ok(());
         }
         if created != self.created || meta.len() <= self.len {
-            *self = Self::new(self.count.cycle.as_ref().map(|cycle| cycle.since));
+            let since = self.count.since;
+            *self = Self::default();
+            self.count.since = since;
         }
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
@@ -420,12 +673,15 @@ impl FileState {
             // Most bytes are message/tool contents. Never parse those.
             if !(line.contains("\"session_meta\"")
                 || line.contains("\"token_count\"")
+                || line.contains("\"token_usage")
                 || line.contains("\"turn_context\""))
             {
                 continue;
             }
             if let Ok(v) = serde_json::from_str(&line) {
-                self.count.ingest(&v, start, end);
+                self.count.ingest(&v);
+            } else {
+                self.count.malformed = true;
             }
         }
         self.len = meta.len();
@@ -435,45 +691,61 @@ impl FileState {
     }
 }
 #[derive(Default)]
+struct Batch {
+    records: Vec<Record>,
+    partial: bool,
+    inconsistent: bool,
+    observed: bool,
+}
+impl Batch {
+    fn summarize(self, from: SystemTime, to: SystemTime) -> (Stats, Totals) {
+        let (mut stats, models) =
+            crate::ledger::summarize_range(self.records, millis(from), millis(to));
+        stats.partial |= self.partial;
+        stats.inconsistent |= self.inconsistent;
+        (stats, models)
+    }
+}
+
+fn midnight(day: NaiveDate) -> std::io::Result<SystemTime> {
+    Local
+        .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .map(SystemTime::from)
+        .ok_or_else(|| std::io::Error::other("unavailable local day boundary"))
+}
+
+#[derive(Default)]
 struct Counter {
-    // Opt in for one daily scan only. Diagnostics and cycle readers leave this off.
-    sync_rows: Option<Vec<(String, u64, u64)>>,
-    models: Totals,
-    day: Option<NaiveDate>,
+    since: Option<SystemTime>,
     files: HashMap<PathBuf, FileState>,
 }
+
 impl Counter {
-    fn poll(&mut self, root: &Path, day: NaiveDate) -> std::io::Result<TokenUsage> {
-        self.poll_at(root, day, SystemTime::now())
-    }
-
-    fn poll_at(&mut self, root: &Path, day: NaiveDate, now: SystemTime) -> std::io::Result<TokenUsage> {
-        let midnight = |d: NaiveDate| {
-            Local
-                .from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
-                .earliest()
-                .map(SystemTime::from)
-        };
-        let (Some(start), Some(end)) = (midnight(day), day.succ_opt().and_then(midnight)) else {
-            return Err(std::io::Error::other("unavailable local day boundary"));
-        };
-        if self.day != Some(day) {
+    fn daily(&mut self, root: &Path, day: NaiveDate, now: SystemTime) -> std::io::Result<Batch> {
+        let since = midnight(day.pred_opt().unwrap_or(day))?;
+        if self.since != Some(since) {
+            self.since = Some(since);
             self.files.clear();
-            self.day = Some(day);
         }
-        // A future-dated event must become visible when its time arrives
-        // even when the file was not modified between the two scans.
-        Ok(self.poll_files(root, 0, 0, Some((start, start, end.min(now))))?.unwrap_or_default())
+        self.scan(
+            root,
+            since,
+            midnight(day)?,
+            now.min(midnight(day.succ_opt().unwrap_or(day))?),
+        )
     }
-
-    fn poll_files(
+    fn scan(
         &mut self,
         root: &Path,
-        start: i64,
-        end: i64,
-        cycle: Option<(SystemTime, SystemTime, SystemTime)>,
-    ) -> std::io::Result<Option<TokenUsage>> {
-        self.models = Totals::default();
+        since: SystemTime,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> std::io::Result<Batch> {
+        if self.since.is_none_or(|s| since < s) {
+            self.since = Some(since);
+            self.files.clear();
+        }
         let mut paths = Vec::new();
         collect(&root.join("sessions"), &mut paths, 0)?;
         let archived = root.join("archived_sessions");
@@ -482,91 +754,42 @@ impl Counter {
         }
         let known: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         self.files.retain(|path, _| known.contains(path.as_path()));
-        let mut sessions = HashMap::new();
+        let mut batch = Batch::default();
+        let from = millis(from);
+        let to = millis(to);
         for path in paths {
             let state = self
                 .files
                 .entry(path.clone())
-                .or_insert_with(|| FileState::new(cycle.map(|(since, _, _)| since)));
-            state.scan(&path, start, end)?;
-            let candidate = if let Some((_, from, to)) = cycle {
-                let Some(total) = state
-                    .count
-                    .cycle
-                    .as_ref()
-                    .and_then(|data| data.total(from, to))
-                else {
-                    continue;
-                };
-                total
-            } else {
-                (state.count.sum, state.count.daily.clone())
-            };
-            let key = state
-                .count
-                .session_id
-                .clone()
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            // Moving/copying an archived session must not count it twice.
-            match sessions.entry((state.count.session_id.is_some(), key)) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(candidate);
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let selected = entry.get_mut();
-                    if candidate.0.tokens > selected.0.tokens {
-                        *selected = candidate;
-                    } else if candidate.0.tokens == selected.0.tokens {
-                        if candidate.0.breakdown != selected.0.breakdown {
-                            selected.0.breakdown = None;
-                        } else if candidate.1 != selected.1 {
-                            // Conflicting copies cannot establish a reliable model.
-                            selected.1.clear();
-                            record(&mut selected.1, &Arc::default(), selected.0);
-                        }
-                    }
+                .or_insert_with(|| FileState::new(self.since));
+            if state.scan(&path).is_err() {
+                batch.partial = true;
+                continue;
+            }
+            let acc = &state.count;
+            batch.observed |= acc.first.is_some_and(|t| t < to);
+            batch.partial |= acc.malformed || state.offset < state.len;
+            for &(at, gap) in &acc.gaps {
+                if from <= at && at < to {
+                    batch.partial = true;
+                    batch.inconsistent |= gap == Gap::Inconsistent;
                 }
             }
+            batch
+                .records
+                .extend(acc.records.iter().filter(|r| r.at < to).cloned());
         }
-        if sessions.is_empty() {
-            return Ok(None);
+        if !batch.observed {
+            batch.partial = true;
         }
-        let mut sum = TokenUsage::default();
-        for ((has_session_id, id), (usage, by_context)) in sessions {
-            if let Some(rows) = &mut self.sync_rows {
-                // Leave path-only records and sessions without activity today local.
-                if has_session_id && usage.tokens > 0 {
-                    let uncached = usage
-                        .breakdown
-                        .map_or(u64::MAX, TokenBreakdown::without_cache);
-                    rows.push((id, uncached, usage.tokens));
-                }
-            }
-            sum.add(usage);
-            for (context, parts) in by_context {
-                self.models.add(
-                    &context.model,
-                    &context.speed,
-                    parts.uncached_input,
-                    parts.cached_input,
-                    parts.output,
-                    0,
-                    0,
-                );
-            }
-        }
-        if sum.breakdown.is_none() {
-            self.models = Totals::default();
-        }
-        Ok(Some(sum))
+        Ok(batch)
     }
 }
 
-/// Incremental totals for arbitrary cycle bounds, independent of the daily display.
 #[derive(Default)]
 pub struct CycleCounter {
-    since: Option<SystemTime>,
     counter: Counter,
+    models: Totals,
 }
 
 impl CycleCounter {
@@ -575,15 +798,12 @@ impl CycleCounter {
         from: SystemTime,
         to: SystemTime,
     ) -> std::io::Result<Option<(u64, Totals)>> {
-        let Some(root) = std::env::var_os("CODEX_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
-        else {
+        let Some(root) = codex_root() else {
             return Ok(None);
         };
-        let count = self.totals_in(&root, from, to)?;
-        Ok(count.map(|tokens| (tokens, self.counter.models.clone())))
+        Ok(self
+            .totals_in(&root, from, to)?
+            .map(|tokens| (tokens, self.models.clone())))
     }
 
     fn totals_in(
@@ -595,20 +815,13 @@ impl CycleCounter {
         if from >= to {
             return Ok(None);
         }
-        if self.since.is_none_or(|since| from < since) {
-            self.counter.files.clear();
-            self.since = Some(from);
+        let batch = self.counter.scan(root, from, from, to)?;
+        if !batch.observed || batch.inconsistent || batch.partial {
+            return Ok(None);
         }
-        // Daily aggregation is disabled here. The deltas kept on each file are
-        // filtered separately, so a moving end never invalidates the cursor.
-        let since = self.since.unwrap_or(from);
-        self.counter
-            .poll_files(root, 0, 0, Some((since, from, to)))
-            .map(|usage| {
-                usage
-                    .and_then(|usage| usage.breakdown)
-                    .map(TokenBreakdown::without_cache)
-            })
+        let (stats, models) = batch.summarize(from, to);
+        self.models = models;
+        Ok(stats.net)
     }
 }
 fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) -> std::io::Result<()> {
@@ -631,6 +844,14 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ts(s: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(s)
+    }
+    impl Accumulator {
+        fn summary(&self) -> Stats {
+            crate::ledger::summarize_range(self.records.clone(), 100_000, 200_000).0
+        }
+    }
 
     #[test]
     fn slow_scans_skip_missed_intervals_without_losing_their_phase() {
@@ -650,33 +871,33 @@ mod tests {
     fn event(ts: i64, total: u64, last: u64) -> serde_json::Value {
         serde_json::json!({"timestamp":chrono::DateTime::from_timestamp(ts,0).unwrap().to_rfc3339(),
             "type":"event_msg","payload":{"type":"token_count","info":{
-                "total_token_usage":{"total_tokens":total},"last_token_usage":{"total_tokens":last}}}})
+                "total_token_usage":{"input_tokens":total,"output_tokens":0,"total_tokens":total},"last_token_usage":{"input_tokens":last,"output_tokens":0,"total_tokens":last}}}})
     }
     #[test]
     fn counts_deltas_once_and_excludes_previous_day() {
         let mut a = Accumulator::default();
-        a.ingest(&event(99, 1000, 1000), 100, 200);
-        a.ingest(&event(101, 1050, 50), 100, 200);
-        a.ingest(&event(102, 1050, 50), 100, 200);
-        a.ingest(&event(103, 1100, 50), 100, 200);
-        a.ingest(&event(104, 1080, 30), 100, 200);
-        a.ingest(&event(105, 1120, 20), 100, 200);
-        a.ingest(&event(200, 1200, 80), 100, 200);
-        assert_eq!(a.sum.tokens, 120);
-        assert_eq!(a.sum.breakdown, None);
+        a.ingest(&event(99, 1000, 1000));
+        a.ingest(&event(101, 1050, 50));
+        a.ingest(&event(102, 1050, 50));
+        a.ingest(&event(103, 1100, 50));
+        a.ingest(&event(104, 1080, 30));
+        a.ingest(&event(105, 1120, 20));
+        a.ingest(&event(200, 1200, 80));
+        assert_eq!(a.summary().gross, 120);
+        assert_eq!(a.summary().codex_breakdown(), None);
     }
     #[test]
     fn first_record_does_not_import_lifetime_and_fork_ignores_copied_history() {
         let mut a = Accumulator::default();
-        a.ingest(&event(101, 10000, 10), 100, 200);
-        assert_eq!(a.sum.tokens, 10);
+        a.ingest(&event(101, 10000, 10));
+        assert_eq!(a.summary().gross, 10);
         let mut fork = Accumulator {
-            created_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(110)),
+            created_at: Some(ts(110)),
             ..Default::default()
         };
-        fork.ingest(&event(105, 10000, 900), 100, 200);
-        fork.ingest(&event(111, 10020, 20), 100, 200);
-        assert_eq!(fork.sum.tokens, 20);
+        fork.ingest(&event(105, 10000, 900));
+        fork.ingest(&event(111, 10020, 20));
+        assert_eq!(fork.summary().gross, 20);
     }
 
     #[test]
@@ -695,13 +916,13 @@ mod tests {
         current["timestamp"] = "1970-01-01T00:01:40.900Z".into();
 
         for record in [header, copied, current] {
-            fork.ingest(&record, 100, 101);
+            fork.ingest(&record);
         }
 
-        assert_eq!(fork.sum.tokens, 4);
-        let (cycle, _) = fork.cycle.unwrap().total(from, to).unwrap();
-        assert_eq!(cycle.tokens, 4);
-        assert_eq!(cycle.breakdown.unwrap().without_cache(), 3);
+        assert_eq!(fork.summary().gross, 4);
+        let (cycle, _) = crate::ledger::summarize_range(fork.records, millis(from), millis(to));
+        assert_eq!(cycle.gross, 4);
+        assert_eq!(cycle.codex_breakdown().unwrap().without_cache(), 3);
     }
 
     fn described_event(ts: i64, sum: [u64; 3], last: [u64; 3]) -> serde_json::Value {
@@ -721,16 +942,25 @@ mod tests {
 
     #[test]
     fn replaced_file_discards_the_old_cursor_even_when_larger() {
-        let path = std::env::temp_dir().join(format!("widget-replaced-{}.jsonl", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("widget-replaced-{}.jsonl", std::process::id()));
         let mut state = FileState::new(None);
-        fs::write(&path, format!("{}\n", described_event(100, [5, 0, 0], [5, 0, 0]))).unwrap();
-        state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum.tokens, 5);
+        fs::write(
+            &path,
+            format!("{}\n", described_event(100, [5, 0, 0], [5, 0, 0])),
+        )
+        .unwrap();
+        state.scan(&path).unwrap();
+        assert_eq!(state.count.summary().gross, 5);
         // Simulate a different creation timestamp without relying on filesystem precision.
         state.created = Some(SystemTime::UNIX_EPOCH);
-        fs::write(&path, format!("{}\n", described_event(101, [123, 0, 0], [123, 0, 0]))).unwrap();
-        state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum.tokens, 123);
+        fs::write(
+            &path,
+            format!("{}\n", described_event(101, [123, 0, 0], [123, 0, 0])),
+        )
+        .unwrap();
+        state.scan(&path).unwrap();
+        assert_eq!(state.count.summary().gross, 123);
         fs::remove_file(path).unwrap();
     }
 
@@ -756,7 +986,10 @@ mod tests {
         )
         .unwrap();
         let mut day = Counter::default();
-        day.poll_files(&root, 100, 103, None).unwrap();
+        let (_, models) = day
+            .scan(&root, ts(100), ts(100), ts(103))
+            .unwrap()
+            .summarize(ts(100), ts(103));
         let mut expected = Totals::default();
         expected.add("second", "", 4, 2, 1, 0, 0);
         let mut cycle = CycleCounter::default();
@@ -765,9 +998,9 @@ mod tests {
             cycle.totals_in(&root, time(101), time(103)).unwrap(),
             Some(5)
         );
-        assert_eq!(cycle.counter.models, expected);
+        assert_eq!(cycle.models, expected);
         expected.add("first", "fast", 5, 10, 3, 0, 0);
-        assert_eq!(day.models, expected);
+        assert_eq!(models, expected);
         fs::remove_file(path).unwrap();
         fs::remove_dir(sessions).unwrap();
         fs::remove_dir(root).unwrap();
@@ -784,10 +1017,10 @@ mod tests {
             described_event(104, [50, 72, 18], [6, 10, 4]),
             described_event(200, [52, 87, 21], [2, 15, 3]),
         ] {
-            count.ingest(&event, 100, 200);
+            count.ingest(&event);
         }
-        let breakdown = count.sum.breakdown.unwrap();
-        assert_eq!(count.sum.tokens, 40);
+        let breakdown = count.summary().codex_breakdown().unwrap();
+        assert_eq!(count.summary().gross, 40);
         assert_eq!(
             breakdown,
             TokenBreakdown {
@@ -802,20 +1035,23 @@ mod tests {
     #[test]
     fn partial_log_counts_only_the_last_request_and_requires_a_complete_split() {
         let mut count = Accumulator::default();
-        count.ingest(&described_event(101, [50, 900, 23], [4, 8, 3]), 100, 200);
-        assert_eq!(count.sum.tokens, 15);
-        assert_eq!(count.sum.breakdown.unwrap().without_cache(), 7);
+        count.ingest(&described_event(101, [50, 900, 23], [4, 8, 3]));
+        assert_eq!(count.summary().gross, 15);
+        assert_eq!(
+            count.summary().codex_breakdown().unwrap().without_cache(),
+            7
+        );
 
         let mut invalid = described_event(103, [60, 930, 24], [2, 5, 1]);
         invalid["payload"]["info"]["total_token_usage"]["cached_input_tokens"] = 1_000.into();
-        count.ingest(&invalid, 100, 200);
-        assert_eq!(count.sum.tokens, 56);
-        assert_eq!(count.sum.breakdown, None);
+        count.ingest(&invalid);
+        assert_eq!(count.summary().gross, 56);
+        assert_eq!(count.summary().codex_breakdown(), None);
 
         let mut contradictory = Accumulator::default();
-        contradictory.ingest(&described_event(101, [4, 100, 7], [5, 8, 3]), 100, 200);
-        assert_eq!(contradictory.sum.tokens, 16);
-        assert_eq!(contradictory.sum.breakdown, None);
+        contradictory.ingest(&described_event(101, [4, 100, 7], [5, 8, 3]));
+        assert_eq!(contradictory.summary().gross, 16);
+        assert_eq!(contradictory.summary().codex_breakdown(), None);
     }
 
     #[test]
@@ -827,13 +1063,13 @@ mod tests {
             let mut first = described_event(101, [4, 100, 7], [4, 100, 7]);
             first["payload"]["info"]["last_token_usage"] = missing_or_invalid_last;
             let mut count = Accumulator::default();
-            count.ingest(&first, 100, 200);
-            assert_eq!(count.sum.tokens, 0);
-            assert_eq!(count.sum.breakdown, None);
+            count.ingest(&first);
+            assert_eq!(count.summary().gross, 0);
+            assert_eq!(count.gaps[0].1, Gap::Unknown);
 
-            count.ingest(&described_event(102, [6, 115, 10], [2, 15, 3]), 100, 200);
-            assert_eq!(count.sum.tokens, 20);
-            assert_eq!(count.sum.breakdown, None);
+            count.ingest(&described_event(102, [6, 115, 10], [2, 15, 3]));
+            assert_eq!(count.summary().gross, 20);
+            assert_eq!(count.gaps[0].1, Gap::Unknown);
         }
     }
 
@@ -842,19 +1078,30 @@ mod tests {
         let mut first = described_event(99, [4, 100, 7], [4, 100, 7]);
         first["payload"]["info"]["last_token_usage"] = serde_json::Value::Null;
         let mut count = Accumulator::default();
-        count.ingest(&first, 100, 200);
-        count.ingest(&described_event(102, [6, 115, 10], [2, 15, 3]), 100, 200);
-        assert_eq!(count.sum.tokens, 20);
-        assert_eq!(count.sum.breakdown.unwrap().without_cache(), 5);
+        count.ingest(&first);
+        count.ingest(&described_event(102, [6, 115, 10], [2, 15, 3]));
+        assert_eq!(count.summary().gross, 20);
+        assert_eq!(
+            count.summary().codex_breakdown().unwrap().without_cache(),
+            5
+        );
     }
 
     #[test]
     fn complete_last_request_can_account_for_a_delta_after_a_legacy_baseline() {
         let mut count = Accumulator::default();
-        count.ingest(&event(99, 100, 100), 100, 200);
-        count.ingest(&described_event(101, [44, 62, 14], [4, 12, 4]), 100, 200);
-        assert_eq!(count.sum.tokens, 20);
-        assert_eq!(count.sum.breakdown.unwrap().without_cache(), 8);
+        let mut old = described_event(99, [40, 50, 10], [40, 50, 10]);
+        old["payload"]["info"]["total_token_usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cached_input_tokens");
+        count.ingest(&old);
+        count.ingest(&described_event(101, [44, 62, 14], [4, 12, 4]));
+        assert_eq!(count.summary().gross, 20);
+        assert_eq!(
+            count.summary().codex_breakdown().unwrap().without_cache(),
+            8
+        );
     }
     #[test]
     fn replayed_parent_header_keeps_child_usage_and_deduplicates_its_archive() {
@@ -901,19 +1148,22 @@ mod tests {
         fs::write(&child_path, &child_log).unwrap();
         fs::write(&archive, &child_log).unwrap();
         let mut day = Counter::default();
-        let usage = day.poll_files(&root, 100, 103, None).unwrap().unwrap();
-        assert_eq!(usage.tokens, 28);
+        let (usage, models) = day
+            .scan(&root, ts(100), ts(100), ts(103))
+            .unwrap()
+            .summarize(ts(100), ts(103));
+        assert_eq!(usage.gross, 28);
         let mut expected = Totals::default();
         expected.add("first", "", 8, 10, 2, 0, 0);
         expected.add("second", "", 2, 5, 1, 0, 0);
-        assert_eq!(day.models, expected);
+        assert_eq!(models, expected);
         let mut cycle = CycleCounter::default();
         let time = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
         assert_eq!(
             cycle.totals_in(&root, time(100), time(103)).unwrap(),
             Some(13)
         );
-        assert_eq!(cycle.counter.models, expected);
+        assert_eq!(cycle.models, expected);
         for file in [parent_path, child_path, archive] {
             fs::remove_file(file).unwrap();
         }
@@ -955,29 +1205,38 @@ mod tests {
         fs::write(&b, &log).unwrap();
         let mut counter = Counter::default();
         let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(start as u64 + 1);
-        assert_eq!(counter.poll_at(&root, day, cutoff).unwrap().tokens, 0);
-        counter.sync_rows = Some(Vec::new());
-        let usage = counter.poll_at(&root, day, cutoff + Duration::from_secs(1)).unwrap();
-        assert_eq!(
-            counter.sync_rows.take().unwrap(),
-            [("synthetic-session".into(), 8, 30)]
-        );
-        assert_eq!(usage.tokens, 30);
-        assert_eq!(usage.breakdown.unwrap().cached_input, 22);
-        assert_eq!(usage.breakdown.unwrap().without_cache(), 8);
+        let batch = counter.daily(&root, day, cutoff).unwrap();
+        assert_eq!(batch.summarize(midnight(day).unwrap(), cutoff).0.gross, 0);
+        let to = cutoff + Duration::from_secs(1);
+        let batch = counter.daily(&root, day, to).unwrap();
+        assert!(batch
+            .records
+            .iter()
+            .all(|r| r.id.starts_with("legacy:synthetic-session:")));
+        let usage = batch.summarize(midnight(day).unwrap(), to).0;
+        assert_eq!(usage.count, 1);
+        assert_eq!(usage.gross, 30);
+        assert_eq!(usage.codex_breakdown().unwrap().cached_input, 22);
+        assert_eq!(usage.codex_breakdown().unwrap().without_cache(), 8);
         let tomorrow = day.succ_opt().unwrap();
         let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(next as u64 + 2);
-        let next_usage = counter.poll_at(&root, tomorrow, cutoff).unwrap();
-        assert_eq!(next_usage.tokens, 10);
-        assert_eq!(next_usage.breakdown.unwrap().cached_input, 2);
+        let next_usage = counter
+            .daily(&root, tomorrow, cutoff)
+            .unwrap()
+            .summarize(midnight(tomorrow).unwrap(), cutoff)
+            .0;
+        assert_eq!(counter.since, Some(midnight(day).unwrap()));
+        assert_eq!(next_usage.gross, 10);
+        assert_eq!(next_usage.codex_breakdown().unwrap().cached_input, 2);
         fs::write(&b, format!("{}\n{}\n", header, event(next + 1, 20, 20))).unwrap();
         fs::write(&a, format!("{}\n", event(next + 1, 3, 3))).unwrap();
-        counter.sync_rows = Some(Vec::new());
-        assert_eq!(counter.poll_at(&root, tomorrow, cutoff).unwrap().tokens, 23);
-        assert_eq!(
-            counter.sync_rows.take().unwrap(),
-            [("synthetic-session".into(), u64::MAX, 20)]
-        );
+        let usage = counter
+            .daily(&root, tomorrow, cutoff)
+            .unwrap()
+            .summarize(midnight(tomorrow).unwrap(), cutoff)
+            .0;
+        assert_eq!(usage.gross, 23);
+        assert!(usage.net.is_none() && usage.partial);
         fs::remove_file(a).unwrap();
         fs::remove_file(b).unwrap();
         fs::remove_dir(sessions).unwrap();
@@ -1027,15 +1286,7 @@ mod tests {
             counter.totals_in(&root, ts(120_000), ts(126_000)).unwrap(),
             Some(9)
         );
-        assert_eq!(
-            counter.counter.files[&active]
-                .count
-                .cycle
-                .as_ref()
-                .unwrap()
-                .since,
-            from
-        );
+        assert_eq!(counter.counter.files[&active].count.since, millis(from));
         assert_eq!(
             counter.totals_in(&root, ts(99_000), ts(126_000)).unwrap(),
             Some(67)
@@ -1076,19 +1327,437 @@ mod tests {
         write!(file, "{}", event(101, 120, 20)).unwrap();
         file.flush().unwrap();
         let mut state = FileState::default();
-        state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum.tokens, 0);
+        state.scan(&path).unwrap();
+        assert_eq!(state.count.summary().gross, 0);
         writeln!(file).unwrap();
         file.flush().unwrap();
-        state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum.tokens, 20);
-        state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum.tokens, 20);
+        state.scan(&path).unwrap();
+        assert_eq!(state.count.summary().gross, 20);
+        state.scan(&path).unwrap();
+        assert_eq!(state.count.summary().gross, 20);
         writeln!(file, "{}", event(102, 140, 20)).unwrap();
         file.flush().unwrap();
-        state.scan(&path, 100, 200).unwrap();
-        assert_eq!(state.count.sum.tokens, 40);
+        state.scan(&path).unwrap();
+        assert_eq!(state.count.summary().gross, 40);
         drop(file);
         fs::remove_file(path).unwrap();
+    }
+
+    fn modern(at: i64, id: &str, gross: u64) -> serde_json::Value {
+        serde_json::json!({"type":"token_usage_record",
+            "timestamp":chrono::DateTime::from_timestamp(at,0).unwrap().to_rfc3339(),
+            "payload":{"response_id":id,"usage":{"input_tokens":gross,"output_tokens":0,
+                "total_tokens":gross,"cached_input_tokens":0}}})
+    }
+
+    #[test]
+    fn audited_c_r1_counts_one_response_across_snapshots_and_copies() {
+        // 2026-12-11 UTC−03. Only usage metadata from the anonymized audit.
+        use serde_json::json;
+        let prev = json!({"input_tokens":78338829,"cached_input_tokens":77414784,"cache_write_input_tokens":0,
+                        "output_tokens":119389,"reasoning_output_tokens":48746,"total_tokens":78458218});
+        let usage = json!({"input_tokens":356154,"cached_input_tokens":355968,"cache_write_input_tokens":0,
+                        "output_tokens":353,"reasoning_output_tokens":224,"total_tokens":356507});
+        let total = json!({"input_tokens":78694983,"cached_input_tokens":77770752,"cache_write_input_tokens":0,
+                        "output_tokens":119742,"reasoning_output_tokens":48970,"total_tokens":78814725});
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"C-S1"}}),
+            json!({"type":"event_msg","timestamp":"2026-12-11T10:40:47.970-03:00","payload":{"type":"token_count","info":{"total_token_usage":prev}}}),
+            json!({"type":"turn_context","timestamp":"2026-12-11T10:41:42.185-03:00","payload":{"model":"gpt-6.2-sol"}}),
+            json!({"type":"token_usage_record","timestamp":"2026-12-11T10:41:52.972-03:00","payload":{
+                "response_id":"C-R1","turn_id":"C-T1","usage":usage,"turn_token_usage":usage,"thread_token_usage":total}}),
+            json!({"type":"event_msg","timestamp":"2026-12-11T10:41:52.978-03:00","payload":{"type":"token_count",
+                "info":{"total_token_usage":total,"last_token_usage":usage}}}),
+        ];
+        let root = std::env::temp_dir().join(format!("widget-cr1-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let log = |modern: bool| {
+            records
+                .iter()
+                .filter(|r| modern || r["type"] != "token_usage_record")
+                .map(|r| format!("{r}\n"))
+                .collect::<String>()
+        };
+        fs::write(sessions.join("full.jsonl"), log(true)).unwrap();
+        fs::write(sessions.join("legacy.jsonl"), log(false)).unwrap();
+        let at = |time: &str| SystemTime::from(chrono::DateTime::parse_from_rfc3339(time).unwrap());
+        let from = at("2026-12-11T10:41:42.185-03:00");
+        let to = at("2026-12-11T10:41:53-03:00");
+        let mut counter = Counter::default();
+        for _ in 0..2 {
+            let batch = counter.scan(&root, from, from, to).unwrap();
+            let item = batch
+                .records
+                .iter()
+                .find(|r| r.id == "response:C-R1")
+                .unwrap();
+            assert_eq!(item.model, "gpt-6.2-sol");
+            assert_eq!(item.aliases.len(), 1);
+            let stats = batch.summarize(from, to).0;
+            assert_eq!(
+                (stats.gross, stats.net, stats.count),
+                (356507, Some(539), 1)
+            );
+            assert_eq!(
+                (stats.output, stats.write, stats.reasoning),
+                (Some(353), Some(0), Some(224))
+            );
+            assert!(!stats.inconsistent && !stats.partial);
+        }
+        assert_eq!(
+            CycleCounter::default().totals_in(&root, from, to).unwrap(),
+            Some(539)
+        );
+        let day = chrono::DateTime::<Local>::from(from).date_naive();
+        let history = root.join("measurements");
+        let open = || Ledger::at("codex", Some(history.clone()));
+        let batch = counter.scan(&root, from, from, to).unwrap();
+        let stats = open().update(day, batch.records, false, false).0;
+        assert_eq!(
+            (stats.gross, stats.net, stats.count),
+            (356507, Some(539), 1)
+        );
+        for file in ["full.jsonl", "legacy.jsonl"] {
+            fs::remove_file(sessions.join(file)).unwrap();
+        }
+        let empty = Counter::default().scan(&root, from, from, to).unwrap();
+        assert!(empty.records.is_empty());
+        let stats = open().update(day, empty.records, empty.partial, false).0;
+        assert_eq!(
+            (stats.gross, stats.net, stats.count, stats.partial),
+            (356507, Some(539), 1, true)
+        );
+        fs::remove_file(history.join(format!("{day}.json"))).unwrap();
+        fs::remove_dir(history).unwrap();
+        fs::remove_dir(sessions).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn reversed_snapshot_without_thread_baseline_is_partial_and_counted_once() {
+        let mut acc = Accumulator::default();
+        acc.ingest(&described_event(100, [10, 0, 0], [10, 0, 0]));
+        acc.ingest(&modern(100, "R", 10));
+        let stats = acc.summary();
+        assert_eq!((stats.gross, stats.count, stats.partial), (10, 1, true));
+    }
+
+    #[test]
+    fn divergent_copies_union_by_response_id_even_for_equal_counts() {
+        let mut a = Accumulator::default();
+        let mut b = Accumulator::default();
+        for log in [&mut a, &mut b] {
+            log.ingest(&serde_json::json!({"type":"session_meta","payload":{"id":"same"}}));
+            log.ingest(&modern(100, "shared", 100));
+        }
+        a.ingest(&modern(101, "a", 10));
+        b.ingest(&modern(101, "b", 20));
+        a.records.extend(b.records);
+        assert_eq!(a.summary().gross, 130);
+        a.ingest(&modern(101, "c", 10));
+        a.ingest(&modern(101, "c", 10));
+        assert_eq!((a.summary().gross, a.summary().count), (140, 4));
+    }
+
+    #[test]
+    fn inconsistent_synthetic_missing_and_absent_cache_are_distinct() {
+        let mut acc = Accumulator::default();
+        let mut synthetic = modern(100, "context", 0);
+        synthetic["payload"]["usage"]["total_tokens"] = 1_000_000.into();
+        acc.ingest(&synthetic);
+        let mut inconsistent = modern(101, "bad", 10);
+        inconsistent["payload"]["usage"]["total_tokens"] = 11.into();
+        acc.ingest(&inconsistent);
+        let mut unknown = modern(102, "unknown", 15);
+        unknown["payload"]["usage"] = serde_json::json!({"total_tokens":15});
+        acc.ingest(&unknown);
+        assert_eq!(
+            acc.gaps,
+            [
+                (100000, Gap::Synthetic),
+                (101000, Gap::Inconsistent),
+                (102000, Gap::Unknown)
+            ]
+        );
+        assert!(acc.records.is_empty());
+        let mut no_read = modern(103, "unknown-cache", 20);
+        no_read["payload"]["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cached_input_tokens");
+        acc.ingest(&no_read);
+        let stats = acc.summary();
+        assert_eq!(
+            (stats.gross, stats.net, stats.write, stats.reasoning),
+            (20, None, None, None)
+        );
+        assert!(stats.partial);
+    }
+
+    #[test]
+    fn regression_v2_close_equal_responses_with_distinct_thread_endpoints() {
+        let mut a = Accumulator::default();
+        a.ingest(&described_event(100, [10, 0, 0], [10, 0, 0]));
+        let mut next = modern(101, "next", 10);
+        next["payload"]["thread_token_usage"] =
+            modern(101, "unused", 20)["payload"]["usage"].clone();
+        a.ingest(&next);
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (20, Some(20), 2, true, false)
+        );
+        assert!(a.gaps.is_empty(), "{:?}", a.gaps);
+        assert_eq!(a.records.len(), 2);
+        assert_eq!((a.records[0].at, a.records[0].legacy), (100000, true));
+        assert_eq!(
+            (a.records[1].id.as_str(), a.records[1].at),
+            ("response:next", 101000)
+        );
+        assert!(a.records.iter().all(|r| r.aliases.is_empty()));
+    }
+
+    #[test]
+    fn regression_v2_first_modern_then_equal_legacy_suffix_without_prior_snapshot() {
+        let mut a = Accumulator::default();
+        let mut first = modern(100, "first", 10);
+        first["payload"]["thread_token_usage"] = first["payload"]["usage"].clone();
+        a.ingest(&first);
+        a.ingest(&described_event(101, [20, 0, 0], [10, 0, 0]));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (20, Some(20), 2, true, false)
+        );
+        assert!(a.gaps.is_empty(), "{:?}", a.gaps);
+        assert_eq!(a.records.len(), 2);
+        assert_eq!(
+            (a.records[0].id.as_str(), a.records[0].at),
+            ("response:first", 100000)
+        );
+        assert_eq!((a.records[1].at, a.records[1].legacy), (101000, true));
+        assert!(a.records.iter().all(|r| r.aliases.is_empty()));
+    }
+
+    #[test]
+    fn regression_v2_unanchored_equal_suffix_is_partial_and_has_no_proven_alias() {
+        let mut a = Accumulator::default();
+        a.ingest(&modern(100, "first", 10));
+        a.ingest(&described_event(101, [20, 0, 0], [10, 0, 0]));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (20, Some(20), 2, true, false)
+        );
+        assert!(a.records.iter().all(|r| r.aliases.is_empty()));
+        assert_eq!(a.gaps, [(101000, Gap::Unknown)]);
+    }
+
+    #[test]
+    fn regression_v2_stale_snapshot_does_not_consume_pending_response() {
+        let mut a = Accumulator::default();
+        a.ingest(&described_event(99, [100, 0, 0], [10, 0, 0]));
+        a.ingest(&modern(100, "new", 10));
+        a.ingest(&described_event(101, [100, 0, 0], [10, 0, 0]));
+        a.ingest(&described_event(102, [110, 0, 0], [10, 0, 0]));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (10, Some(10), 1, false, false)
+        );
+        assert!(a.gaps.is_empty(), "{:?}", a.gaps);
+        assert_eq!(a.records.len(), 2);
+        let r = &a.records[1];
+        assert_eq!((r.id.as_str(), r.at), ("response:new", 100000));
+        assert_eq!(r.aliases, ["legacy:unknown:0:102000:110"]);
+    }
+
+    #[test]
+    fn regression_v2_two_modern_responses_cover_one_snapshot_without_gap() {
+        let mut a = Accumulator::default();
+        a.ingest(&described_event(99, [20, 0, 0], [20, 0, 0]));
+        a.ingest(&modern(100, "one", 10));
+        a.ingest(&modern(101, "two", 10));
+        a.ingest(&described_event(102, [40, 0, 0], [10, 0, 0]));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (20, Some(20), 2, false, false)
+        );
+        assert!(a.gaps.is_empty(), "{:?}", a.gaps);
+        assert_eq!(a.records.len(), 3);
+        assert_eq!(
+            (a.records[1].id.as_str(), a.records[1].at),
+            ("response:one", 100000)
+        );
+        assert_eq!(
+            (a.records[2].id.as_str(), a.records[2].at),
+            ("response:two", 101000)
+        );
+        for r in &a.records[1..] {
+            assert_eq!(r.aliases, ["interval:legacy:unknown:0:102000:40"]);
+        }
+    }
+
+    #[test]
+    fn two_modern_responses_with_equal_counts_and_one_snapshot_do_not_add_a_third() {
+        let mut a = Accumulator::default();
+        a.ingest(&described_event(99, [20, 0, 0], [20, 0, 0]));
+        a.ingest(&modern(100, "one", 10));
+        a.ingest(&modern(101, "two", 10));
+        a.ingest(&described_event(102, [40, 0, 0], [10, 0, 0]));
+        assert_eq!((a.summary().gross, a.summary().count), (20, 2));
+    }
+
+    #[test]
+    fn uncovered_legacy_suffix_follows_a_modern_response_without_intermediate_snapshot() {
+        let mut a = Accumulator::default();
+        a.ingest(&described_event(99, [20, 0, 0], [20, 0, 0]));
+        a.ingest(&modern(100, "one", 10));
+        a.ingest(&described_event(101, [35, 0, 0], [5, 0, 0]));
+        assert_eq!((a.summary().gross, a.summary().count), (15, 2));
+        a.ingest(&modern(102, "two", 10));
+        a.ingest(&described_event(103, [44, 0, 1], [9, 0, 1]));
+        assert_eq!((a.summary().gross, a.summary().count), (25, 3));
+        assert_eq!(a.gaps, [(103000, Gap::Inconsistent)]);
+    }
+
+    #[test]
+    fn zero_baseline_starts_another_legacy_segment_without_inventing_nonzero_resets() {
+        let mut a = Accumulator::default();
+        for (at, total, last) in [
+            (100, 100, 100),
+            (101, 140, 40),
+            (102, 140, 40),
+            (103, 70, 70),
+            (104, 0, 0),
+            (105, 20, 20),
+        ] {
+            a.ingest(&described_event(at, [total, 0, 0], [last, 0, 0]));
+        }
+        assert_eq!(a.summary().gross, 160);
+        assert_eq!(
+            a.gaps,
+            [(103000, Gap::ResetOrReplay), (104000, Gap::ResetOrReplay)]
+        );
+        assert!(a.summary().partial);
+    }
+
+    // All counters in these fixtures share thread T and start at zero.
+    // t=99 is before the window. Results are checked over [100, 200).
+    fn series() -> Accumulator {
+        let mut a = Accumulator::default();
+        a.ingest(&serde_json::json!({"type":"session_meta","payload":{"id":"T"}}));
+        a
+    }
+    fn units(n: u64) -> serde_json::Value {
+        serde_json::json!({"input_tokens":8*n,"cached_input_tokens":4*n,"output_tokens":2*n,
+            "cache_write_input_tokens":0,"reasoning_output_tokens":0,"total_tokens":10*n})
+    }
+    fn individual(ms: i64, id: &str, n: u64) -> serde_json::Value {
+        serde_json::json!({"type":"token_usage_record","timestamp":chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339(),
+        "payload":{"thread_id":"T","response_id":id,"usage":units(1),"thread_token_usage":units(n)}})
+    }
+    fn cumulative(t: i64, n: u64) -> serde_json::Value {
+        let mut v = described_event(t, [0; 3], [0; 3]);
+        v["payload"]["info"] =
+            serde_json::json!({"total_token_usage":units(n),"last_token_usage":units(1)});
+        v
+    }
+    #[test]
+    fn audit3_a_close_endpoints() {
+        let mut a = series();
+        a.ingest(&cumulative(100, 1));
+        a.ingest(&individual(100500, "B", 2));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (20, Some(12), 2, true, false)
+        );
+        assert!(a.records.iter().all(|r| r.aliases.is_empty()));
+    }
+    #[test]
+    fn audit3_b_initial_modern_prefix() {
+        let mut a = series();
+        a.ingest(&individual(100000, "A", 1));
+        a.ingest(&cumulative(101, 2));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial, s.inconsistent),
+            (20, Some(12), 2, true, false)
+        );
+        assert!(a.records.iter().all(|r| r.aliases.is_empty()));
+    }
+    #[test]
+    fn audit3_c_stale_or_lower_snapshot() {
+        for replay in [10, 9] {
+            let mut a = series();
+            a.ingest(&cumulative(99, 10));
+            a.ingest(&individual(100000, "A", 11));
+            a.ingest(&cumulative(101, replay));
+            a.ingest(&cumulative(102, 11));
+            let s = a.summary();
+            assert_eq!(
+                (s.gross, s.net, s.count, s.partial, s.inconsistent),
+                (10, Some(6), 1, false, false)
+            );
+            assert_eq!(a.records[1].aliases, ["legacy:T:0:102000:110"]);
+            assert_eq!(a.reset, 0);
+            assert_eq!(a.gaps.len(), usize::from(replay < 10));
+        }
+    }
+    #[test]
+    fn audit3_d_same_gross_disputed_composition() {
+        let mut a = series();
+        a.ingest(&individual(100000, "A", 1));
+        let mut v = cumulative(101, 1);
+        v["payload"]["info"] = serde_json::json!({"total_token_usage":{"input_tokens":9,"cached_input_tokens":7,"output_tokens":1,"total_tokens":10}});
+        a.ingest(&v);
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.output, s.count, s.partial, s.inconsistent),
+            (10, None, None, 1, true, true)
+        );
+        assert_eq!(a.gaps, [(101000, Gap::Inconsistent)]);
+    }
+    #[test]
+    fn audit3_e_interval_and_legacy_copy() {
+        let mut a = series();
+        let mut b = series();
+        for acc in [&mut a, &mut b] {
+            acc.ingest(&cumulative(99, 10));
+        }
+        a.ingest(&individual(100000, "A", 11));
+        a.ingest(&individual(101000, "B", 12));
+        for acc in [&mut a, &mut b] {
+            acc.ingest(&cumulative(102, 12));
+        }
+        assert!(a.gaps.is_empty());
+        assert_eq!(a.records.len(), 3);
+        for r in &a.records[1..] {
+            assert_eq!(r.aliases, ["interval:legacy:T:0:102000:120"]);
+        }
+        for copies in [vec![], b.records] {
+            let mut rows = a.records.clone();
+            rows.extend(copies);
+            rows.reverse();
+            let s = crate::ledger::summarize_range(rows, 100000, 200000).0;
+            assert_eq!(
+                (s.gross, s.net, s.count, s.partial, s.inconsistent),
+                (20, Some(12), 2, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn audit3_b_foreign_thread_is_not_a_baseline() {
+        let mut a = series();
+        let mut other = individual(100000, "A", 1);
+        other["payload"]["thread_id"] = "other".into();
+        a.ingest(&other);
+        a.ingest(&cumulative(101, 2));
+        assert!(a.gaps.iter().any(|(_, g)| *g == Gap::Unknown));
+        assert!(a.records.iter().all(|r| r.aliases.is_empty()));
     }
 }

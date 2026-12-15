@@ -129,7 +129,7 @@ pub fn lines(
         let sample = reading.and_then(|reading| reading.sample.as_ref());
         let label = window.label();
         let amount = match sample {
-            Some((tokens, _)) => format!("{} sem cache", format_tokens(*tokens)),
+            Some((tokens, _)) => format!("{} sem leitura de cache", format_tokens(*tokens)),
             None if reading.is_none() => "aguardando leitura".into(),
             None => "registros indisponíveis".into(),
         };

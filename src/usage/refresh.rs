@@ -1,16 +1,6 @@
-// Token refresh orchestrator.
-//
-// Each provider's credential source advertises a `RefreshHint` describing
-// which CLI to spawn. We invoke that CLI and watch the credential file's
-// signature; if it changes within the timeout we declare success.
-
-
-
 use std::time::Duration;
 
 use crate::creds::CredentialSource;
-
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -34,8 +24,78 @@ impl Orchestrator {
     }
 
     pub fn refresh(&self, source: &dyn CredentialSource) -> Outcome {
-        // Login renewal is an explicit user action; never generate a model prompt.
-        let _ = source;
-        Outcome::StillExpired
+        use std::{
+            io::Write,
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+            time::Instant,
+        };
+        if !matches!(
+            source.refresh_hint(),
+            crate::creds::RefreshHint::LocalClaudeCli
+        ) {
+            return Outcome::CliMissing;
+        }
+        let Some(home) = dirs::home_dir() else {
+            return Outcome::CliMissing;
+        };
+        let cli = home.join(".local/bin/claude.exe");
+        if !cli.is_file() {
+            return Outcome::CliMissing;
+        }
+        // Only an SDK control frame. No user message, shell, or OAuth file writes.
+        let mut child = match Command::new(cli)
+            .current_dir(home)
+            .args([
+                "--safe-mode",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return Outcome::CliMissing,
+        };
+        let start = Instant::now();
+        if let Some(mut input) = child.stdin.take() {
+            let _ = writeln!(
+                input,
+                "{}",
+                r#"{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}"#
+            );
+        }
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() < self.timeout => {
+                    std::thread::sleep(self.poll_interval)
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Outcome::Timeout;
+                }
+            }
+        }
+        if source
+            .read()
+            .ok()
+            .and_then(|t| t.expires_at_unix_ms)
+            .is_some_and(|ms| ms > chrono::Utc::now().timestamp_millis())
+        {
+            Outcome::Refreshed
+        } else {
+            Outcome::StillExpired
+        }
     }
 }

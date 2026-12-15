@@ -1,34 +1,25 @@
-// Claude (Anthropic) usage provider.
-//
-// Two HTTP paths: the dedicated `/api/oauth/usage` endpoint (preferred,
-// returns structured JSON with ISO 8601 reset times) and a fallback POST
-// to `/v1/messages` that exposes rate-limit data via response headers.
-
+// Subscription quota via read-only OAuth usage. Never probe a model.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
 use crate::creds::Locator;
 use crate::net::Client;
-use crate::usage::{headers, Error, ProviderId, UsageProvider, UsageWindows, Window};
+use crate::usage::{Error, ProviderId, UsageProvider, UsageWindows, Window};
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const BETA_HEADER: &str = "oauth-2025-04-20";
-const API_VERSION: &str = "2023-06-01";
-
-const PROBE_MODELS: &[&str] = &[
-    "claude-3-haiku-20240307",
-    "claude-haiku-4-5-20251001",
-];
-
 pub struct ClaudeProvider {
     locator: Locator,
+    retry_after: Option<std::time::Instant>,
 }
 
 impl ClaudeProvider {
     pub fn new(locator: Locator) -> Self {
-        Self { locator }
+        Self {
+            locator,
+            retry_after: None,
+        }
     }
 
     pub fn locator(&self) -> &Locator {
@@ -43,82 +34,57 @@ impl UsageProvider for ClaudeProvider {
 
     fn poll(&mut self, http: &Client) -> Result<UsageWindows, Error> {
         let source = self.locator.first_available().ok_or(Error::NoCredentials)?;
-        let token = source.read()?;
+        let mut token = source.read()?;
         if token_is_expired(token.expires_at_unix_ms) {
-            return Err(Error::AuthRequired);
+            let now = std::time::Instant::now();
+            if self.retry_after.is_some_and(|t| t > now) {
+                return Err(Error::TokenExpired);
+            }
+            self.retry_after = Some(now + Duration::from_secs(300));
+            let result = super::refresh::Orchestrator::new(Duration::from_secs(25)).refresh(source);
+            match result {
+                super::refresh::Outcome::Refreshed => token = source.read()?,
+                super::refresh::Outcome::CliMissing => {
+                    return Err(Error::BadResponse("Claude Code não encontrado".into()))
+                }
+                super::refresh::Outcome::Timeout => {
+                    return Err(Error::BadResponse("Renovação demorou demais".into()))
+                }
+                _ => return Err(Error::TokenExpired),
+            }
         }
-        fetch_with_fallback(http, &token.access_token)
+        self.retry_after = None;
+        fetch_usage(http, &token.access_token)
     }
 }
 
-fn fetch_with_fallback(http: &Client, token: &str) -> Result<UsageWindows, Error> {
-    // A monitoring widget must not send a billable model prompt as a probe.
-    try_usage_endpoint(http, token)?.ok_or_else(|| Error::BadResponse("Claude usage endpoint unavailable".into()))
-}
-fn try_usage_endpoint(http: &Client, token: &str) -> Result<Option<UsageWindows>, Error> {
-    let resp = match http
+fn fetch_usage(http: &Client, token: &str) -> Result<UsageWindows, Error> {
+    let resp = http
         .get(USAGE_URL)
         .header("Authorization", &format!("Bearer {token}"))
         .header("anthropic-beta", BETA_HEADER)
-        .send()
-    {
-        Ok(r) => r,
-        Err(crate::net::Error::Status(code)) if code == 401 || code == 403 => {
-            return Err(Error::AuthRequired);
-        }
-        Err(_) => return Ok(None),
-    };
-    if resp.status() == 401 || resp.status() == 403 {
-        return Err(Error::AuthRequired);
-    }
+        .send()?;
     if !(200..300).contains(&resp.status()) {
-        return Ok(None);
+        return Err(Error::Network(crate::net::Error::Status(resp.status())));
     }
-    let body: OauthUsage = match resp.json() {
-        Ok(b) => b,
-        Err(_) => return Ok(None),
-    };
-    let mut primary = body.five_hour.map(bucket_to_window).unwrap_or_default();
-    if primary.reported { primary.duration_secs=Some(18000); }
-    let mut secondary = body.seven_day.map(bucket_to_window).unwrap_or_default();
-    if secondary.reported { secondary.duration_secs=Some(604800); }
-    Ok(Some(UsageWindows { primary, secondary }))
+    let body: OauthUsage = resp
+        .json()
+        .map_err(|_| Error::BadResponse("Resposta inválida do Claude".into()))?;
+    interpret(body)
 }
-
-fn try_messages_endpoint(http: &Client, token: &str) -> Result<UsageWindows, Error> {
-    for model in PROBE_MODELS {
-        let body = serde_json::json!({
-            "model": model,
-            "max_tokens": 1,
-            "messages": [{"role": "user", "content": "."}],
-        });
-        let resp = match http
-            .post(MESSAGES_URL)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("anthropic-version", API_VERSION)
-            .header("anthropic-beta", BETA_HEADER)
-            .json_body(&body)
-            .and_then(|rb| rb.send())
-        {
-            Ok(r) => r,
-            Err(crate::net::Error::Status(code)) if code == 401 || code == 403 => {
-                return Err(Error::AuthRequired);
-            }
-            Err(_) => continue,
-        };
-        if resp.status() == 401 || resp.status() == 403 {
-            return Err(Error::AuthRequired);
-        }
-        // Even an error response from Messages can carry rate-limit headers.
-        if resp.header("anthropic-ratelimit-unified-5h-utilization").is_some()
-            || resp.header("anthropic-ratelimit-unified-7d-utilization").is_some()
-        {
-            return Ok(headers::parse_anthropic(&resp));
-        }
+fn interpret(body: OauthUsage) -> Result<UsageWindows, Error> {
+    if body.five_hour.is_none() && body.seven_day.is_none() {
+        return Err(Error::BadResponse("Claude sem cotas informadas".into()));
     }
-    Err(Error::BadResponse(
-        "no rate-limit headers in messages response".into(),
-    ))
+    let mut primary = body.five_hour.map(bucket_to_window).unwrap_or_default();
+    if primary.reported {
+        primary.duration_secs = Some(18000);
+    }
+    let mut secondary = body.seven_day.map(bucket_to_window).unwrap_or_default();
+    if secondary.reported {
+        secondary.duration_secs = Some(604800);
+    }
+    Ok(UsageWindows { primary, secondary })
 }
 
 fn bucket_to_window(bucket: Bucket) -> Window {
@@ -128,20 +94,6 @@ fn bucket_to_window(bucket: Bucket) -> Window {
         duration_secs: None,
         reported: true,
     }
-}
-
-fn has_reset_times(w: &UsageWindows) -> bool {
-    w.primary.resets_at.is_some() && w.secondary.resets_at.is_some()
-}
-
-fn merge_resets(mut primary: UsageWindows, fallback: UsageWindows) -> UsageWindows {
-    if primary.primary.resets_at.is_none() {
-        primary.primary.resets_at = fallback.primary.resets_at;
-    }
-    if primary.secondary.resets_at.is_none() {
-        primary.secondary.resets_at = fallback.secondary.resets_at;
-    }
-    primary
 }
 
 fn token_is_expired(expires_at_unix_ms: Option<i64>) -> bool {
@@ -247,4 +199,107 @@ struct OauthUsage {
 struct Bucket {
     utilization: f64,
     resets_at: Option<String>,
+}
+
+pub fn diagnose_direct() -> Result<(), Error> {
+    let client = Client::new(concat!(
+        env!("CARGO_PKG_NAME"),
+        "/",
+        env!("CARGO_PKG_VERSION")
+    ))?;
+    let windows = ClaudeProvider::new(Locator::for_claude()).poll(&client)?;
+    println!(
+        "Claude Code HTTP {} 5h={:?} 7d={:?}",
+        chrono::Local::now(),
+        windows
+            .primary
+            .reported
+            .then_some(windows.primary.utilization),
+        windows
+            .secondary
+            .reported
+            .then_some(windows.secondary.utilization)
+    );
+    Ok(())
+}
+
+pub fn failure_note(e: &Error) -> String {
+    match e {
+        Error::Network(crate::net::Error::Status(429)) => "Limite de consultas (429)".into(),
+        Error::Network(crate::net::Error::Status(401)) => "Login recusado (401)".into(),
+        Error::Network(crate::net::Error::Status(403)) => "Acesso negado (403)".into(),
+        Error::Network(crate::net::Error::Status(n)) => format!("Claude HTTP {n}"),
+        Error::Network(_) => "Falha de conexão".into(),
+        Error::BadResponse(s) => s.clone(),
+        Error::TokenExpired => "Login expirado".into(),
+        _ => "Login do Claude indisponível".into(),
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    #[test]
+    fn missing_windows_are_not_a_successful_poll() {
+        assert!(interpret(serde_json::from_str("{}").unwrap()).is_err());
+        let w =
+            interpret(serde_json::from_str(r#"{"five_hour":{"utilization":0}}"#).unwrap()).unwrap();
+        assert!(w.primary.reported && !w.secondary.reported);
+    }
+    #[test]
+    fn distinguish_http_failures() {
+        for code in [401, 403, 429] {
+            assert!(
+                failure_note(&Error::Network(crate::net::Error::Status(code)))
+                    .contains(&code.to_string())
+            );
+        }
+    }
+
+    // Only invoked explicitly on a consenting workstation. Simulates an
+    // expired first read in memory, then uses the actual CLI and GET.
+    #[test]
+    fn live_renewal_path() {
+        if std::env::var("WIDGET_TEST_LIVE_CLAUDE").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::creds::{local_fs, CredentialSource, RefreshHint, Token};
+        struct FirstExpired(local_fs::LocalClaudeCreds, std::sync::atomic::AtomicBool);
+        impl CredentialSource for FirstExpired {
+            fn id(&self) -> &str {
+                "live-check"
+            }
+            fn signature(&self) -> Option<String> {
+                self.0.signature()
+            }
+            fn refresh_hint(&self) -> RefreshHint {
+                RefreshHint::LocalClaudeCli
+            }
+            fn read(&self) -> Result<Token, crate::creds::Error> {
+                let mut t = self.0.read()?;
+                if self.1.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    t.expires_at_unix_ms = Some(1);
+                }
+                Ok(t)
+            }
+        }
+        let src = FirstExpired(local_fs::LocalClaudeCreds::detect().unwrap(), true.into());
+        let mut provider = ClaudeProvider::new(Locator::new(vec![Box::new(src)]));
+        let client = Client::new(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .unwrap();
+        let w = provider
+            .poll(&client)
+            .unwrap_or_else(|e| panic!("{}", failure_note(&e)));
+        assert!(w.primary.reported && w.secondary.reported);
+        println!(
+            "Claude Code HTTP {} 5h={} 7d={}",
+            chrono::Local::now(),
+            w.primary.utilization,
+            w.secondary.utilization
+        );
+    }
 }

@@ -16,6 +16,7 @@ mod diag;
 mod external_usage;
 mod history;
 mod i18n;
+mod ledger;
 mod local_usage;
 mod pc_sync;
 mod net;
@@ -36,6 +37,13 @@ mod settings;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--diagnose-claude-direct") {
+        if let Err(e)=usage::anthropic::diagnose_direct(){
+            println!("{}",usage::anthropic::failure_note(&e));
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--diagnose-local-usage") {
         if let Err(e) = local_usage::diagnose() {
             eprintln!("Local token reading failed: {e}");

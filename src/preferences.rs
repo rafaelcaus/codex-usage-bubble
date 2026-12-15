@@ -589,8 +589,8 @@ fn build(h: HWND) {
     for (i, title) in [
         "Tempo até renovar a cota",
         "Segundo limite, quando disponível",
-        "Tokens de hoje sem cache",
-        "Média bruta de 7 dias nos detalhes do Codex",
+        "Tokens de hoje com cache",
+        "Média da conta em 7 dias (Codex)",
         "Resets disponíveis do Codex",
     ]
     .into_iter()

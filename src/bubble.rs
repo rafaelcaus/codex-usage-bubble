@@ -2008,13 +2008,21 @@ fn paint_widget_shell(pixmap: &mut Pixmap, width: i32, height: i32, margin: i32,
     }
 }
 
-fn daily_label(title: &str) -> &str {
-    match title {
-        "Hoje sem cache:" | "Hoje · PC sem cache" => "Tokens hoje",
-        "Hoje · PCs sem cache" => "Tokens nos PCs",
-        "PCs · parcial" => "Leitura parcial",
+/// The card has a narrow caption; keep the full metric name for the detail view.
+pub(crate) const DAILY_TITLE: &str = "Total de tokens registrados — inclui cache";
+pub(crate) const PARTIAL_TITLE: &str = "Total parcial de tokens — inclui cache";
+
+fn daily_metric<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
+    let caption = match title {
+        DAILY_TITLE => "Hoje · inclui cache",
+        PARTIAL_TITLE => "Parcial com cache",
         other => other.trim_end_matches(':'),
-    }
+    };
+    let value = match text.lines().next().map(str::trim) {
+        None | Some("" | "-" | "—") => "Indisponível",
+        Some(value) => value,
+    };
+    (caption, value)
 }
 
 /// Soft drop shadow painted directly into the (premultiplied) pixmap BEFORE
@@ -2752,10 +2760,22 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 &layout.countdown_rect,
                 &inputs.session_text,
             );
-            let mut lines = inputs.today_text.lines();
-            let today = lines.next().unwrap_or_default();
-            let cycle = lines.next().unwrap_or_default();
-            draw_title_line(hdc, &font_name, small_font, muted_color, &layout.today_title_rect, daily_label(&inputs.today_title));
+            let (caption, today) = daily_metric(&inputs.today_title, &inputs.today_text);
+            let cycle = inputs.today_text.lines().nth(1).unwrap_or_default();
+            let area = &layout.today_title_rect;
+            let short_caption = match inputs.today_title.as_str() {
+                DAILY_TITLE => "Com cache",
+                PARTIAL_TITLE => "Parc. com cache",
+                _ => caption,
+            };
+            let caption = if measure_text_w(hdc, caption, layout.small_font_px, FW_SEMIBOLD.0 as i32)
+                > area.right - area.left - 1
+            {
+                short_caption
+            } else {
+                caption
+            };
+            draw_title_line(hdc, &font_name, small_font, muted_color, area, caption);
             draw_value_line(
                 hdc,
                 &font_name,
@@ -3243,11 +3263,20 @@ mod metric_layout_tests {
     }
 
     #[test]
-    fn daily_caption_distinguishes_local_synced_partial_and_api_readings() {
-        assert_eq!(daily_label("Hoje · PC sem cache"), "Tokens hoje");
-        assert_eq!(daily_label("Hoje · PCs sem cache"), "Tokens nos PCs");
-        assert_eq!(daily_label("PCs · parcial"), "Leitura parcial");
-        assert_eq!(daily_label("Consumo da API:"), "Consumo da API");
+    fn daily_metric_retains_units_and_separates_missing_partial_and_api_readings() {
+        assert_eq!(
+            daily_metric(DAILY_TITLE, "356.507 tokens\n7d · estimativa"),
+            ("Hoje · inclui cache", "356.507 tokens")
+        );
+        assert_eq!(
+            daily_metric(PARTIAL_TITLE, "194.398 tokens"),
+            ("Parcial com cache", "194.398 tokens")
+        );
+        assert_eq!(daily_metric("Consumo da API:", "18 min"), ("Consumo da API", "18 min"));
+        assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0 tokens");
+        for missing in ["", "-", "—", "\n7d · estimativa"] {
+            assert_eq!(daily_metric(DAILY_TITLE, missing).1, "Indisponível");
+        }
     }
 
     #[test]
@@ -3259,6 +3288,7 @@ mod metric_layout_tests {
                 for width in [50, 80, 120, 180, 240] {
                     let layout = layout_with_sections(width, dpi, dc, true, ProviderId::Claude, false, 31 | CYCLE_ROW);
                     for (rect, text, base) in [
+                        (layout.today_value_rect, "1.943.201.348 tokens", layout.main_font_px + 3),
                         (layout.today_value_rect, "≈ 1.234.567.890 equiv.", layout.main_font_px + 3),
                         (layout.cycle_value_rect, "7d · 1.234.567.890 equiv.", layout.main_font_px + 1),
                     ] {
@@ -3353,7 +3383,7 @@ mod metric_layout_tests {
                     "12.345.678 tokens"
                 }
                 .into()),
-                today_title: "Hoje sem cache:".into(),
+                today_title: DAILY_TITLE.into(),
                 credits_title: "Resets: 2 disponíveis".into(),
                 credits_text: "Vence 04/11 18:00".into(),
                 quota_label: if dual { "5h" } else { "7d" }.into(),
@@ -3372,6 +3402,7 @@ mod metric_layout_tests {
                 other.weekly_pct=Some(30.);
                 other.session_text="2 horas e 30 minutos".into();
                 other.today_text="2.309.587 tokens".into();
+                other.today_title = PARTIAL_TITLE.into();
                 items.push(other);
             }
             let view=std::env::var("CODEX_WIDGET_PREVIEW_VIEW").ok().and_then(|n|n.parse().ok()).unwrap_or(0);
