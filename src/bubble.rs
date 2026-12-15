@@ -1949,26 +1949,71 @@ fn layout_with_sections(
 /// Fill an axis-aligned rounded rect (correct for any radius, unlike the old
 /// two-circle stadium shortcut which only fits full pills).
 fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    let mut paint = Paint::default();
+    paint.set_color(rgb_to_skia(color));
+    paint.anti_alias = true;
+    fill_rounded_surface(pixmap, x, y, w, h, r, &paint);
+}
+
+fn fill_rounded_surface(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, paint: &Paint<'_>) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
     let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
-    let mut paint = Paint::default();
-    paint.set_color(rgb_to_skia(color));
-    paint.anti_alias = true;
     let mut pb = PathBuilder::new();
     pb.push_circle(x + r, y + r, r);
     pb.push_circle(x + w - r, y + r, r);
     pb.push_circle(x + r, y + h - r, r);
     pb.push_circle(x + w - r, y + h - r, r);
     if let Some(p) = pb.finish() {
-        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&p, paint, FillRule::Winding, Transform::identity(), None);
     }
     if let Some(rect) = Rect::from_xywh(x, y + r, w, (h - 2.0 * r).max(0.0)) {
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        pixmap.fill_rect(rect, paint, Transform::identity(), None);
     }
     if let Some(rect) = Rect::from_xywh(x + r, y, (w - 2.0 * r).max(0.0), h) {
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        pixmap.fill_rect(rect, paint, Transform::identity(), None);
+    }
+}
+
+// Shared surface for all three widget formats.
+fn paint_widget_shell(pixmap: &mut Pixmap, width: i32, height: i32, margin: i32, radius: i32) {
+    paint_drop_shadow(pixmap, width, height, margin, radius);
+    let x = margin as f32;
+    let w = (width - 2 * margin) as f32;
+    let h = (height - 2 * margin) as f32;
+    let radius = radius as f32;
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    for (inset, start, end) in [
+        (0., "#477A92", "#514770"),
+        (1., "#1B2942", "#17192E"),
+    ] {
+        let start = rgb_to_skia(Color::from_hex(start));
+        let end = rgb_to_skia(Color::from_hex(end));
+        paint.set_color(end);
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, x),
+            Point::from_xy(x + w, x + h),
+            vec![GradientStop::new(0., start), GradientStop::new(1., end)],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = shader;
+        }
+        fill_rounded_surface(
+            pixmap, x + inset, x + inset, w - 2. * inset, h - 2. * inset,
+            (radius - inset).max(0.), &paint,
+        );
+    }
+}
+
+fn daily_label(title: &str) -> &str {
+    match title {
+        "Hoje sem cache:" | "Hoje · PC sem cache" => "Tokens hoje",
+        "Hoje · PCs sem cache" => "Tokens nos PCs",
+        "PCs · parcial" => "Leitura parcial",
+        other => other.trim_end_matches(':'),
     }
 }
 
@@ -2019,16 +2064,16 @@ fn paint_drop_shadow(
 
 /// Draw one provider's gauge on the shared surface.
 fn paint_ring(pixmap:&mut Pixmap, layout:&BubbleLayout, inputs:&PaintInputs) {
-    let track = Color::from_hex("#33334D");
+    let track = Color::from_hex("#303C59");
     // Inner-ring / time-bar neutral track. Lifted off the background to
     // clear WCAG 1.4.11 3:1 on dark themes (#303030 on #1F1F1F was ~1.13:1).
     let time_track = if inputs.is_dark {
-        Color::from_hex("#404040")
+        Color::from_hex("#2D3854")
     } else {
         Color::from_hex("#E0E0E0")
     };
     let time_fill = if inputs.is_dark {
-        Color::from_hex("#B0B0B0")
+        Color::from_hex("#8293B6")
     } else {
         Color::from_hex("#666666")
     };
@@ -2372,16 +2417,7 @@ impl Frame {
         let mut canvas = Pixmap::new(self.w as u32, self.h as u32)?;
         let l = &self.rings[0];
         let m = l.shadow_margin;
-        paint_drop_shadow(&mut canvas, self.w, self.h, m, l.corner_radius);
-        fill_rounded_rect(
-            &mut canvas,
-            m as f32,
-            m as f32,
-            (self.w - 2 * m) as f32,
-            (self.h - 2 * m) as f32,
-            l.corner_radius as f32,
-            Color::from_hex("#1B1B30"),
-        );
+        paint_widget_shell(&mut canvas, self.w, self.h, m, l.corner_radius);
         if items.len() == 2 {
             let top = m + scale_to_dpi(10, self.dpi);
             fill_rounded_rect(
@@ -2396,6 +2432,19 @@ impl Frame {
         }
         for (l, item) in self.rings.iter().zip(items) {
             paint_ring(&mut canvas, l, item);
+            let title = l.today_title_rect;
+            let value = l.today_value_rect;
+            if !item.compact && title.right > title.left {
+                let pad = scale_to_dpi(3, self.dpi);
+                fill_rounded_rect(
+                    &mut canvas,
+                    (title.left - pad) as f32, (title.top - pad) as f32,
+                    (title.right - title.left + 2 * pad) as f32,
+                    (value.bottom - title.top + 2 * pad) as f32,
+                    scale_to_dpi(7, self.dpi) as f32,
+                    Color::from_hex("#24304A"),
+                );
+            }
         }
         Some(canvas)
     }
@@ -2559,8 +2608,6 @@ fn brighten(c: Color, t: f64) -> Color {
     )
 }
 
-/// Fork (Rafael): vertical minimalist texts — "RESTA" + big remaining-% in
-/// the ring, centered primary caption below it, weekly caption at the bottom.
 /// Title line: small semibold muted, centered. Skips empty text.
 #[allow(clippy::too_many_arguments)]
 fn draw_title_line(
@@ -2575,9 +2622,10 @@ fn draw_title_line(
         return;
     }
     unsafe {
-        SelectObject(hdc, font);
+        let previous = SelectObject(hdc, font);
         SetTextColor(hdc, COLORREF(color.into_colorref()));
-        draw_text_in_rect(hdc, rect, text, DT_CENTER);
+        draw_tail_text_in_rect(hdc, rect, text, DT_CENTER | DT_NOPREFIX);
+        SelectObject(hdc, previous);
     }
 }
 
@@ -2614,12 +2662,12 @@ fn draw_value_line(
 }
 fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
     let text_color = if inputs.is_dark {
-        Color::from_hex("#EAEAEA")
+        Color::from_hex("#F5F7FF")
     } else {
         Color::from_hex("#1F1F1F")
     };
     let muted_color = if inputs.is_dark {
-        Color::from_hex("#A8A8A8")
+        Color::from_hex("#B6C5E2")
     } else {
         Color::from_hex("#5E5E5E")
     };
@@ -2650,21 +2698,31 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             }
             ProviderId::OpenCodeGo => "OPENCODE",
         };
-        draw_title_line(
-            hdc,
-            &font_name,
-            small_font,
-            text_color,
-            &layout.provider_rect,
-            provider,
+        let provider_color = if inputs.model == ProviderId::Claude {
+            Color::from_hex("#CFBFFF")
+        } else {
+            Color::from_hex("#B6F3F1")
+        };
+        draw_value_line(
+            hdc, &font_name, layout.small_font_px + 1,
+            COLORREF(provider_color.into_colorref()), &layout.provider_rect, provider,
         );
-        // "RESTA": full-contrast so it stays readable at tiny sizes.
-        SetTextColor(hdc, COLORREF(text_color.into_colorref()));
-        draw_text_in_rect(
-            hdc,
-            &layout.resta_label_rect,
-            &format!("{} RESTA", inputs.quota_label),
-            DT_CENTER,
+        let quota_caption = format!("Restante · {}", inputs.quota_label);
+        let quota_width = layout.resta_label_rect.right - layout.resta_label_rect.left;
+        let provider_font = SelectObject(hdc, small_font);
+        let caption_fits = {
+            let mut text: Vec<u16> = quota_caption.encode_utf16().collect();
+            let mut extent = SIZE::default();
+            GetTextExtentPoint32W(hdc, &mut text, &mut extent).as_bool() && extent.cx <= quota_width
+        };
+        SelectObject(hdc, provider_font);
+        draw_title_line(
+            hdc, &font_name, small_font, muted_color, &layout.resta_label_rect,
+            if inputs.session_pct.is_some() && caption_fits {
+                &quota_caption
+            } else {
+                &inputs.quota_label
+            },
         );
 
         // Big remaining-% glyph centered in the ring.
@@ -2684,7 +2742,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 small_font,
                 muted_color,
                 &layout.reset_title_rect,
-                &format!("{} · renova em:", inputs.quota_label),
+                if inputs.session_pct.is_some() { "Renova em" } else { "Estado da cota" },
             );
             draw_value_line(
                 hdc,
@@ -2697,12 +2755,12 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             let mut lines = inputs.today_text.lines();
             let today = lines.next().unwrap_or_default();
             let cycle = lines.next().unwrap_or_default();
-            draw_title_line(hdc, &font_name, small_font, muted_color, &layout.today_title_rect, &inputs.today_title);
+            draw_title_line(hdc, &font_name, small_font, muted_color, &layout.today_title_rect, daily_label(&inputs.today_title));
             draw_value_line(
                 hdc,
                 &font_name,
                 layout.main_font_px + 3,
-                COLORREF(0x00FFFFFF),
+                COLORREF(Color::from_hex("#8DEBE7").into_colorref()),
                 &layout.today_value_rect,
                 today,
             );
@@ -2728,7 +2786,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                     ),
                 );
                 let renewal = if inputs.weekly_text.is_empty() {
-                    "Renovação indisponível".into()
+                    "Sem previsão".into()
                 } else {
                     format!("Renova em {}", inputs.weekly_text)
                 };
@@ -2748,7 +2806,11 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                     small_font,
                     muted_color,
                     &layout.credits_title_rect,
-                    &inputs.credits_title,
+                    &if inputs.credits_text == "Nenhum disponível" {
+                        "Sem resets".into()
+                    } else {
+                        inputs.credits_title.replace("Resets: ", "Resets · ").replace("Reset: ", "Reset · ")
+                    },
                 );
                 draw_title_line(
                     hdc,
@@ -2756,16 +2818,16 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                     small_font,
                     muted_color,
                     &layout.credits_value_rect,
-                    &inputs.credits_text,
+                    if inputs.credits_text == "Nenhum disponível" { "" } else { &inputs.credits_text },
                 );
             }
         }
         // One visible affordance in both modes; ring clicks use the same action.
         if layout.toggle_rect.right > layout.toggle_rect.left {
         let label = if inputs.compact {
-            "Ver mais"
+            "Expandir"
         } else {
-            "Ver menos"
+            "Recolher"
         };
         let mut button_px = layout.toggle_font_px;
         while button_px > 4
@@ -3181,6 +3243,14 @@ mod metric_layout_tests {
     }
 
     #[test]
+    fn daily_caption_distinguishes_local_synced_partial_and_api_readings() {
+        assert_eq!(daily_label("Hoje · PC sem cache"), "Tokens hoje");
+        assert_eq!(daily_label("Hoje · PCs sem cache"), "Tokens nos PCs");
+        assert_eq!(daily_label("PCs · parcial"), "Leitura parcial");
+        assert_eq!(daily_label("Consumo da API:"), "Consumo da API");
+    }
+
+    #[test]
     fn billion_token_values_fit_at_native_bold_width() {
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -3305,7 +3375,9 @@ mod metric_layout_tests {
                 items.push(other);
             }
             let view=std::env::var("CODEX_WIDGET_PREVIEW_VIEW").ok().and_then(|n|n.parse().ok()).unwrap_or(0);
-            let frame=Frame::new(view,130,144,&items);
+            let dpi = std::env::var("CODEX_WIDGET_PREVIEW_DPI").ok().and_then(|value| value.parse().ok()).unwrap_or(144);
+            let width = std::env::var("CODEX_WIDGET_PREVIEW_WIDTH").ok().and_then(|value| value.parse().ok()).unwrap_or(130);
+            let frame=Frame::new(view,width,dpi,&items);
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

@@ -39,11 +39,11 @@ Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dado
 
 Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** para reunir os dois na mesma janela. Ao selecionar um formato, o widget muda na hora. Clique em **Salvar** para manter a escolha ou em **Cancelar** para voltar. O botão **↻** no canto superior esquerdo alterna entre Anéis, Barras e Faixa e continua no mesmo ponto da tela.
 
-- **Anéis** coloca as cotas lado a lado. Com ambos ativos, clique no anel do serviço para abrir seus detalhes. **Ver menos** e **Ver mais** controlam o conjunto.
+- **Anéis** coloca as cotas lado a lado. Com ambos ativos, clique no anel do serviço para abrir seus detalhes. **Recolher** e **Expandir** controlam o conjunto.
 - **Barras** empilha os dois serviços e mostra os limites disponíveis.
 - **Faixa** usa uma linha horizontal com o essencial de cada serviço.
 
-Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
+Nos três formatos, a cota mostra a porcentagem restante. O valor em turquesa indica os tokens usados hoje. Quando há sincronização, o cartão indica a soma dos PCs ou sinaliza uma leitura parcial. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
 
 ## Escolher o que aparece
 
