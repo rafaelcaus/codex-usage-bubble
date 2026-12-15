@@ -737,12 +737,10 @@ struct BubbleState {
     pointer: Option<PointerGesture>,
     hidden_by_fullscreen: bool,
     user_hidden: bool,
-    /// Fork (Rafael): focus-follow ("Somente sobre o ChatGPT") hid the bubble
-    /// because the foreground window is not the ChatGPT app nor our own UI.
+    /// The foreground rule hid the widget while another app was active.
     hidden_by_focus: bool,
-    /// Fork: consecutive foreground ticks NOT on ChatGPT. Hides only after
-    /// 2 in a row so a split-second focus steal (alt+tab transit, toast)
-    /// doesn't flicker the bubble.
+    /// Consecutive ticks on unrelated windows. Two misses prevent flicker
+    /// during quick focus changes.
     focus_miss_count: u8,
     /// Frame counter for the ≥95% pulse animation. Increments on each
     /// TIMER_PULSE tick when at least one bar is in the alarm band.
@@ -1302,7 +1300,7 @@ fn check_fullscreen(bubble_hwnd: HWND) {
     check_focus_follow(bubble_hwnd, fg);
 }
 
-// ---------- Fork (Rafael): focus-follow ("Somente sobre o ChatGPT") ----------
+// ---------- Fork (Rafael): focus-follow ("Só no Codex e Claude") ----------
 
 /// Master switch, pushed from `app` (settings + Settings-menu toggle).
 static ONLY_OVER_CHATGPT: AtomicBool = AtomicBool::new(true);
@@ -1311,12 +1309,15 @@ pub fn set_only_over_chatgpt(enabled: bool) {
     ONLY_OVER_CHATGPT.store(enabled, Ordering::Relaxed);
 }
 
-/// File name of the ChatGPT desktop app (which also hosts Codex mode).
-const CHATGPT_EXE: &str = "ChatGPT.exe";
+fn is_supported_desktop_executable(name: &str) -> bool {
+    ["ChatGPT.exe", "Codex.exe", "Claude.exe"]
+        .iter()
+        .any(|exe| name.eq_ignore_ascii_case(exe))
+}
 
 /// Runs on the same 0.35s foreground timer as the fullscreen check: hides the
-/// bubble while the user works in any other app, shows it again when ChatGPT
-/// (or our own bubble/panel/menu, which share our PID) takes the foreground.
+/// bubble while the user works in any other app. Codex, Claude and our own
+/// windows keep the widget visible.
 fn check_focus_follow(bubble_hwnd: HWND, fg: HWND) {
     if !ONLY_OVER_CHATGPT.load(Ordering::Relaxed) {
         // Feature off: release any focus-hide so the bubble comes back.
@@ -1339,7 +1340,7 @@ fn check_focus_follow(bubble_hwnd: HWND, fg: HWND) {
         return;
     }
 
-    let chatgpt_fg = foreground_is_chatgpt_or_own(bubble_hwnd, fg);
+    let supported_fg = foreground_is_supported_or_own(bubble_hwnd, fg);
     let (hidden_by_focus, hidden_by_fs, user_hidden, miss_count) = {
         let bubbles = lock_bubbles();
         match bubbles.get(&(bubble_hwnd.0 as isize)) {
@@ -1353,7 +1354,7 @@ fn check_focus_follow(bubble_hwnd: HWND, fg: HWND) {
         }
     };
 
-    if chatgpt_fg {
+    if supported_fg {
         if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
             b.focus_miss_count = 0;
         }
@@ -1368,14 +1369,14 @@ fn check_focus_follow(bubble_hwnd: HWND, fg: HWND) {
                 render(bubble_hwnd);
             }
             log::info!(
-                "focus-follow: show (ChatGPT in foreground: {})",
+                "focus-follow: show (supported foreground: {})",
                 describe_foreground(fg)
             );
         }
         return;
     }
 
-    // Not on ChatGPT: hide only after 2 consecutive misses (~0.7s) so a
+    // Hide only after 2 consecutive misses (~0.7s) so a
     // transient focus steal doesn't flicker the bubble.
     let misses = miss_count.saturating_add(1);
     if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
@@ -1389,17 +1390,17 @@ fn check_focus_follow(bubble_hwnd: HWND, fg: HWND) {
             b.hidden_by_focus = true;
         }
         log::info!(
-            "focus-follow: hide (foreground is not ChatGPT: {})",
+            "focus-follow: hide (unrelated foreground: {})",
             describe_foreground(fg)
         );
     }
 }
 
-/// True when the foreground window belongs to the ChatGPT desktop app or to
+/// True when the foreground window belongs to a supported desktop app or to
 /// our own UI (bubble/panel/context menu share our PID, so interacting with
 /// them never hides the bubble). Fails open: an unidentifiable foreground
 /// window keeps the bubble visible rather than hiding it.
-fn foreground_is_chatgpt_or_own(bubble_hwnd: HWND, fg: HWND) -> bool {
+fn foreground_is_supported_or_own(bubble_hwnd: HWND, fg: HWND) -> bool {
     if fg == HWND::default() || fg == bubble_hwnd {
         return true;
     }
@@ -1412,7 +1413,7 @@ fn foreground_is_chatgpt_or_own(bubble_hwnd: HWND, fg: HWND) -> bool {
         return true;
     }
     match foreground_image_file_name(pid) {
-        Some(name) => name.eq_ignore_ascii_case(CHATGPT_EXE),
+        Some(name) => is_supported_desktop_executable(&name),
         None => true,
     }
 }
@@ -1670,6 +1671,16 @@ fn format_rect(rect: Option<&RECT>) -> String {
 #[cfg(test)]
 mod fullscreen_tests {
     use super::*;
+
+    #[test]
+    fn focus_follow_recognizes_codex_and_claude_desktop() {
+        for executable in ["ChatGPT.exe", "CODEX.EXE", "claude.exe"] {
+            assert!(is_supported_desktop_executable(executable));
+        }
+        for executable in ["chrome.exe", "explorer.exe", "MyClaude.exe"] {
+            assert!(!is_supported_desktop_executable(executable));
+        }
+    }
 
     #[test]
     fn style_bits_allow_popup_or_borderless_windows_only() {

@@ -149,6 +149,8 @@ struct ProviderUiState {
     token_breakdown: Vec<String>,
     cycle_lines: Vec<String>,
     desktop_quota: bool,
+    claude_code_quota: UsageWindows,
+    claude_quota_stale: [bool; 2],
     /// Fork: daily budget "%/dia" from exact remaining time.
     budget_text: String,
     /// Fork: burn-rate projection line.
@@ -742,6 +744,7 @@ fn apply_results(
                     entry.status_note.clear();
                     entry.windows = windows;
                     entry.desktop_quota = false;
+                    if id == ProviderId::Claude { entry.claude_code_quota = windows; }
                     // Fork: feed the burn-rate sampler (Codex weekly only).
                     if id == ProviderId::ChatGpt && !crate::external_usage::is_external(id) {
                         if let Some(weekly) = entry.windows.weekly() {
@@ -759,6 +762,7 @@ fn apply_results(
                     auth_failures.push(id);
                     let entry = state.snapshots.entry(id).or_default();
                     entry.windows = UsageWindows::default();
+                    entry.claude_code_quota = UsageWindows::default();
                     entry.status_note = "Faça login no CLI".into();
                     entry.primary_text = "!".into();
                     entry.secondary_text = "!".into();
@@ -767,6 +771,7 @@ fn apply_results(
                     log::warn!("provider {id:?} poll failed: {e}");
                     let entry = state.snapshots.entry(id).or_default();
                     entry.windows = UsageWindows::default();
+                    entry.claude_code_quota = UsageWindows::default();
                     entry.status_note = if crate::external_usage::is_external(id) {
                         "Confira a fonte em Contas"
                     } else {
@@ -819,35 +824,51 @@ fn attempt_refresh(failures: Vec<ProviderId>, registry: &Arc<Mutex<Registry>>) {
     }
 }
 
-/// UI formatting only: local disk scans and account reads run on workers.
-fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &LocaleStrings) {
-    let external = crate::external_usage::is_external(id);
-    let desktop = if id == ProviderId::Claude && !external {
-        crate::usage::claude_desktop::read()
-    } else {
-        None
-    };
-    if let Some(windows) = desktop {
-        entry.desktop_quota = true;
-        entry.windows = windows;
-        entry.status_note = if windows.displayed().is_empty() {
-            "Abra Uso no Claude Desktop".into()
-        } else {
-            String::new()
-        };
-    } else if std::mem::take(&mut entry.desktop_quota) && !external {
-        entry.windows = UsageWindows::default();
-        entry.status_note = "Claude Desktop indisponível".into();
-    }
-    let now = SystemTime::now();
-    for window in [&mut entry.windows.primary, &mut entry.windows.secondary] {
+fn expire_quota(windows: &mut UsageWindows, now: SystemTime) {
+    for window in [&mut windows.primary, &mut windows.secondary] {
         if window.resets_at.is_some_and(|end| end <= now) {
             *window = Default::default();
         }
     }
-    let desktop_weekly_observed_at = desktop
-        .filter(|windows| windows.weekly().is_some())
-        .and_then(|_| crate::usage::claude_desktop::weekly_observed_at());
+}
+
+/// UI formatting only: local disk scans and account reads run on workers.
+fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &LocaleStrings) {
+    let external = crate::external_usage::is_external(id);
+    let now = SystemTime::now();
+    let desktop = if id == ProviderId::Claude && !external {
+        crate::usage::claude_desktop::reading()
+    } else {
+        None
+    };
+    let mut desktop_weekly_observed_at = None;
+    entry.claude_quota_stale = [false; 2];
+    if id == ProviderId::Claude && !external {
+        expire_quota(&mut entry.claude_code_quota, now);
+        if let Some(desktop) = desktop {
+            let use_desktop = desktop.complete_and_fresh(now)
+                || entry.claude_code_quota.displayed().is_empty();
+            entry.desktop_quota = use_desktop;
+            entry.windows = if use_desktop { desktop.windows } else { entry.claude_code_quota };
+            entry.status_note = if entry.windows.displayed().is_empty() {
+                "Aguardando cota do Claude".into()
+            } else {
+                String::new()
+            };
+            if use_desktop {
+                desktop_weekly_observed_at = desktop.weekly_at;
+                for (slot, window) in entry.windows.displayed().into_iter().enumerate() {
+                    entry.claude_quota_stale[slot] = desktop.stale_at(window, now);
+                }
+            }
+        } else if std::mem::take(&mut entry.desktop_quota) {
+            entry.windows = entry.claude_code_quota;
+            if entry.windows.displayed().is_empty() {
+                entry.status_note = "Aguardando cota do Claude".into();
+            }
+        }
+    }
+    expire_quota(&mut entry.windows, now);
     let (cycles, cycle_card) = crate::cycle_usage::lines(
         id,
         if external { UsageWindows::default() } else { entry.windows },
@@ -875,6 +896,9 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
     };
     entry.tokens_text.clear();
     entry.summary.clear();
+    if entry.claude_quota_stale.contains(&true) {
+        entry.summary.push(("Cota do Claude".into(), "Última leitura do Desktop".into()));
+    }
     entry.token_breakdown.clear();
 
     // Daily budget: remaining % spread over the exact days left.
@@ -1130,8 +1154,16 @@ fn propagate_to_ui() {
             .unwrap_or_default();
         let session_resets_at = first.and_then(|w| w.resets_at);
         let weekly_resets_at = second.and_then(|w| w.resets_at);
-        let first_label = first.map(|w| w.label()).unwrap_or_else(|| "Cota".into());
-        let second_label = second.map(|w| w.label()).unwrap_or_default();
+        let quota_label = |slot, window: &usage::Window| {
+            let label = window.label();
+            if entry.is_some_and(|e| e.claude_quota_stale[slot]) {
+                format!("{label}*")
+            } else {
+                label
+            }
+        };
+        let first_label = first.map(|w| quota_label(0, w)).unwrap_or_else(|| "Cota".into());
+        let second_label = second.map(|w| quota_label(1, w)).unwrap_or_default();
         let duration_secs = first.and_then(|w| w.duration_secs);
         log::info!(
             "bubble data: pct={session_pct:?} countdown='{session_text}' weekly_reset={weekly_resets_at:?}"

@@ -84,11 +84,11 @@ impl DesktopState {
         *previous = Some(current);
     }
 
-    fn visible(sample: Option<&Sample>, now: SystemTime, primary: bool) -> Option<&Sample> {
+    fn visible(sample: Option<&Sample>, now: SystemTime) -> Option<&Sample> {
         let sample = sample?;
         let age = now.duration_since(sample.observed_at).ok()?;
         let valid = match sample.window.resets_at {
-            Some(reset) => now < reset && (!primary || age <= PRIMARY_MAX_AGE),
+            Some(reset) => now < reset,
             None => age <= UNKNOWN_RESET_MAX_AGE,
         };
         valid.then_some(sample)
@@ -113,25 +113,48 @@ pub fn start() {
     });
 }
 
-pub fn read() -> Option<UsageWindows> {
+#[derive(Clone, Copy)]
+pub struct DesktopReading {
+    pub windows: UsageWindows,
+    pub primary_at: Option<SystemTime>,
+    pub weekly_at: Option<SystemTime>,
+}
+
+impl DesktopReading {
+    pub fn stale_at(&self, window: Window, now: SystemTime) -> bool {
+        let observed = if window.duration_secs == Some(WEEK_SECS) {
+            self.weekly_at
+        } else {
+            self.primary_at
+        };
+        observed.and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > PRIMARY_MAX_AGE)
+    }
+
+    pub fn complete_and_fresh(&self, now: SystemTime) -> bool {
+        [self.windows.primary, self.windows.secondary]
+            .into_iter().all(|w| w.reported && !self.stale_at(w, now))
+    }
+}
+
+pub fn reading() -> Option<DesktopReading> {
     start();
     let now = SystemTime::now();
     let state = state().lock().unwrap_or_else(|error| error.into_inner());
     state.target?;
-    Some(UsageWindows {
-        primary: DesktopState::visible(state.primary.as_ref(), now, true)
-            .map(|sample| sample.window)
-            .unwrap_or_default(),
-        secondary: DesktopState::visible(state.weekly.as_ref(), now, false)
-            .map(|sample| sample.window)
-            .unwrap_or_default(),
+    let primary = DesktopState::visible(state.primary.as_ref(), now);
+    let weekly = DesktopState::visible(state.weekly.as_ref(), now);
+    Some(DesktopReading {
+        windows: UsageWindows {
+            primary: primary.map(|sample| sample.window).unwrap_or_default(),
+            secondary: weekly.map(|sample| sample.window).unwrap_or_default(),
+        },
+        primary_at: primary.map(|sample| sample.observed_at),
+        weekly_at: weekly.map(|sample| sample.observed_at),
     })
 }
 
-pub fn weekly_observed_at() -> Option<SystemTime> {
-    let state = state().lock().unwrap_or_else(|error| error.into_inner());
-    DesktopState::visible(state.weekly.as_ref(), SystemTime::now(), false)
-        .map(|sample| sample.observed_at)
+pub fn read() -> Option<UsageWindows> {
+    reading().map(|reading| reading.windows)
 }
 
 fn run() {
@@ -670,6 +693,23 @@ mod tests {
     }
 
     #[test]
+    fn retains_a_closed_menu_reading_with_a_stale_marker_until_reset() {
+        let now = Local.with_ymd_and_hms(2026, 12, 11, 9, 0, 0).single().unwrap();
+        let sample = make_sample(38.0, SESSION_SECS, Some("Redefine às 12:10"), now);
+        let reset = sample.window.resets_at.unwrap();
+        let reading = DesktopReading {
+            windows: UsageWindows { primary: sample.window, secondary: Window::default() },
+            primary_at: Some(sample.observed_at),
+            weekly_at: None,
+        };
+        let later = sample.observed_at + Duration::from_secs(91);
+        assert!(!reading.stale_at(sample.window, sample.observed_at));
+        assert!(reading.stale_at(sample.window, later));
+        assert_eq!(DesktopState::visible(Some(&sample), later).unwrap().window.utilization, 38.0);
+        assert!(DesktopState::visible(Some(&sample), reset).is_none());
+    }
+
+    #[test]
     fn expires_old_week_without_projecting_an_unchanged_visible_row() {
         let now = Local
             .with_ymd_and_hms(2026, 12, 11, 9, 0, 0)
@@ -686,18 +726,18 @@ mod tests {
             &mut weekly,
             Some(make_sample(27.0, WEEK_SECS, Some(label), next)),
         );
-        assert!(DesktopState::visible(weekly.as_ref(), SystemTime::from(next), false).is_none());
+        assert!(DesktopState::visible(weekly.as_ref(), SystemTime::from(next)).is_none());
         DesktopState::observe(
             &mut weekly,
             Some(make_sample(28.0, WEEK_SECS, Some(label), next)),
         );
-        assert!(DesktopState::visible(weekly.as_ref(), SystemTime::from(next), false).is_none());
+        assert!(DesktopState::visible(weekly.as_ref(), SystemTime::from(next)).is_none());
         DesktopState::observe(
             &mut weekly,
             Some(make_sample(1.0, WEEK_SECS, Some(label), next)),
         );
         assert_eq!(
-            DesktopState::visible(weekly.as_ref(), SystemTime::from(next), false)
+            DesktopState::visible(weekly.as_ref(), SystemTime::from(next))
                 .unwrap()
                 .window
                 .utilization,
@@ -709,7 +749,7 @@ mod tests {
             Some(make_sample(2.0, WEEK_SECS, Some(label), second_poll)),
         );
         let after_close = second_poll + chrono::Duration::minutes(2);
-        let visible = DesktopState::visible(weekly.as_ref(), after_close.into(), false).unwrap();
+        let visible = DesktopState::visible(weekly.as_ref(), after_close.into()).unwrap();
         assert_eq!(visible.window.utilization, 2.0);
         assert_eq!(
             visible.window.resets_at,

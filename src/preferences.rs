@@ -547,7 +547,7 @@ fn build(h: HWND) {
     check(h, "Mostrar Claude", 111, 252, 104, 196, 0, s.show_claude_code);
     check(h, "Widget visível", 112, 32, 134, 196, 0, s.widget_visible);
     check(h, "Modo compacto", 113, 252, 134, 196, 0, s.compact_mode);
-    check(h, "Só sobre o ChatGPT", 114, 32, 164, 196, 0, s.only_over_chatgpt);
+    check(h, "Só no Codex e Claude", 114, 32, 164, 196, 0, s.only_over_chatgpt);
     check(h, "Iniciar com o Windows", 115, 252, 164, 196, 0, startup);
     label(h, "Formato", 20, 216, 100, 0, true);
     for (i, title) in ["Anéis", "Barras", "Faixa"].into_iter().enumerate() {
