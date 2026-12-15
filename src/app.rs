@@ -1129,18 +1129,14 @@ fn display_stats(
     age: i64,
 ) {
     let missing = stats.count == 0 && (stats.partial || stats.inconsistent || stats.net.is_none());
-    entry.today_title = if stats.partial || stats.inconsistent {
-        bubble::PARTIAL_TITLE
-    } else {
-        bubble::DAILY_TITLE
-    }
-    .into();
-    entry.today_micro = if missing {
-        "Indisponível".into()
-    } else {
-        format!("{} tokens", crate::codex_tokens::format_tokens(stats.gross))
+    entry.today_title = bubble::DAILY_TITLE.into();
+    let amount = |value: Option<u64>| {
+        value.filter(|_| !missing)
+            .map(|n| format!("{} tokens", crate::codex_tokens::format_tokens(n)))
+            .unwrap_or_else(|| "Indisponível".into())
     };
-    entry.tokens_today_text = format!("Hoje · inclui cache: {}", entry.today_micro);
+    entry.today_micro = amount(stats.net);
+    entry.tokens_today_text = format!("Hoje · inclui cache: {}", amount(Some(stats.gross)));
     if missing {
         let why = if stats.inconsistent {
             "Com inconsistências"
@@ -1764,7 +1760,7 @@ fn build_advanced_menu(snap: &ContextMenuSnapshot, startup_enabled: bool) -> Opt
     for (bit, label) in [
         "Quando renova",
         "Segundo limite (se disponível)",
-        "Tokens de hoje com cache",
+        "Hoje sem leitura de cache",
         "Média da conta em 7 dias (Codex)",
         "Resets disponíveis (Codex)",
     ]
@@ -2805,13 +2801,13 @@ mod local_token_display_tests {
     use super::*;
 
     #[test]
-    fn account_never_replaces_recorded_gross() {
+    fn account_never_replaces_daily_net() {
         let account = crate::appserver::parse_usage(&serde_json::json!({
             "summary": {"lifetimeTokens": 45678000000u64},
             "dailyUsageBuckets": [{"startDate":"2026-12-12", "tokens":1234567890}]
         }));
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        for (id, gross, net, card, detail) in [
+        for (id, gross, net, raw, detail) in [
             (
                 ProviderId::ChatGpt,
                 356507,
@@ -2838,7 +2834,9 @@ mod local_token_display_tests {
             display_stats(&mut entry, id, stats, "2 PCs", 39);
             show_account_usage(&mut entry, &account, today);
             assert_eq!(entry.today_title, bubble::DAILY_TITLE);
-            assert_eq!(entry.today_micro, card);
+            assert_eq!(entry.today_micro, detail);
+            assert_eq!(entry.summary[0].1, raw);
+            assert!(entry.tokens_today_text.ends_with(raw));
             assert_eq!(entry.summary[1].1, detail);
             assert_eq!(entry.summary[3].1, "2 PCs");
             assert!(entry
@@ -2870,8 +2868,9 @@ mod local_token_display_tests {
         stats.net = None;
         stats.partial = true;
         display_stats(&mut entry, ProviderId::ChatGpt, stats, "Este PC", 1);
-        assert_eq!(entry.today_title, bubble::PARTIAL_TITLE);
-        assert_eq!(entry.today_micro, "42 tokens");
+        assert_eq!(entry.today_title, bubble::DAILY_TITLE);
+        assert_eq!(entry.today_micro, "Indisponível");
+        assert_eq!(entry.summary[0].1, "42 tokens");
         assert_eq!(entry.summary[1].1, "Não informado");
     }
 }

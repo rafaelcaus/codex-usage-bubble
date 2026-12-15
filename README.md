@@ -1,30 +1,43 @@
-# WIDGET CLAUDE CODEX para Windows
+<div align="center">
 
-Acompanhe as cotas e os tokens do **Codex** e do **Claude** em um único widget flutuante.
+<img src="docs/images/capa.svg" width="100%" alt="Widget Claude Codex para Windows — Duas IAs. Um só olhar.">
 
-**[Baixar para Windows](https://github.com/rafaelcaus/codex-usage-bubble/releases/latest/download/Codex-Claude-Widget-Windows.zip)** · [Ver versões](https://github.com/rafaelcaus/codex-usage-bubble/releases)
+**Quanto ainda dá para usar?** Veja a cota restante do Codex e do Claude, a hora da renovação e os tokens de hoje enquanto você programa.
 
-## Veja o widget
+<a href="https://github.com/rafaelcaus/codex-usage-bubble/releases/latest/download/Codex-Claude-Widget-Windows.zip"><img src="https://img.shields.io/badge/↓%20%20BAIXAR%20PARA%20WINDOWS-5EEADF?style=for-the-badge&amp;labelColor=14172B" alt="Baixar para Windows"></a>
 
-| Anéis | Barras |
+[Como instalar](#instalação-fácil)　 ·　 [Como funciona a medição](#como-interpretar-a-medição)　 ·　 [Versões](https://github.com/rafaelcaus/codex-usage-bubble/releases)
+
+<img src="docs/images/faixa.png" width="790" alt="Faixa horizontal com saldo, renovação e tokens sem leitura de cache do Codex e do Claude">
+
+**FAIXA**　·　*Os dois serviços em uma linha.*
+
+</div>
+
+## Três formatos para o seu espaço
+
+Clique no botão do canto superior esquerdo para alternar entre **Faixa**, **Anéis** e **Barras**. O botão fica no mesmo lugar para você comparar os formatos sem mover o mouse.
+
+| Anéis · destaque para a cota | Barras · leitura vertical |
 | :---: | :---: |
-| <img src="docs/images/aneis.png" alt="Codex e Claude lado a lado no formato Anéis, com percentuais de cota restante e tokens do dia" width="315"> | <img src="docs/images/barras.png" alt="Codex e Claude em linhas empilhadas com barras de cota, renovação e tokens do dia" width="360"> |
+| <img src="docs/images/aneis.png" alt="Anéis de cota do Codex e do Claude" width="305"> | <img src="docs/images/barras.png" alt="Barras de cota e renovação" width="355"> |
 
-**Faixa**
+## Do saldo ao detalhe de cada token
 
-<img src="docs/images/faixa.png" alt="Widget no formato Faixa com Codex e Claude em uma linha horizontal" width="680">
+O cartão mostra **Hoje · sem cache**. A leitura de cache fica fora desse número. Abra o resumo para conferir o total bruto, os PCs incluídos e a idade dos dados. Em **Composição**, veja como a entrada e a saída formam o total.
 
-## Configurações e detalhamento
-
-| Configurações | Resumo do consumo |
+| Resumo | Composição |
 | :---: | :---: |
-| <img src="docs/images/configuracoes.png" alt="Tela Geral com Anéis, Barras, Faixa e sincronização via Tailscale" width="385"> | <img src="docs/images/consumo-summary.png" alt="Resumo com cota semanal, tokens do PC sem cache e totais brutos da conta" width="340"> |
+| <img src="docs/images/consumo-summary.png" alt="Resumo com os dois totais e a cobertura" width="396"> | <img src="docs/images/consumo-day.png" alt="Entrada, cache, saída e raciocínio" width="396"> |
 
-**Detalhamento de hoje no PC**
+<details>
+<summary><strong>Veja o painel de configurações</strong></summary>
 
-<img src="docs/images/consumo-day.png" alt="Detalhamento de entrada sem cache, leitura de cache, saída e total bruto" width="420">
+<p align="center"><img src="docs/images/configuracoes.png" alt="Configurações de formato, tamanho e sincronização" width="480"></p>
 
-As capturas usam dados de demonstração.
+</details>
+
+*As imagens usam dados de demonstração. A porcentagem da assinatura vem do serviço e é independente da contagem de tokens.*
 
 ## Instalação fácil
 
@@ -43,14 +56,14 @@ Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** p
 - **Barras** empilha os dois serviços e mostra os limites disponíveis.
 - **Faixa** usa uma linha horizontal com o essencial de cada serviço.
 
-Nos três formatos, a cota mostra a porcentagem restante. O valor em turquesa inclui a leitura de cache de hoje. A indicação “Parcial com cache” sinaliza lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
+Nos três formatos, a cota mostra a porcentagem restante. O valor em turquesa mostra os tokens de hoje sem leitura de cache. O resumo informa lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
 
 ## Escolher o que aparece
 
 Botão direito na bolha → **Abrir configurações → Informações**:
 - Quando renova.
 - Segundo limite, quando fornecido pelo serviço.
-- Tokens de hoje com leitura de cache.
+- Tokens de hoje sem leitura de cache.
 - Média de 7 dias informada pela conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
 
@@ -60,7 +73,7 @@ As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mant
 
 ## Como interpretar a medição
 
-| Serviço | Total registrado no cartão | Sem leitura de cache, nos detalhes |
+| Serviço | Total bruto nos detalhes | Sem leitura de cache no cartão |
 |---|---|---|
 | Codex | Entrada total + saída | Entrada total − leitura + saída |
 | Claude Code | Entrada comum + criação + leitura + saída | Entrada comum + criação + saída |
@@ -81,7 +94,7 @@ A sincronização consulta a pasta a cada 30 segundos. IDs sem vínculo conhecid
 
 Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [taxas de créditos do Codex](https://learn.chatgpt.com/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 13/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
 
-O widget assume velocidade padrão quando ausente. No Claude, usa a duração da gravação de cache informada no registro ou nas iterações. Se a duração não puder ser determinada, conserva o volume e omite a estimativa que depende dela. Quando falta um peso, a estimativa fica indisponível e o cartão mantém o total registrado. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
+O widget assume velocidade padrão quando ausente. No Claude, usa a duração da gravação de cache informada no registro ou nas iterações. Se a duração não puder ser determinada, conserva o volume e omite a estimativa que depende dela. Quando falta um peso, a estimativa fica indisponível e o cartão mantém o total sem leitura de cache. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
 Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. Sessões remotas sem registros neste PC ficam fora desses totais.
 

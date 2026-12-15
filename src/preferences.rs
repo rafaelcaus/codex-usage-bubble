@@ -589,7 +589,7 @@ fn build(h: HWND) {
     for (i, title) in [
         "Tempo até renovar a cota",
         "Segundo limite, quando disponível",
-        "Tokens de hoje com cache",
+        "Hoje sem leitura de cache",
         "Média da conta em 7 dias (Codex)",
         "Resets disponíveis do Codex",
     ]

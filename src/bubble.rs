@@ -2009,13 +2009,11 @@ fn paint_widget_shell(pixmap: &mut Pixmap, width: i32, height: i32, margin: i32,
 }
 
 /// The card has a narrow caption; keep the full metric name for the detail view.
-pub(crate) const DAILY_TITLE: &str = "Total de tokens registrados — inclui cache";
-pub(crate) const PARTIAL_TITLE: &str = "Total parcial de tokens — inclui cache";
+pub(crate) const DAILY_TITLE: &str = "Tokens de hoje sem leitura de cache";
 
 fn daily_metric<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
     let caption = match title {
-        DAILY_TITLE => "Hoje · inclui cache",
-        PARTIAL_TITLE => "Parcial com cache",
+        DAILY_TITLE => "Hoje · sem cache",
         other => other.trim_end_matches(':'),
     };
     let value = match text.lines().next().map(str::trim) {
@@ -2764,8 +2762,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             let cycle = inputs.today_text.lines().nth(1).unwrap_or_default();
             let area = &layout.today_title_rect;
             let short_caption = match inputs.today_title.as_str() {
-                DAILY_TITLE => "Com cache",
-                PARTIAL_TITLE => "Parc. com cache",
+                DAILY_TITLE => "Sem cache",
                 _ => caption,
             };
             let caption = if measure_text_w(hdc, caption, layout.small_font_px, FW_SEMIBOLD.0 as i32)
@@ -3263,14 +3260,10 @@ mod metric_layout_tests {
     }
 
     #[test]
-    fn daily_metric_retains_units_and_separates_missing_partial_and_api_readings() {
+    fn daily_metric_retains_units_and_separates_missing_and_api_readings() {
         assert_eq!(
             daily_metric(DAILY_TITLE, "356.507 tokens\n7d · estimativa"),
-            ("Hoje · inclui cache", "356.507 tokens")
-        );
-        assert_eq!(
-            daily_metric(PARTIAL_TITLE, "194.398 tokens"),
-            ("Parcial com cache", "194.398 tokens")
+            ("Hoje · sem cache", "356.507 tokens")
         );
         assert_eq!(daily_metric("Consumo da API:", "18 min"), ("Consumo da API", "18 min"));
         assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0 tokens");
@@ -3402,7 +3395,6 @@ mod metric_layout_tests {
                 other.weekly_pct=Some(30.);
                 other.session_text="2 horas e 30 minutos".into();
                 other.today_text="2.309.587 tokens".into();
-                other.today_title = PARTIAL_TITLE.into();
                 items.push(other);
             }
             let view=std::env::var("CODEX_WIDGET_PREVIEW_VIEW").ok().and_then(|n|n.parse().ok()).unwrap_or(0);
