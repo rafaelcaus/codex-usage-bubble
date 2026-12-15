@@ -1,7 +1,30 @@
 # WIDGET CLAUDE CODEX para Windows
 
-Um único widget flutuante para **CODEX** e **CLAUDE**.
-Cada pessoa consulta suas próprias contas. O Claude Desktop pode mostrar a cota de 5 horas ou a semanal no indicador da conversa. Abra **Uso** para consultar as duas.
+Acompanhe as cotas e os tokens do **Codex** e do **Claude** em um único widget flutuante.
+
+**[Baixar para Windows](https://github.com/rafaelcaus/codex-usage-bubble/releases/latest/download/Codex-Claude-Widget-Windows.zip)** · [Ver versões](https://github.com/rafaelcaus/codex-usage-bubble/releases)
+
+## Veja o widget
+
+| Anéis | Barras |
+| :---: | :---: |
+| <img src="docs/images/aneis.png" alt="Codex e Claude lado a lado no formato Anéis, com percentuais de cota restante e tokens do dia" width="315"> | <img src="docs/images/barras.png" alt="Codex e Claude em linhas empilhadas com barras de cota, renovação e tokens do dia" width="360"> |
+
+**Faixa**
+
+<img src="docs/images/faixa.png" alt="Widget no formato Faixa com Codex e Claude em uma linha horizontal" width="680">
+
+## Configurações e detalhamento
+
+| Configurações | Resumo do consumo |
+| :---: | :---: |
+| <img src="docs/images/configuracoes.png" alt="Tela Geral com Anéis, Barras, Faixa e sincronização via Tailscale" width="385"> | <img src="docs/images/consumo-summary.png" alt="Resumo com cota semanal, tokens do PC sem cache e totais brutos da conta" width="340"> |
+
+**Detalhamento de hoje no PC**
+
+<img src="docs/images/consumo-day.png" alt="Detalhamento de entrada sem cache, leitura de cache, saída e total bruto" width="420">
+
+As capturas usam dados de demonstração.
 
 ## Instalação fácil
 
@@ -14,7 +37,7 @@ Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dado
 
 ## Formato do widget
 
-Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** para reunir os dois na mesma janela. Escolha o formato e clique em **Salvar**.
+Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** para reunir os dois na mesma janela. Ao selecionar um formato, o widget muda na hora. Clique em **Salvar** para manter a escolha ou em **Cancelar** para voltar. O botão **↻** no canto superior esquerdo alterna entre Anéis, Barras e Faixa e continua no mesmo ponto da tela.
 
 - **Anéis** coloca as cotas lado a lado. Com ambos ativos, clique no anel do serviço para abrir seus detalhes. **Ver menos** e **Ver mais** controlam o conjunto.
 - **Barras** empilha os dois serviços e mostra os limites disponíveis.
@@ -30,6 +53,8 @@ Botão direito na bolha → **Abrir configurações → Informações**:
 - Tokens de hoje sem leitura de cache.
 - Média bruta de 7 dias da conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
+
+Em **Geral**, ative **Só no Codex e Claude** para manter o widget visível sobre os dois aplicativos de desktop. Desative a opção para deixá-lo visível sobre outros aplicativos também.
 
 As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mantém o nome e o anel.
 

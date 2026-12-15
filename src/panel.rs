@@ -970,11 +970,11 @@ mod preview_tests {
     fn fixture(model: ProviderId) -> PanelData {
         let mut data = PanelData {
             summary: [
-                ("Conta · 12/12", "1.234.567.890 tokens"),
-                ("Hoje na conta", "Aguardando atualização"),
-                ("Total da conta", "45.678.000.000 tokens"),
-                ("Hoje neste PC", "≈ 100.000.000 equiv."),
+                ("PC · sem cache", "4.500.000 tokens"),
                 ("Ciclo neste PC", "7d · 230.000.000 equiv."),
+                ("Bruto · 12/12", "1.234.567.890 tokens"),
+                ("Conta hoje", "Aguardando atualização"),
+                ("Bruto da conta", "45.678.000.000 tokens"),
             ]
             .into_iter()
             .map(|(a, b)| (a.to_owned(), b.to_owned()))
