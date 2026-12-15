@@ -118,8 +118,8 @@ impl Snapshot {
         let mut count_text = format!("Resets disponíveis na conta: {count}");
         if count == 0 {
             return View {
-                title,
-                value: "Nenhum disponível".into(),
+                title: String::new(),
+                value: String::new(),
                 count_text,
                 expiry_text: "Validade: nenhum reset disponível".into(),
                 details: vec!["Nenhum reset disponível na conta".into()],
@@ -236,7 +236,8 @@ mod tests {
         );
         let zero = snapshot(serde_json::json!(0), serde_json::json!([])).view();
         assert!(zero.count_text.ends_with(": 0"));
-        assert_eq!(zero.value, "Nenhum disponível");
+        assert!(zero.title.is_empty() && zero.value.is_empty());
+        assert!(!zero.details.is_empty());
     }
     #[test]
     fn authoritative_count_is_not_replaced_by_the_number_of_details() {

@@ -44,13 +44,40 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::os::dpi::scale as scale_to_dpi;
 use crate::os::{to_utf16_nul as wide_str, Rgb as Color};
 
+mod visual;
 mod views;
 
 const TIMER_FULLSCREEN_CHECK: usize = 5;
 const TIMER_PULSE: usize = 6;
-const TIMER_TIME_PROGRESS: usize = 7;
+const TIMER_BALANCE: usize = 7;
 const PULSE_INTERVAL_MS: u32 = 80;
-const TIME_PROGRESS_INTERVAL_MS: u32 = 60_000;
+const BALANCE_INTERVAL_MS: u32 = 20;
+const BALANCE_TRANSITION: Duration = Duration::from_millis(180);
+
+struct BalanceTransition {
+    provider: ProviderId,
+    started: std::time::Instant,
+    primary: Option<f64>,
+    secondary: Option<f64>,
+}
+
+fn blend_balance(from: Option<f64>, to: Option<f64>, elapsed: Duration) -> Option<f64> {
+    let t = (elapsed.as_secs_f64() / BALANCE_TRANSITION.as_secs_f64()).min(1.);
+    match (from, to) {
+        (Some(a), Some(b)) if t < 1. => Some(b + (a - b) * (1. - t).powi(2)),
+        _ => to,
+    }
+}
+
+#[test]
+fn remaining_rings_use_quota_and_transition_finishes_exactly() {
+    assert_eq!(sweep(49.), 0.51);
+    assert_eq!(sweep(27.), 0.73);
+    assert_eq!(sweep(100.), 0.);
+    assert_eq!(blend_balance(Some(90.), Some(100.), BALANCE_TRANSITION), Some(100.));
+    assert_eq!(blend_balance(Some(90.), None, Duration::ZERO), None);
+    assert_eq!(blend_balance(None, Some(20.), Duration::ZERO), Some(20.));
+}
 use crate::usage::ProviderId;
 
 // ---------- Public types & API ----------
@@ -150,14 +177,6 @@ fn content_height(width_logical: i32, dual: bool, model: ProviderId, compact: bo
         0
     };
     header + pad + ring + g1 + rows * (th + 2 + vh + 4) + cycle_height + pad + 4 + 22
-}
-
-fn remaining_fraction(resets_at: Option<SystemTime>, duration_secs: u64) -> Option<f32> {
-    let reset = resets_at?;
-    let remaining = reset
-        .duration_since(SystemTime::now())
-        .unwrap_or_else(|_| Duration::from_secs(0));
-    Some((remaining.as_secs_f64() / duration_secs as f64).clamp(0.0, 1.0) as f32)
 }
 
 /// Owner-supplied event callbacks. The bubble window proc is a leaf — it
@@ -323,7 +342,8 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
             focus_miss_count: 0,
             pulse_phase: 0,
             pulse_timer_armed: false,
-            time_progress_timer_armed: false,
+            transitions: Vec::new(),
+            balance_timer_armed: false,
         },
     );
 
@@ -351,7 +371,7 @@ pub fn destroy(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, TIMER_FULLSCREEN_CHECK);
         let _ = KillTimer(hwnd, TIMER_PULSE);
-        let _ = KillTimer(hwnd, TIMER_TIME_PROGRESS);
+        let _ = KillTimer(hwnd, TIMER_BALANCE);
         let _ = DestroyWindow(hwnd);
     }
 }
@@ -426,7 +446,7 @@ pub fn set_presentation(hwnd: HWND, view: u8, both: bool) {
         b.menu_model = b.model;
     }
     sync_pulse_timer(hwnd);
-    sync_time_progress_timer(hwnd);
+    sync_balance_timer(hwnd);
     set_format(hwnd, view);
 }
 
@@ -583,6 +603,22 @@ pub fn update_data(
         let Some(item) = b.items.iter_mut().find(|i| i.model == provider) else {
             return;
         };
+        if item.session_pct != session_pct || item.weekly_pct != weekly_pct
+            || item.quota_label != quota_label || item.secondary_label != secondary_label
+        {
+            b.transitions.retain(|t| t.provider != provider);
+            if item.quota_label == quota_label && item.secondary_label == secondary_label
+                && (item.session_pct.zip(session_pct).is_some_and(|(a,b)| a != b)
+                    || item.weekly_pct.zip(weekly_pct).is_some_and(|(a,b)| a != b))
+            {
+                b.transitions.push(BalanceTransition {
+                    provider,
+                    started: std::time::Instant::now(),
+                    primary: item.session_pct,
+                    secondary: item.weekly_pct,
+                });
+            }
+        }
         *item = PaintInputs {
             model: provider,
             session_pct,
@@ -608,7 +644,7 @@ pub fn update_data(
 /// Redraw once after all enabled providers have supplied this tick's data.
 pub fn present(hwnd: HWND) {
     sync_pulse_timer(hwnd);
-    sync_time_progress_timer(hwnd);
+    sync_balance_timer(hwnd);
     render(hwnd);
 }
 
@@ -644,15 +680,15 @@ fn sync_pulse_timer(hwnd: HWND) {
     }
 }
 
-fn sync_time_progress_timer(hwnd: HWND) {
+fn sync_balance_timer(hwnd: HWND) {
     let (should_be_armed, currently_armed) = {
         let bubbles = lock_bubbles();
         let Some(b) = bubbles.get(&(hwnd.0 as isize)) else {
             return;
         };
         (
-            b.items.iter().any(|i|i.session_resets_at.is_some() || i.weekly_resets_at.is_some()),
-            b.time_progress_timer_armed,
+            b.transitions.iter().any(|t| t.started.elapsed() < BALANCE_TRANSITION),
+            b.balance_timer_armed,
         )
     };
     if should_be_armed == currently_armed {
@@ -660,13 +696,13 @@ fn sync_time_progress_timer(hwnd: HWND) {
     }
     unsafe {
         if should_be_armed {
-            SetTimer(hwnd, TIMER_TIME_PROGRESS, TIME_PROGRESS_INTERVAL_MS, None);
+            SetTimer(hwnd, TIMER_BALANCE, BALANCE_INTERVAL_MS, None);
         } else {
-            let _ = KillTimer(hwnd, TIMER_TIME_PROGRESS);
+            let _ = KillTimer(hwnd, TIMER_BALANCE);
         }
     }
     if let Some(b) = lock_bubbles().get_mut(&(hwnd.0 as isize)) {
-        b.time_progress_timer_armed = should_be_armed;
+        b.balance_timer_armed = should_be_armed;
     }
 }
 
@@ -747,8 +783,8 @@ struct BubbleState {
     pulse_phase: u32,
     /// Whether TIMER_PULSE is currently armed for this bubble.
     pulse_timer_armed: bool,
-    /// Whether TIMER_TIME_PROGRESS is armed to keep reset-time visuals current.
-    time_progress_timer_armed: bool,
+    transitions: Vec<BalanceTransition>,
+    balance_timer_armed: bool,
 }
 
 fn bubbles() -> &'static Mutex<HashMap<isize, BubbleState>> {
@@ -888,7 +924,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                     render(hwnd);
                 }
-                w if w == TIMER_TIME_PROGRESS => render(hwnd),
+                w if w == TIMER_BALANCE => {
+                    sync_balance_timer(hwnd);
+                    render(hwnd);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1737,8 +1776,8 @@ struct BubbleLayout {
     ring_cy: f32,
     ring_radius: f32,
     ring_stroke_w: f32,
-    time_ring_radius: f32,
-    time_ring_stroke_w: f32,
+    secondary_ring_radius: f32,
+    secondary_ring_stroke_w: f32,
     provider_rect: RECT,
     resta_label_rect: RECT,
     pct_rect: RECT,
@@ -1808,10 +1847,10 @@ fn layout_with_sections(
     // inside the padding. ring_radius is the centerline radius.
     let ring_outer = (ring_d as f32) / 2.0 - ring_stroke_w / 2.0 - 1.0;
     let ring_radius = (ring_outer - ring_stroke_w / 2.0).max(1.0);
-    // Inner ring renders the remaining-time arc, proportional to the ring.
-    let time_ring_stroke_w = (ring_stroke_w * 0.55).max(1.0);
+    // Inner ring renders the secondary quota, proportional to the ring.
+    let secondary_ring_stroke_w = (ring_stroke_w * 0.75).max(1.0);
     let time_gap = ((ring_d * 3 / 100) as f32).max(1.0);
-    let time_ring_radius = (ring_radius - ring_stroke_w - time_gap).max(time_ring_stroke_w);
+    let secondary_ring_radius = (ring_radius - ring_stroke_w - time_gap).max(secondary_ring_stroke_w);
 
     let big_font_px = (ring_d * 24 / 100).max(4);
     let small_font_px = ((big_font_px * 40) / 100).max(3);
@@ -1919,8 +1958,8 @@ fn layout_with_sections(
         ring_cy,
         ring_radius,
         ring_stroke_w,
-        time_ring_radius,
-        time_ring_stroke_w,
+        secondary_ring_radius,
+        secondary_ring_stroke_w,
         provider_rect: RECT {
             left: margin_px,
             top: margin_px + 2,
@@ -2013,7 +2052,7 @@ pub(crate) const DAILY_TITLE: &str = "Tokens de hoje sem leitura de cache";
 
 fn daily_metric<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
     let caption = match title {
-        DAILY_TITLE => "Hoje · sem cache",
+        DAILY_TITLE => "Tokens hoje",
         other => other.trim_end_matches(':'),
     };
     let value = match text.lines().next().map(str::trim) {
@@ -2068,111 +2107,41 @@ fn paint_drop_shadow(
     }
 }
 
-/// Draw one provider's gauge on the shared surface.
-fn paint_ring(pixmap:&mut Pixmap, layout:&BubbleLayout, inputs:&PaintInputs) {
-    let track = Color::from_hex("#303C59");
-    // Inner-ring / time-bar neutral track. Lifted off the background to
-    // clear WCAG 1.4.11 3:1 on dark themes (#303030 on #1F1F1F was ~1.13:1).
-    let time_track = if inputs.is_dark {
-        Color::from_hex("#2D3854")
-    } else {
-        Color::from_hex("#E0E0E0")
-    };
-    let time_fill = if inputs.is_dark {
-        Color::from_hex("#8293B6")
-    } else {
-        Color::from_hex("#666666")
-    };
+fn secondary_balance(i: &PaintInputs) -> Option<f64> {
+    i.weekly_pct.filter(|_| card_sections(&i.today_text) & 2 != 0)
+}
 
-    // ---- Primary quota ring ----
-    {
-        // Track: full circle in muted color.
+fn sweep(used: f64) -> f32 {
+    ((100.0 - used).clamp(0., 100.) / 100.) as f32
+}
+
+/// Both tracks start at noon and represent remaining quota, never elapsed time.
+fn paint_ring(pixmap: &mut Pixmap, l: &BubbleLayout, i: &PaintInputs) {
+    let mut draw = |r: f32, width: f32, used: Option<f64>| {
         let mut paint = Paint::default();
-        paint.set_color(rgb_to_skia(track));
-        paint.anti_alias = true;
-        let mut stroke = Stroke::default();
-        stroke.width = layout.ring_stroke_w;
+        paint.set_color(rgb_to_skia(Color::from_hex("#354363")));
+        let mut stroke = Stroke { width, ..Default::default() };
         let mut pb = PathBuilder::new();
-        pb.push_circle(layout.ring_cx, layout.ring_cy, layout.ring_radius);
-        if let Some(p) = pb.finish() {
-            pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+        pb.push_circle(l.ring_cx, l.ring_cy, r);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
-
-        // Active sweep arc. Fork: fuel-gauge — the ring shows what REMAINS
-        // (100 - used). Colors/thresholds below still use `pct` (used).
-        if inputs.session_pct.is_some() {
-            let pct = inputs.session_pct.unwrap_or(0.0);
-            let sweep = ((100.0 - pct).clamp(0.0, 100.0) / 100.0) as f32;
-            if sweep > 0.0 {
-                // Fork: signature teal->violet gradient sweep (dashboard
-                // look). Threshold hues stay on the panel/tray balloon.
-                let mut paint = Paint::default();
-                let rr = layout.ring_radius;
-                let grad = LinearGradient::new(
-                    Point::from_xy(layout.ring_cx - rr, layout.ring_cy - rr),
-                    Point::from_xy(layout.ring_cx + rr, layout.ring_cy + rr),
-                    vec![
-                        GradientStop::new(0.0, tiny_skia::Color::from_rgba8(45, 212, 191, 255)),
-                        GradientStop::new(1.0, tiny_skia::Color::from_rgba8(139, 92, 246, 255)),
-                    ],
-                    SpreadMode::Pad,
-                    Transform::identity(),
-                );
-                match grad {
-                    Some(shader) => paint.shader = shader,
-                    None => paint.set_color(rgb_to_skia(crate::usage_color::accent_color_for(
-                        inputs.model,
-                        true,
-                    ))),
-                }
-                paint.anti_alias = true;
-                let mut stroke = Stroke::default();
-                stroke.width = layout.ring_stroke_w;
+        if let Some(pct) = used.filter(|p| sweep(*p) > 0.) {
+            paint.set_color(rgb_to_skia(visual::saldo(pct)));
+            if sweep(pct) < 0.96 {
                 stroke.line_cap = LineCap::Round;
-                if let Some(path) =
-                    build_arc(layout.ring_cx, layout.ring_cy, layout.ring_radius, sweep)
-                {
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-                }
+            }
+            if let Some(path) = build_arc(l.ring_cx, l.ring_cy, r, sweep(pct)) {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
         }
-
-        // Inner ring: true remaining time for the 5h/primary window. This
-        // stays neutral so it reads as time, not another quota alarm.
-        let mut paint = Paint::default();
-        paint.set_color(rgb_to_skia(time_track));
-        paint.anti_alias = true;
-        let mut stroke = Stroke::default();
-        stroke.width = layout.time_ring_stroke_w;
-        let mut pb = PathBuilder::new();
-        pb.push_circle(layout.ring_cx, layout.ring_cy, layout.time_ring_radius);
-        if let Some(p) = pb.finish() {
-            pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-        }
-        if let Some(frac) = inputs
-            .quota_duration_secs
-            .and_then(|duration| remaining_fraction(inputs.session_resets_at, duration))
-        {
-            if frac > 0.0 {
-                let mut paint = Paint::default();
-                paint.set_color(rgb_to_skia(time_fill));
-                paint.anti_alias = true;
-                let mut stroke = Stroke::default();
-                stroke.width = layout.time_ring_stroke_w;
-                stroke.line_cap = LineCap::Round;
-                if let Some(path) = build_remaining_arc(
-                    layout.ring_cx,
-                    layout.ring_cy,
-                    layout.time_ring_radius,
-                    frac,
-                ) {
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-                }
-            }
-        }
+    };
+    if let Some(secondary) = secondary_balance(i) {
+        draw(l.ring_radius, l.ring_stroke_w, i.session_pct);
+        draw(l.secondary_ring_radius, l.secondary_ring_stroke_w, Some(secondary));
+    } else {
+        draw(l.ring_radius - l.ring_stroke_w * 0.2, l.ring_stroke_w * 1.4, i.session_pct);
     }
-
-
 }
 
 /// Fill a horizontal pill at `(x, y, w, h)` with circular end caps of radius
@@ -2203,34 +2172,6 @@ fn build_arc(cx: f32, cy: f32, radius: f32, sweep_fraction: f32) -> Option<tiny_
     let mut pb = PathBuilder::new();
     let start_angle: f32 = -std::f32::consts::FRAC_PI_2;
     let total = sweep_fraction * std::f32::consts::TAU;
-    for i in 0..=segments {
-        let t = i as f32 / segments as f32;
-        let a = start_angle + t * total;
-        let x = cx + a.cos() * radius;
-        let y = cy + a.sin() * radius;
-        if i == 0 {
-            pb.move_to(x, y);
-        } else {
-            pb.line_to(x, y);
-        }
-    }
-    pb.finish()
-}
-
-/// Clockwise arc that ENDS at 12 o'clock; the consumed wedge grows clockwise
-/// from 12 as `remaining_fraction` shrinks, mirroring a clock-hand countdown.
-fn build_remaining_arc(
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    remaining_fraction: f32,
-) -> Option<tiny_skia::Path> {
-    let frac = remaining_fraction.clamp(0.0, 1.0);
-    let segments = ((frac * 64.0).ceil() as usize).max(1);
-    let mut pb = PathBuilder::new();
-    let twelve: f32 = -std::f32::consts::FRAC_PI_2;
-    let total = frac * std::f32::consts::TAU;
-    let start_angle = twelve + (std::f32::consts::TAU - total);
     for i in 0..=segments {
         let t = i as f32 / segments as f32;
         let a = start_angle + t * total;
@@ -2365,7 +2306,11 @@ impl Frame {
                     i.weekly_pct.is_some(),
                     i.model,
                     i.compact,
-                    card_sections(&i.today_text),
+                    if i.credits_title.is_empty() || i.credits_text == "Nenhum disponível" {
+                        card_sections(&i.today_text) & !16
+                    } else {
+                        card_sections(&i.today_text)
+                    },
                 )
             })
             .collect();
@@ -2494,6 +2439,11 @@ fn render_with_anchor(hwnd: HWND, keep_origin: bool) {
         let mut items = b.items.clone();
         for i in &mut items {
             i.pulse_phase = b.pulse_phase;
+            if let Some(t) = b.transitions.iter().find(|t| t.provider == i.model) {
+                let dt = t.started.elapsed();
+                i.session_pct = blend_balance(t.primary, i.session_pct, dt);
+                i.weekly_pct = blend_balance(t.secondary, i.weekly_pct, dt);
+            }
         }
         (b.size_logical, b.dpi, b.view, items)
     };
@@ -2680,8 +2630,6 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
 
     let font_name = wide_str("Segoe UI");
     unsafe {
-        // Big remaining-% uses FW_BOLD to anchor the eye against the ring.
-        let big_font = create_font(layout.big_font_px, &font_name, FW_BOLD.0 as i32);
         let small_font = create_font(layout.small_font_px, &font_name, FW_SEMIBOLD.0 as i32);
         SetBkMode(hdc, TRANSPARENT);
 
@@ -2713,32 +2661,34 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             hdc, &font_name, layout.small_font_px + 1,
             COLORREF(provider_color.into_colorref()), &layout.provider_rect, provider,
         );
-        let quota_caption = format!("Restante · {}", inputs.quota_label);
-        let quota_width = layout.resta_label_rect.right - layout.resta_label_rect.left;
-        let provider_font = SelectObject(hdc, small_font);
-        let caption_fits = {
-            let mut text: Vec<u16> = quota_caption.encode_utf16().collect();
-            let mut extent = SIZE::default();
-            GetTextExtentPoint32W(hdc, &mut text, &mut extent).as_bool() && extent.cx <= quota_width
+        let color = inputs.session_pct.map(visual::saldo).unwrap_or(muted_color);
+        let pct = inputs.session_pct.map(visual::pct).unwrap_or_else(|| "—".into());
+        let secondary = secondary_balance(inputs);
+        let shift = if secondary.is_some() { layout.small_font_px * 2 / 3 } else { 0 };
+        let mut label = layout.resta_label_rect;
+        let mut value = layout.pct_rect;
+        label.top -= shift;
+        label.bottom -= shift;
+        value.top -= shift;
+        value.bottom -= shift;
+        let caption = if inputs.session_pct.is_some() {
+            format!("Saldo {}", inputs.quota_label)
+        } else {
+            inputs.quota_label.clone()
         };
-        SelectObject(hdc, provider_font);
-        draw_title_line(
-            hdc, &font_name, small_font, muted_color, &layout.resta_label_rect,
-            if inputs.session_pct.is_some() && caption_fits {
-                &quota_caption
-            } else {
-                &inputs.quota_label
-            },
-        );
-
-        // Big remaining-% glyph centered in the ring.
-        SelectObject(hdc, big_font);
-        SetTextColor(hdc, COLORREF(text_color.into_colorref()));
-        let pct_text = match inputs.session_pct {
-            Some(p) => format!("{:.0}%", (100.0 - p).clamp(0.0, 100.0)),
-            None => String::from("—"),
-        };
-        draw_text_in_rect(hdc, &layout.pct_rect, &pct_text, DT_CENTER);
+        draw_title_line(hdc, &font_name, small_font, muted_color, &label, &caption);
+        draw_value_line(hdc, &font_name, layout.big_font_px, COLORREF(color.into_colorref()), &value, &pct);
+        if let Some(used) = secondary {
+            let h = layout.small_font_px + 3;
+            let width = (layout.secondary_ring_radius * 0.67) as i32;
+            let row = RECT {
+                top: value.bottom, bottom: value.bottom + h,
+                left: layout.ring_cx as i32 - width, right: layout.ring_cx as i32 + width,
+            };
+            let text = format!("{} · {}", inputs.secondary_label, visual::pct(used));
+            draw_value_line(hdc, &font_name, layout.small_font_px + 1,
+                COLORREF(visual::saldo(used).into_colorref()), &row, &text);
+        }
 
         if !inputs.compact {
             // Reset title + precise value.
@@ -2756,13 +2706,13 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 layout.main_font_px + 3,
                 COLORREF(0x00FFFFFF),
                 &layout.countdown_rect,
-                &inputs.session_text,
+                &visual::brief(&inputs.session_text),
             );
             let (caption, today) = daily_metric(&inputs.today_title, &inputs.today_text);
             let cycle = inputs.today_text.lines().nth(1).unwrap_or_default();
             let area = &layout.today_title_rect;
             let short_caption = match inputs.today_title.as_str() {
-                DAILY_TITLE => "Sem cache",
+                DAILY_TITLE => "Hoje",
                 _ => caption,
             };
             let caption = if measure_text_w(hdc, caption, layout.small_font_px, FW_SEMIBOLD.0 as i32)
@@ -2789,23 +2739,19 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 &layout.cycle_value_rect,
                 cycle,
             );
-            if let Some(used) = inputs.weekly_pct {
+            if secondary.is_some() {
                 draw_title_line(
                     hdc,
                     &font_name,
                     small_font,
                     muted_color,
                     &layout.secondary_title_rect,
-                    &format!(
-                        "{} · {:.0}% restantes",
-                        inputs.secondary_label,
-                        100.0 - used
-                    ),
+                    &format!("{} · Renova em", inputs.secondary_label),
                 );
                 let renewal = if inputs.weekly_text.is_empty() {
                     "Sem previsão".into()
                 } else {
-                    format!("Renova em {}", inputs.weekly_text)
+                    visual::brief(&inputs.weekly_text)
                 };
                 draw_value_line(
                     hdc,
@@ -2861,7 +2807,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
         let _ = DeleteObject(toggle_font);
         }
         SelectObject(hdc, prev_font);
-        let _ = DeleteObject(big_font);
+
         let _ = DeleteObject(small_font);
     }
 }
@@ -2976,14 +2922,9 @@ mod metric_layout_tests {
         fn point(hwnd: HWND, button: bool) -> POINT {
             let guard = lock_bubbles();
             let b = guard.get(&(hwnd.0 as isize)).unwrap();
-            let l = compute_bubble_layout(
-                b.size_logical,
-                b.dpi,
-                HDC::default(),
-                false,
-                b.model,
-                b.compact,
-            );
+            // Use the actual packed frame, including hidden zero-credit rows.
+            let frame = Frame::new(b.view, b.size_logical, b.dpi, &b.items);
+            let l = &frame.rings[0];
             if button {
                 POINT {
                     x: (l.toggle_rect.left + l.toggle_rect.right) / 2,
@@ -3263,7 +3204,7 @@ mod metric_layout_tests {
     fn daily_metric_retains_units_and_separates_missing_and_api_readings() {
         assert_eq!(
             daily_metric(DAILY_TITLE, "356.507 tokens\n7d · estimativa"),
-            ("Hoje · sem cache", "356.507 tokens")
+            ("Tokens hoje", "356.507 tokens")
         );
         assert_eq!(daily_metric("Consumo da API:", "18 min"), ("Consumo da API", "18 min"));
         assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0 tokens");
@@ -3396,6 +3337,19 @@ mod metric_layout_tests {
                 other.session_text="2 horas e 30 minutos".into();
                 other.today_text="2.309.587 tokens".into();
                 items.push(other);
+            }
+            if std::env::var("CODEX_WIDGET_PREVIEW_REAL").as_deref() == Ok("1") {
+                for i in &mut items {
+                    let claude = i.model == ProviderId::Claude;
+                    i.credits_title.clear();
+                    i.credits_text.clear();
+                    i.session_pct = Some(if claude { 49. } else { 100. });
+                    i.quota_label = if claude { "5h" } else { "7d" }.into();
+                    i.weekly_pct = claude.then_some(27.);
+                    i.session_text = if claude { "51 minutos e 6 segundos" } else { "3 dias e 20 horas" }.into();
+                    i.weekly_text = "1 dia e 12 horas".into();
+                    i.today_text = if claude { "9.381.966 tokens" } else { "1.335.488 tokens" }.into();
+                }
             }
             let view=std::env::var("CODEX_WIDGET_PREVIEW_VIEW").ok().and_then(|n|n.parse().ok()).unwrap_or(0);
             let dpi = std::env::var("CODEX_WIDGET_PREVIEW_DPI").ok().and_then(|value| value.parse().ok()).unwrap_or(144);

@@ -24,7 +24,7 @@ Clique no botão do canto superior esquerdo para alternar entre **Faixa**, **An�
 
 ## Do saldo ao detalhe de cada token
 
-O cartão mostra **Hoje · sem cache**. A leitura de cache fica fora desse número. Abra o resumo para conferir o total bruto, os PCs incluídos e a idade dos dados. Em **Composição**, veja como a entrada e a saída formam o total.
+O cartão mostra **Tokens hoje**. A leitura de cache fica fora desse número. Abra o resumo para conferir o total bruto, os PCs incluídos e a idade dos dados. Em **Composição**, veja como a entrada e a saída formam o total.
 
 | Resumo | Composição |
 | :---: | :---: |
@@ -52,11 +52,11 @@ Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dado
 
 Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** para reunir os dois na mesma janela. Ao selecionar um formato, o widget muda na hora. Clique em **Salvar** para manter a escolha ou em **Cancelar** para voltar. O botão **↻** no canto superior esquerdo alterna entre Anéis, Barras e Faixa e continua no mesmo ponto da tela.
 
-- **Anéis** coloca as cotas lado a lado. Com ambos ativos, clique no anel do serviço para abrir seus detalhes. **Recolher** e **Expandir** controlam o conjunto.
+- **Anéis** mostra o saldo de cada limite. Quando há 5 horas e 7 dias, o anel externo acompanha as 5 horas e o interno acompanha a semana. Se houver apenas um limite, aparece um único anel. Com ambos ativos, clique no anel do serviço para abrir seus detalhes. **Recolher** e **Expandir** controlam o conjunto.
 - **Barras** empilha os dois serviços e mostra os limites disponíveis.
-- **Faixa** usa uma linha horizontal com o essencial de cada serviço.
+- **Faixa** coloca os serviços lado a lado e mostra os dois limites quando disponíveis no modo expandido.
 
-Nos três formatos, a cota mostra a porcentagem restante. O valor em turquesa mostra os tokens de hoje sem leitura de cache. O resumo informa lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
+Nos três formatos, a cor acompanha o saldo restante. Turquesa indica mais de 50%, azul de 26% a 50%, âmbar de 11% a 25%, laranja até 10% e vermelho indica saldo esgotado. O tempo até a renovação aparece em texto, com segundos apenas no último minuto. O valor em turquesa mostra os tokens de hoje sem leitura de cache. O resumo informa lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
 
 ## Escolher o que aparece
 

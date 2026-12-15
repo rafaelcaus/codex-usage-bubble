@@ -10,7 +10,7 @@ const TEAL: Color = Color::new(69, 224, 200);
 const VIOLET: Color = Color::new(190, 164, 255);
 const LINE: Color = Color::new(54, 69, 104);
 const EDGE: i32 = 13;
-const BADGE: i32 = 102;
+
 const COMPACT_BADGE: i32 = 91;
 
 struct Layout {
@@ -19,6 +19,7 @@ struct Layout {
     margin: i32,
     column: i32,
     row: i32,
+    paired_weekly: bool,
     mask: u8,
     count: i32,
 }
@@ -38,9 +39,11 @@ impl Layout {
                 (false, false) => 294,
             },
             row: 0,
+            paired_weekly: false,
             mask: VISIBLE_SECTIONS.load(Ordering::Relaxed),
             count: items.len() as i32,
         };
+        l.paired_weekly = strip && items.iter().any(|p| l.weekly(p));
         l.row = items.iter().map(|p| l.height(p)).max().unwrap_or(0);
         l
     }
@@ -84,12 +87,26 @@ impl Layout {
     fn cycle(&self, p: &PaintInputs) -> bool {
         self.usage(p) && p.today_text.lines().nth(1).is_some_and(|s| !s.is_empty())
     }
-    fn metric_top(&self, p: &PaintInputs) -> i32 {
+    fn step(&self) -> i32 {
         if self.strip {
-            34
+            24
         } else {
-            70 + 29 * i32::from(self.weekly(p))
+            32
         }
+    }
+    fn quota_y(&self, p: &PaintInputs, slot: i32) -> i32 {
+        let center = if self.strip { 35 } else { 41 };
+        center
+            + self.step() * slot
+            + if self.paired_weekly && !self.weekly(p) {
+                self.step() / 2
+            } else {
+                0
+            }
+    }
+    fn metric_top(&self, p: &PaintInputs) -> i32 {
+        (if self.strip { 54 } else { 65 })
+            + self.step() * i32::from(self.paired_weekly || self.weekly(p))
     }
     fn footer_top(&self, p: &PaintInputs) -> i32 {
         self.metric_top(p) + 26 * i32::from(self.usage(p)) + 18 * i32::from(self.cycle(p))
@@ -99,16 +116,9 @@ impl Layout {
             return 46;
         }
         if self.strip {
-            return self.metric_top(p) + 25 * i32::from(self.usage(p)) + 18;
+            return self.metric_top(p) + 25 * i32::from(self.usage(p)) + 5;
         }
-        self.footer_top(p) + 18 * i32::from(self.credits(p)) + 9
-    }
-    fn badge_width(&self, p: &PaintInputs) -> i32 {
-        if p.compact {
-            COMPACT_BADGE
-        } else {
-            BADGE
-        }
+        self.footer_top(p) + 18 * i32::from(self.credits(p)) + 7
     }
     fn end(&self) -> i32 {
         self.column - EDGE
@@ -161,12 +171,14 @@ pub(super) fn background(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) 
         if index != 0 {
             plate(&mut pix, rect(EDGE, 15, 6, 6), 3, accent);
         }
-        plate(
-            &mut pix,
-            rect(l.end() - l.badge_width(p), 8, l.badge_width(p), 23),
-            7,
-            QUOTA_SURFACE,
-        );
+        if p.compact {
+            plate(
+                &mut pix,
+                rect(l.end() - COMPACT_BADGE, 8, COMPACT_BADGE, 23),
+                7,
+                QUOTA_SURFACE,
+            );
+        }
         if l.usage(p) {
             plate(
                 &mut pix,
@@ -180,37 +192,23 @@ pub(super) fn background(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) 
                 METRIC_SURFACE,
             );
         }
-        if p.compact {
+        for slot in 0..=i32::from(l.weekly(p)) {
+            let used = if slot == 0 {
+                p.session_pct
+            } else {
+                p.weekly_pct
+            };
+            let y = if p.compact {
+                35
+            } else {
+                l.quota_y(p, slot) + if l.strip { 9 } else { 12 }
+            };
             bar(
                 &mut pix,
-                rect(EDGE, 35, l.column - EDGE * 2, 4),
-                p.session_pct,
-                accent,
+                rect(EDGE, y, l.column - EDGE * 2, if l.strip { 3 } else { 4 }),
+                used,
+                used.map(visual::saldo).unwrap_or(MUTED),
             );
-        } else if l.strip {
-            let y = l.metric_top(p) + 25 * i32::from(l.usage(p));
-            let split = l.column / 2;
-            bar(
-                &mut pix,
-                rect(split, y + 6, l.end() - split, 3),
-                p.session_pct,
-                accent,
-            );
-        } else {
-            bar(
-                &mut pix,
-                rect(EDGE, 55, l.column - EDGE * 2, 5),
-                p.session_pct,
-                accent,
-            );
-            if l.weekly(p) {
-                bar(
-                    &mut pix,
-                    rect(EDGE, 83, l.column - EDGE * 2, 4),
-                    p.weekly_pct,
-                    accent,
-                );
-            }
         }
     }
     Some(pix)
@@ -229,7 +227,14 @@ fn bar(pix: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), used: Option<f64>, 
         Point::from_xy(x + filled, y),
         vec![
             GradientStop::new(0., rgb_to_skia(accent)),
-            GradientStop::new(1., rgb_to_skia(Color::from_hex("#6B89FA"))),
+            GradientStop::new(
+                1.,
+                rgb_to_skia(Color::new(
+                    accent.r.saturating_add(28),
+                    accent.g.saturating_add(20),
+                    accent.b.saturating_add(24),
+                )),
+            ),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -281,22 +286,15 @@ fn provider(model: ProviderId) -> &'static str {
     }
 }
 
-fn remaining(used: Option<f64>) -> String {
-    used.map(|n| format!("{:.0}%", (100. - n).clamp(0., 100.)))
-        .unwrap_or_else(|| "—".into())
-}
-
-// Use the same countdown snapshot as the rings, including the preview.
-fn brief(time: &str) -> String {
-    time.replace(" e ", " ")
-        .replace(" dias", "d")
-        .replace(" dia", "d")
-        .replace(" horas", "h")
-        .replace(" hora", "h")
-        .replace(" minutos", "min")
-        .replace(" minuto", "min")
-        .replace(" segundos", "s")
-        .replace(" segundo", "s")
+fn period(raw: &str, compact: bool) -> String {
+    let stale = raw.ends_with('*');
+    let title = match raw.trim_end_matches('*') {
+        "7d" if !compact => "Semanal",
+        "5h" if !compact => "5 horas",
+        "" => "Cota",
+        other => other,
+    };
+    format!("{title}{}", if stale { "*" } else { "" })
 }
 
 pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs]) {
@@ -326,7 +324,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
             let weight = if font >= 14 { FW_BOLD } else { FW_SEMIBOLD };
             let mut px = l.px(font);
             // A truncated token count could hide entire groups of digits.
-            let min_px = if s.ends_with(" tokens") { 4 } else { l.px(10) };
+            let min_px = l.px(10);
             while px > min_px
                 && measure_text_w(dc, s, px, weight.0 as i32) > rect.right - rect.left - 1
             {
@@ -342,89 +340,138 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
             }
         };
         let end = l.end();
-        let badge_start = end - l.badge_width(p);
-        let pct = remaining(p.session_pct);
-        let accent = provider_accent(p.model);
         let name_start = if index == 0 { 34 } else { 25 };
+        let mid = l.column / 2;
+        let renew = l.mask & 1 != 0;
+        let header = if p.compact {
+            19
+        } else if l.strip {
+            15
+        } else {
+            17
+        };
+        if p.compact {
+            let left = end - COMPACT_BADGE;
+            label(
+                name_start,
+                left - 4,
+                header,
+                14,
+                WHITE,
+                DT_LEFT,
+                provider(p.model),
+            );
+            label(
+                left + 6,
+                end - 43,
+                header,
+                11,
+                MUTED,
+                DT_LEFT,
+                &period(&p.quota_label, true),
+            );
+            label(
+                end - 43,
+                end - 5,
+                header,
+                15,
+                p.session_pct.map(visual::saldo).unwrap_or(MUTED),
+                DT_RIGHT,
+                &p.session_pct.map(visual::pct).unwrap_or_else(|| "—".into()),
+            );
+            continue;
+        }
+        let value_x = if renew { mid + 5 } else { end - 48 };
         label(
             name_start,
-            badge_start - 5,
-            19,
-            14,
+            value_x - 32,
+            header,
+            13,
             WHITE,
             DT_LEFT,
             provider(p.model),
         );
-        let window = if p.quota_label.is_empty() || p.quota_label == "Cota" {
-            "Saldo".to_string()
-        } else if p.compact {
-            format!("Cota {}", p.quota_label)
-        } else {
-            format!("Saldo {}", p.quota_label)
-        };
-        let pct_start = end - if p.compact { 34 } else { 43 };
         label(
-            badge_start + 7,
-            pct_start - 2,
-            19,
+            value_x - 32,
+            value_x + 32,
+            header,
             10,
             MUTED,
-            DT_LEFT,
-            &window,
+            DT_CENTER,
+            "Restante",
         );
-        label(
-            pct_start,
-            end - 7,
-            19,
-            if p.compact { 15 } else { 17 },
-            accent,
-            DT_RIGHT,
-            &pct,
-        );
-        if p.compact {
-            continue;
+        if renew && p.session_pct.is_some() {
+            label(value_x + 35, end, header, 10, MUTED, DT_RIGHT, "Renova em");
         }
-
-        let renew = l.mask & 1 != 0;
-        let renewal = if !renew || p.session_text.is_empty() {
-            String::new()
-        } else if l.strip && p.session_pct.is_some() {
-            format!("Renova {}", brief(&p.session_text))
-        } else if p.session_pct.is_some() {
-            format!("Renova em {}", brief(&p.session_text))
-        } else {
-            p.session_text.clone()
-        };
-
-        if l.strip {
-            let center = l.metric_top(p) + 25 * i32::from(l.usage(p)) + 7;
-            label(EDGE, l.column / 2 - 6, center, 10, MUTED, DT_LEFT, &renewal);
-        } else {
-            label(EDGE, end, 44, 11, MUTED, DT_LEFT, &renewal);
-            if l.weekly(p) {
-                let second = format!("Saldo {} · {}", p.secondary_label, remaining(p.weekly_pct));
-                label(EDGE, l.column / 2 + 15, 73, 11, accent, DT_LEFT, &second);
-                if renew && !p.weekly_text.is_empty() {
-                    let text = format!("Renova em {}", brief(&p.weekly_text));
-                    label(l.column / 2 + 18, end, 73, 11, MUTED, DT_RIGHT, &text);
-                }
+        for slot in 0..=i32::from(l.weekly(p)) {
+            let (used, window, time) = if slot == 0 {
+                (p.session_pct, &p.quota_label, &p.session_text)
+            } else {
+                (p.weekly_pct, &p.secondary_label, &p.weekly_text)
+            };
+            let center = l.quota_y(p, slot);
+            let Some(used) = used else {
+                label(
+                    EDGE,
+                    end,
+                    center,
+                    11,
+                    MUTED,
+                    DT_LEFT,
+                    if time.is_empty() {
+                        "Cota indisponível"
+                    } else {
+                        time
+                    },
+                );
+                continue;
+            };
+            let pct = visual::pct(used);
+            let color = visual::saldo(used);
+            let exhausted = used >= 100.;
+            label(
+                EDGE,
+                value_x - 51,
+                center,
+                12,
+                if exhausted { color } else { WHITE },
+                DT_LEFT,
+                &period(window, false),
+            );
+            let amount = if exhausted {
+                format!("{pct} · Esgotado")
+            } else {
+                pct
+            };
+            label(
+                value_x - 50,
+                value_x + 50,
+                center,
+                if exhausted { 11 } else { 14 },
+                color,
+                DT_CENTER,
+                &amount,
+            );
+            if renew {
+                let t = visual::brief(time);
+                label(
+                    value_x + 51,
+                    end,
+                    center,
+                    11,
+                    MUTED,
+                    DT_RIGHT,
+                    if t.is_empty() { "—" } else { &t },
+                );
             }
         }
 
         if l.usage(p) {
             let (title, value) = daily_metric(&p.today_title, &p.today_text);
             let center = l.metric_top(p) + 12;
-            let split = EDGE + 8 + 101;
+            let split = EDGE + 8 + 78;
             label(EDGE + 8, split, center, 11, MUTED, DT_LEFT, title);
-            label(
-                split + 4,
-                end - 8,
-                center,
-                14,
-                TOKEN_VALUE,
-                DT_RIGHT,
-                value,
-            );
+            label(split + 4, end - 8, center, 14, TOKEN_VALUE, DT_RIGHT, value);
             if !l.strip && l.cycle(p) {
                 if let Some(cycle) = p.today_text.lines().nth(1) {
                     label(EDGE + 8, end, center + 22, 11, MUTED, DT_LEFT, cycle);
@@ -452,5 +499,36 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
                 &p.credits_text,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn single_weekly_and_dual_have_aligned_tokens_in_strip() {
+        let mut a = PaintInputs::waiting(ProviderId::ChatGpt, false);
+        a.session_pct = Some(100.);
+        a.quota_label = "7d".into();
+        let mut b = PaintInputs::waiting(ProviderId::Claude, false);
+        b.session_pct = Some(49.);
+        b.weekly_pct = Some(27.);
+        let data = [a, b];
+        for dpi in [96, 120, 144, 192] {
+            for view in [1, 2] {
+                let mut l = Layout::new(view, 130, dpi, &data);
+                l.mask = 7;
+                l.paired_weekly = l.strip;
+                assert!(l.quota_y(&data[1], 1) + 16 <= l.metric_top(&data[1]));
+                assert!(l.quota_y(&data[0], 0) + 16 <= l.metric_top(&data[0]));
+                if view == 2 {
+                    assert_eq!(l.metric_top(&data[0]), l.metric_top(&data[1]));
+                }
+                l.mask = 5;
+                assert!(!l.weekly(&data[1]));
+            }
+        }
+        assert_eq!(period("7d*", false), "Semanal*");
+        assert_eq!(period("5h", false), "5 horas");
     }
 }
