@@ -43,6 +43,9 @@ impl Orchestrator {
             return Outcome::CliMissing;
         };
         // Only an SDK control frame. No user message, shell, or OAuth file writes.
+        let Ok(before) = source.read() else {
+            return Outcome::StillExpired;
+        };
         let mut child = match Command::new(cli)
             .current_dir(home)
             .args([
@@ -89,6 +92,10 @@ impl Orchestrator {
         if source
             .read()
             .ok()
+            .filter(|t| {
+                t.access_token != before.access_token
+                    && t.expires_at_unix_ms > before.expires_at_unix_ms
+            })
             .and_then(|t| t.expires_at_unix_ms)
             .is_some_and(|ms| ms > chrono::Utc::now().timestamp_millis())
         {

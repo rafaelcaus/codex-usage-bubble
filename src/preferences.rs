@@ -647,7 +647,7 @@ fn build(h: HWND) {
         let hint = if index == 0 {
             "Use sua conta ChatGPT. Se necessário, instale o Codex CLI."
         } else {
-            "Use sua conta Claude. Se necessário, instale o Claude Code."
+            "Se faltar o Claude Code, confirme a instalação para entrar."
         };
         label(h, hint,
             20, API_TOP + 39, 436, page, false);

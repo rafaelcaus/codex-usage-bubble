@@ -11,6 +11,7 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const BETA_HEADER: &str = "oauth-2025-04-20";
 pub struct ClaudeProvider {
     locator: Locator,
+    rate_limit: Option<std::time::Instant>,
     retry_after: Option<std::time::Instant>,
 }
 
@@ -18,6 +19,7 @@ impl ClaudeProvider {
     pub fn new(locator: Locator) -> Self {
         Self {
             locator,
+            rate_limit: None,
             retry_after: None,
         }
     }
@@ -35,15 +37,21 @@ impl UsageProvider for ClaudeProvider {
     fn poll(&mut self, http: &Client) -> Result<UsageWindows, Error> {
         let source = self.locator.first_available().ok_or(Error::NoCredentials)?;
         let mut token = source.read()?;
-        if token_is_expired(token.expires_at_unix_ms) {
-            let now = std::time::Instant::now();
-            if self.retry_after.is_some_and(|t| t > now) {
-                return Err(Error::TokenExpired);
-            }
-            self.retry_after = Some(now + Duration::from_secs(300));
+        let now = std::time::Instant::now();
+        let expired = token_is_expired(token.expires_at_unix_ms);
+        let near = renewal_due(token.expires_at_unix_ms, chrono::Utc::now().timestamp_millis());
+        if !near {
+            self.retry_after = None;
+        } else if !self.retry_after.is_some_and(|t| t > now) {
+            // A failed early attempt must never displace a usable credential.
+            self.retry_after = Some(now + Duration::from_secs(if expired { 300 } else { 60 }));
             let result = super::refresh::Orchestrator::new(Duration::from_secs(25)).refresh(source);
             match result {
-                super::refresh::Outcome::Refreshed => token = source.read()?,
+                super::refresh::Outcome::Refreshed => {
+                    token = source.read()?;
+                    self.retry_after = None;
+                }
+                _ if !expired => {}
                 super::refresh::Outcome::CliMissing => {
                     return Err(Error::BadResponse("Claude Code não encontrado".into()))
                 }
@@ -53,17 +61,34 @@ impl UsageProvider for ClaudeProvider {
                 _ => return Err(Error::TokenExpired),
             }
         }
-        self.retry_after = None;
-        fetch_usage(http, &token.access_token)
+        if token_is_expired(token.expires_at_unix_ms) {
+            return Err(Error::TokenExpired);
+        }
+        if self.rate_limit.is_some_and(|until| until > std::time::Instant::now()) {
+            return Err(Error::Network(crate::net::Error::Status(429)));
+        }
+        fetch_usage(http, &token.access_token, &mut self.rate_limit)
     }
 }
 
-fn fetch_usage(http: &Client, token: &str) -> Result<UsageWindows, Error> {
+fn renewal_due(expiry: Option<i64>, now: i64) -> bool {
+    expiry.is_some_and(|end| end <= now.saturating_add(240_000))
+}
+
+fn retry_delay(value: Option<&str>) -> Duration {
+    let secs = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(300);
+    Duration::from_secs(secs.clamp(60, 86400))
+}
+
+fn fetch_usage(http: &Client, token: &str, rate_limit: &mut Option<std::time::Instant>) -> Result<UsageWindows, Error> {
     let resp = http
         .get(USAGE_URL)
         .header("Authorization", &format!("Bearer {token}"))
         .header("anthropic-beta", BETA_HEADER)
         .send()?;
+    if resp.status() == 429 {
+        *rate_limit = Some(std::time::Instant::now() + retry_delay(resp.header("Retry-After")));
+    }
     if !(200..300).contains(&resp.status()) {
         return Err(Error::Network(crate::net::Error::Status(resp.status())));
     }
@@ -257,44 +282,28 @@ mod quota_tests {
         }
     }
 
-    // Only invoked explicitly on a consenting workstation. Simulates an
-    // expired first read in memory, then uses the actual CLI and GET.
+    // No mocked expiry. A valid GET alone is not evidence of a rotation.
     #[test]
+    #[ignore = "requires an authorized local session close to expiry"]
     fn live_renewal_path() {
-        if std::env::var("WIDGET_TEST_LIVE_CLAUDE").as_deref() != Ok("1") {
-            return;
-        }
-        use crate::creds::{local_fs, CredentialSource, RefreshHint, Token};
-        struct FirstExpired(local_fs::LocalClaudeCreds, std::sync::atomic::AtomicBool);
-        impl CredentialSource for FirstExpired {
-            fn id(&self) -> &str {
-                "live-check"
-            }
-            fn signature(&self) -> Option<String> {
-                self.0.signature()
-            }
-            fn refresh_hint(&self) -> RefreshHint {
-                RefreshHint::LocalClaudeCli
-            }
-            fn read(&self) -> Result<Token, crate::creds::Error> {
-                let mut t = self.0.read()?;
-                if self.1.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    t.expires_at_unix_ms = Some(1);
-                }
-                Ok(t)
-            }
-        }
-        let src = FirstExpired(local_fs::LocalClaudeCreds::detect().unwrap(), true.into());
-        let mut provider = ClaudeProvider::new(Locator::new(vec![Box::new(src)]));
+        use crate::creds::{local_fs, CredentialSource};
+        let source = local_fs::LocalClaudeCreds::detect().unwrap();
+        let before = source.read().ok().expect("local session required");
+        assert!(renewal_due(before.expires_at_unix_ms, chrono::Utc::now().timestamp_millis()));
+        let mut provider = ClaudeProvider::new(Locator::for_claude());
         let client = Client::new(concat!(
             env!("CARGO_PKG_NAME"),
             "/",
             env!("CARGO_PKG_VERSION")
         ))
         .unwrap();
-        let w = provider
-            .poll(&client)
-            .unwrap_or_else(|e| panic!("{}", failure_note(&e)));
+        let result = provider.poll(&client);
+        let after = source.read().ok().expect("local session required after poll");
+        let changed = before.access_token != after.access_token;
+        let extended = after.expires_at_unix_ms > before.expires_at_unix_ms;
+        println!("changed={changed} extended={extended}");
+        assert!(changed && extended && !token_is_expired(after.expires_at_unix_ms));
+        let w = result.unwrap_or_else(|e| panic!("{}", failure_note(&e)));
         assert!(w.primary.reported && w.secondary.reported);
         println!(
             "Claude Code HTTP {} 5h={} 7d={}",
@@ -310,4 +319,14 @@ mod quota_tests {
 fn missing_login_points_to_accounts_without_masking_http_errors() {
     assert_eq!(failure_note(&Error::NoCredentials), "Entrar em Contas");
     assert!(failure_note(&Error::Network(crate::net::Error::Status(429))).contains("429"));
+}
+
+#[test]
+fn early_refresh_and_rate_limit_are_separate() {
+    assert!(renewal_due(Some(240_000), 0));
+    assert!(!renewal_due(Some(240_001), 0));
+    assert!(!renewal_due(None, 0));
+    assert_eq!(retry_delay(Some("600")).as_secs(), 600);
+    assert_eq!(retry_delay(None).as_secs(), 300);
+    assert_eq!(retry_delay(Some("0")).as_secs(), 60);
 }
