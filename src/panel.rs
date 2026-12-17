@@ -729,10 +729,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
     let muted = palette("#AFB6CD", "#505871");
     let surface = palette("#23273A", "#E8ECF6");
     let rule = palette("#2F344A", "#DFE4F0");
-    let accent = match data.model {
-        ProviderId::Claude => palette("#FFB087", "#AD421B"),
-        _ => palette("#63DCD9", "#016B72"),
-    };
+    let accent = palette("#63DCD9", "#016B72");
     let selected = palette("#393F5A", "#FFFFFF");
     fill(hdc, rc, bg, 0);
     let header = match data.model {
@@ -793,13 +790,14 @@ fn paint(hwnd: HWND, hdc: HDC) {
     for window in &windows {
         let used = window.utilization.clamp(0., 100.);
         let remaining = 100. - used;
+        let accent = crate::bubble::visual::balance_color(used, data.is_dark);
         let reset = crate::i18n::format_countdown(window.resets_at, &data.strings);
         let reset_w = if reset.is_empty() { 0 } else { scaled(94) };
         let right_w = scaled(107);
         let label_w = scaled(38);
         let left = pad + label_w;
         let track_w = width - label_w - right_w - reset_w;
-        let bar_height = scaled(7);
+        let bar_height = scaled(4);
         let bar_y = y + (h - bar_height) / 2;
         text(&window.label(), pad, y, label_w, h, 13, true, fg, DT_LEFT);
         fill(
@@ -818,7 +816,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
             );
         }
         text(
-            &format!("{remaining:.0}% restantes"),
+            &format!("{} restantes", crate::bubble::visual::pct(used)),
             left + track_w,
             y,
             right_w,
@@ -958,7 +956,7 @@ fn paint(hwnd: HWND, hdc: HDC) {
                 if warning {
                     palette("#FFCA82", "#84430A")
                 } else if highlight {
-                    accent
+                    fg
                 } else if component || value == "Não informado" {
                     muted
                 } else {
@@ -1422,7 +1420,11 @@ mod preview_tests {
         } else {
             ProviderId::ChatGpt
         };
-        let data = fixture(model);
+        let mut data = fixture(model);
+        if model == ProviderId::Claude {
+            data.windows.primary.utilization = 14.;
+            data.windows.secondary.utilization = 11.;
+        }
         let mut initial = fixture(model);
         initial.cycle_lines.clear();
         register_class();

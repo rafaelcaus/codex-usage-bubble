@@ -6,7 +6,20 @@ fn remaining(used: f64) -> f64 {
 }
 
 pub(super) fn saldo(used: f64) -> Rgb {
+    balance_color(used, true)
+}
+
+pub(crate) fn balance_color(used: f64, dark: bool) -> Rgb {
     let n = remaining(used);
+    if !dark {
+        return match n.round() as u8 {
+            _ if n == 0.0 => Rgb::new(184, 31, 61),
+            0..=10 => Rgb::new(171, 65, 12),
+            11..=25 => Rgb::new(133, 84, 0),
+            26..=50 => Rgb::new(35, 89, 163),
+            _ => Rgb::new(0, 108, 102),
+        };
+    }
     match n.round() as u8 {
         _ if n == 0.0 => Rgb::new(255, 113, 130),
         0..=10 => Rgb::new(255, 153, 89),
@@ -16,7 +29,7 @@ pub(super) fn saldo(used: f64) -> Rgb {
     }
 }
 
-pub(super) fn pct(used: f64) -> String {
+pub(crate) fn pct(used: f64) -> String {
     let n = remaining(used);
     if n > 0.0 && n < 1.0 {
         "<1%".into()
@@ -53,6 +66,14 @@ pub(super) fn brief(time: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn healthy_remaining_quota_uses_teal_for_both_windows() {
+        for used in [14., 11.] {
+            assert_eq!(balance_color(used, true).into_colorref(), Rgb::new(72, 229, 206).into_colorref());
+            assert_ne!(balance_color(used, false).into_colorref(), balance_color(95., false).into_colorref());
+        }
+    }
+
     #[test]
     fn thresholds_and_nonzero_balance() {
         assert_eq!(pct(100.), "0%");

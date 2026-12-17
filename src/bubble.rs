@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::os::dpi::scale as scale_to_dpi;
 use crate::os::{to_utf16_nul as wide_str, Rgb as Color};
 
-mod visual;
+pub(crate) mod visual;
 mod views;
 
 const TIMER_FULLSCREEN_CHECK: usize = 5;
@@ -97,7 +97,7 @@ const TASKBAR_GAP_LOGICAL: i32 = 4;
 const PEER_ALIGN_TOLERANCE_LOGICAL: i32 = 8;
 // Fork: soft drop shadow around the card so it lifts off light backgrounds.
 const SHADOW_MARGIN_LOGICAL: i32 = 12;
-const SHADOW_PEAK_ALPHA: f32 = 72.0;
+const SHADOW_PEAK_ALPHA: f32 = 44.0;
 const CLASS_NAME: &str = "ClaudeCodeUsageBubble";
 const FULLSCREEN_POLL_MS: u32 = 350;
 const FULLSCREEN_EDGE_TOLERANCE_PX: i32 = 2;
@@ -153,6 +153,10 @@ pub fn set_visible_sections(mask: u8) {
         set_compact(hwnd, compact);
     }
 }
+fn header_height(width: i32) -> i32 {
+    (width * 14 / 100).max(12) + 4 + if width < 90 { 22 } else { 0 }
+}
+
 fn content_height(width_logical: i32, dual: bool, model: ProviderId, compact: bool, mask: u8) -> i32 {
     let pad = width_logical * 6 / 100;
     let ring = width_logical - 2 * pad;
@@ -162,7 +166,7 @@ fn content_height(width_logical: i32, dual: bool, model: ProviderId, compact: bo
     // Renewal, optional second quota, local activity and resets.
     let th = small + 2;
     let vh = small + 5;
-    let header = (width_logical * 14 / 100).max(12) + 4;
+    let header = header_height(width_logical);
     if compact {
         return header + pad + ring + g1 + 22 + pad + 4;
     }
@@ -336,6 +340,7 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
             is_dark: config.is_dark,
             compact: config.compact,
             pointer: None,
+            format_hover: false,
             hidden_by_fullscreen: false,
             user_hidden: false,
             hidden_by_focus: false,
@@ -473,6 +478,24 @@ pub fn is_format_point(hwnd: HWND, point: POINT) -> bool {
         let r = format_button_rect(b.dpi);
         (r.left..r.right).contains(&point.x) && (r.top..r.bottom).contains(&point.y)
     })
+}
+
+fn set_format_hover(hwnd: HWND, hover: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+    {
+        let mut windows = lock_bubbles();
+        let Some(b) = windows.get_mut(&(hwnd.0 as isize)) else { return };
+        if b.format_hover == hover { return; }
+        b.format_hover = hover;
+    }
+    if hover {
+        let mut event = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0,
+        };
+        unsafe { let _ = TrackMouseEvent(&mut event); }
+    }
+    render(hwnd);
 }
 
 pub fn menu_model(hwnd: HWND) -> Option<ProviderId> {
@@ -772,6 +795,7 @@ struct BubbleState {
     is_dark: bool,
     compact: bool,
     pointer: Option<PointerGesture>,
+    format_hover: bool,
     hidden_by_fullscreen: bool,
     user_hidden: bool,
     /// The foreground rule hid the widget while another app was active.
@@ -830,8 +854,13 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        windows::Win32::UI::Controls::WM_MOUSELEAVE => {
+            set_format_hover(hwnd, false);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
-            if let Some((_, screen)) = client_cursor(hwnd, lparam) {
+            if let Some((local, screen)) = client_cursor(hwnd, lparam) {
+                set_format_hover(hwnd, is_format_point(hwnd, local));
                 let target = lock_bubbles()
                     .get_mut(&(hwnd.0 as isize))
                     .and_then(|b| b.pointer.as_mut())
@@ -1804,12 +1833,12 @@ fn layout_with_sections(
     let margin_px = scale_to_dpi(SHADOW_MARGIN_LOGICAL, dpi);
     let canvas_w = width_px + 2 * margin_px;
     let canvas_h = height_px + 2 * margin_px;
-    let header_px = scale_to_dpi((size_logical * 14 / 100).max(12) + 4, dpi);
+    let header_px = scale_to_dpi(header_height(size_logical), dpi);
     let (ox, oy) = (margin_px, margin_px + header_px);
     let pad = (width_px * 6 / 100).max(1);
     let ring_d = width_px - 2 * pad;
 
-    let ring_stroke_w = ((ring_d * 6 / 100).max(1)) as f32;
+    let ring_stroke_w = (ring_d as f32 * 0.033).max(1.5);
     let ring_cx = (ox + width_px / 2) as f32;
     let ring_cy = (oy + pad + ring_d / 2) as f32;
     // Ring centerline: midway between outer and inner edge, then keep stroke
@@ -1818,7 +1847,7 @@ fn layout_with_sections(
     let ring_radius = (ring_outer - ring_stroke_w / 2.0).max(1.0);
     // Inner ring renders the secondary quota, proportional to the ring.
     let secondary_ring_stroke_w = (ring_stroke_w * 0.75).max(1.0);
-    let time_gap = ((ring_d * 3 / 100) as f32).max(1.0);
+    let time_gap = (ring_d as f32 * 0.048).max(2.0);
     let secondary_ring_radius = (ring_radius - ring_stroke_w - time_gap).max(secondary_ring_stroke_w);
 
     let big_font_px = (ring_d * 24 / 100).max(4);
@@ -1868,12 +1897,6 @@ fn layout_with_sections(
     for (visible, title, value, cycle) in [
         (mask & 1 != 0, &mut reset_title_rect, &mut countdown_rect, false),
         (
-            ProviderId::LIVE_USAGE.contains(&model) && mask & 4 != 0,
-            &mut today_title_rect,
-            &mut today_value_rect,
-            mask & CYCLE_ROW != 0,
-        ),
-        (
             dual && mask & 2 != 0,
             &mut secondary_title_rect,
             &mut secondary_value_rect,
@@ -1884,6 +1907,12 @@ fn layout_with_sections(
             &mut credits_title_rect,
             &mut credits_value_rect,
             false,
+        ),
+        (
+            ProviderId::LIVE_USAGE.contains(&model) && mask & 4 != 0,
+            &mut today_title_rect,
+            &mut today_value_rect,
+            mask & CYCLE_ROW != 0,
         ),
     ] {
         if visible {
@@ -1931,7 +1960,7 @@ fn layout_with_sections(
         secondary_ring_stroke_w,
         provider_rect: RECT {
             left: margin_px,
-            top: margin_px + 2,
+            top: margin_px + scale_to_dpi(if size_logical < 90 { 23 } else { 2 }, dpi),
             right: canvas_w - margin_px,
             bottom: margin_px + header_px,
         },
@@ -1994,8 +2023,8 @@ fn paint_widget_shell(pixmap: &mut Pixmap, width: i32, height: i32, margin: i32,
     let mut paint = Paint::default();
     paint.anti_alias = true;
     for (inset, start, end) in [
-        (0., "#477A92", "#514770"),
-        (1., "#1B2942", "#17192E"),
+        (0., "#344861", "#383956"),
+        (1., "#19253D", "#171D32"),
     ] {
         let start = rgb_to_skia(Color::from_hex(start));
         let end = rgb_to_skia(Color::from_hex(end));
@@ -2028,6 +2057,9 @@ fn daily_metric<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
         None | Some("" | "-" | "—") => "Indisponível",
         Some(value) => value,
     };
+    let value = if title == DAILY_TITLE {
+        value.strip_suffix(" tokens").or_else(|| value.strip_suffix(" token")).unwrap_or(value)
+    } else { value };
     (caption, value)
 }
 
@@ -2088,7 +2120,7 @@ fn sweep(used: f64) -> f32 {
 fn paint_ring(pixmap: &mut Pixmap, l: &BubbleLayout, i: &PaintInputs) {
     let mut draw = |r: f32, width: f32, used: Option<f64>| {
         let mut paint = Paint::default();
-        paint.set_color(rgb_to_skia(Color::from_hex("#354363")));
+        paint.set_color(rgb_to_skia(Color::from_hex("#2A3853")));
         let mut stroke = Stroke { width, ..Default::default() };
         let mut pb = PathBuilder::new();
         pb.push_circle(l.ring_cx, l.ring_cy, r);
@@ -2184,9 +2216,21 @@ fn restore_alpha_from_pixmap(pixmap: &Pixmap, dst: &mut [u32]) {
     }
 }
 
+fn widget_face() -> &'static str {
+    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        if std::env::var_os("WINDIR").is_some_and(|dir|
+            std::path::PathBuf::from(dir).join("Fonts/SegUIVar.ttf").is_file()) {
+            "Segoe UI Variable Text"
+        } else {
+            "Segoe UI"
+        }
+    })
+}
+
 fn measure_text_w(hdc: HDC, text: &str, font_height_px: i32, weight: i32) -> i32 {
     use windows::Win32::Foundation::SIZE;
-    let font_name = wide_str("Segoe UI");
+    let font_name = wide_str(widget_face());
     let mut w: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         let font = create_font(font_height_px, &font_name, weight);
@@ -2283,11 +2327,30 @@ impl Frame {
                 )
             })
             .collect();
-        rings[0].provider_rect.left = rings[0].provider_rect.left.max(format_button_rect(dpi).right + scale_to_dpi(2, dpi));
+        // Keep the heading centered over its ring, independent of the format button.
+        if width >= 90 {
+            let inset = format_button_rect(dpi).right + scale_to_dpi(2, dpi) - rings[0].shadow_margin;
+            for r in &mut rings {
+                r.provider_rect.left += inset;
+                r.provider_rect.right -= inset;
+            }
+        }
         let column = scale_to_dpi(width, dpi);
         let w = column * items.len() as i32 + 2 * rings[0].shadow_margin;
-        let h = rings.iter().map(|r| r.canvas_h).max().unwrap();
+
         if rings.len() == 2 {
+            // Keep both daily totals on the same baseline, even with different quotas.
+            let daily_top = rings.iter().map(|r| r.today_title_rect.top).max().unwrap();
+            for r in &mut rings {
+                let shift = daily_top - r.today_title_rect.top;
+                if shift > 0 && r.today_title_rect.top > 0 && !items[0].compact {
+                    for cell in [&mut r.today_title_rect, &mut r.today_value_rect,
+                        &mut r.cycle_value_rect, &mut r.toggle_rect] {
+                        if cell.bottom > cell.top { cell.top += shift; cell.bottom += shift; }
+                    }
+                    r.canvas_h += shift;
+                }
+            }
             // One shared disclosure button under the taller column.
             let toggle = rings
                 .iter()
@@ -2321,6 +2384,7 @@ impl Frame {
                 }
             }
         }
+        let h = rings.iter().map(|r| r.canvas_h).max().unwrap();
         Self {
             view,
             width,
@@ -2347,28 +2411,15 @@ impl Frame {
                 scale_to_dpi(1, self.dpi).max(1) as f32,
                 (l.toggle_rect.top - top).max(1) as f32,
                 0.5,
-                Color::from_hex("#383A57"),
+                Color::from_hex("#252F48"),
             );
         }
         for (l, item) in self.rings.iter().zip(items) {
             paint_ring(&mut canvas, l, item);
-            let title = l.today_title_rect;
-            let value = l.today_value_rect;
-            if !item.compact && title.right > title.left {
-                let pad = scale_to_dpi(3, self.dpi);
-                fill_rounded_rect(
-                    &mut canvas,
-                    (title.left - pad) as f32, (title.top - pad) as f32,
-                    (title.right - title.left + 2 * pad) as f32,
-                    (value.bottom - title.top + 2 * pad) as f32,
-                    scale_to_dpi(7, self.dpi) as f32,
-                    Color::from_hex("#24304A"),
-                );
-            }
         }
         Some(canvas)
     }
-    fn text(&self, dc: HDC, items: &[PaintInputs]) {
+    fn text(&self, dc: HDC, items: &[PaintInputs], hover: bool) {
         if self.view != 0 {
             views::text(dc, self.view, self.width, self.dpi, items);
         } else {
@@ -2381,13 +2432,15 @@ impl Frame {
             let saved = SaveDC(dc);
             SelectObject(dc, GetStockObject(DC_BRUSH));
             SelectObject(dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(dc, COLORREF(Color::from_hex("#414664").into_colorref()));
-            let radius = scale_to_dpi(6, self.dpi);
-            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+            if hover {
+                SetDCBrushColor(dc, COLORREF(Color::from_hex("#324565").into_colorref()));
+                let radius = scale_to_dpi(6, self.dpi);
+                let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+            }
             let font = create_font(scale_to_dpi(14, self.dpi), &wide_str("Segoe UI Symbol"), 600);
             SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(Color::from_hex("#8DEBE7").into_colorref()));
+            SetTextColor(dc, COLORREF(Color::from_hex(if hover { "#63E8DA" } else { "#98ABC7" }).into_colorref()));
             draw_text_in_rect(dc, &r, "↻", DT_CENTER);
             let _ = RestoreDC(dc, saved);
             let _ = DeleteObject(font);
@@ -2400,7 +2453,7 @@ fn render(hwnd: HWND) {
 }
 
 fn render_with_anchor(hwnd: HWND, keep_origin: bool) {
-    let (size_logical, dpi, view, items) = {
+    let (size_logical, dpi, view, items, hover) = {
         let windows = lock_bubbles();
         let Some(b) = windows.get(&(hwnd.0 as isize)) else {
             return;
@@ -2414,7 +2467,7 @@ fn render_with_anchor(hwnd: HWND, keep_origin: bool) {
                 i.weekly_pct = blend_balance(t.secondary, i.weekly_pct, dt);
             }
         }
-        (b.size_logical, b.dpi, b.view, items)
+        (b.size_logical, b.dpi, b.view, items, b.format_hover)
     };
     let frame = Frame::new(view, size_logical, dpi, &items);
     unsafe {
@@ -2460,7 +2513,7 @@ fn render_with_anchor(hwnd: HWND, keep_origin: bool) {
         } else {
             pixels.fill(0);
         }
-        frame.text(mem_dc, &items);
+        frame.text(mem_dc, &items, hover);
         let _ = GdiFlush();
         // GDI text writes RGB into the 32bpp BI_RGB DIB but does not preserve
         // the alpha byte (per the BITMAPINFOHEADER contract: byte 3 is
@@ -2554,10 +2607,10 @@ fn draw_title_line(
     }
 }
 
-/// Value line: bold full-contrast, base size with shrink-to-fit so long
+/// Value line: semibold full-contrast, base size with shrink-to-fit so long
 /// texts never clip at small bubble sizes.
 fn value_font_size(hdc: HDC, text: &str, mut px: i32, available: i32) -> i32 {
-    while px > 4 && measure_text_w(hdc, text, px, FW_BOLD.0 as i32) > available.saturating_sub(2) {
+    while px > 4 && measure_text_w(hdc, text, px, FW_SEMIBOLD.0 as i32) > available.saturating_sub(2) {
         px -= 1;
     }
     px
@@ -2576,7 +2629,7 @@ fn draw_value_line(
     }
     let avail = (rect.right - rect.left).max(0);
     let px = value_font_size(hdc, text, base_px, avail);
-    let font = create_font(px, font_name, FW_BOLD.0 as i32);
+    let font = create_font(px, font_name, FW_SEMIBOLD.0 as i32);
     unsafe {
         let previous = SelectObject(hdc, font);
         SetTextColor(hdc, color);
@@ -2592,14 +2645,14 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
         Color::from_hex("#1F1F1F")
     };
     let muted_color = if inputs.is_dark {
-        Color::from_hex("#B6C5E2")
+        Color::from_hex("#ABBBD6")
     } else {
         Color::from_hex("#5E5E5E")
     };
 
-    let font_name = wide_str("Segoe UI");
+    let font_name = wide_str(widget_face());
     unsafe {
-        let small_font = create_font(layout.small_font_px, &font_name, FW_SEMIBOLD.0 as i32);
+        let small_font = create_font(layout.small_font_px, &font_name, FW_NORMAL.0 as i32);
         SetBkMode(hdc, TRANSPARENT);
 
         let prev_font = SelectObject(hdc, small_font);
@@ -2621,15 +2674,12 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             }
             ProviderId::OpenCodeGo => "OPENCODE",
         };
-        let provider_color = if inputs.model == ProviderId::Claude {
-            Color::from_hex("#CFBFFF")
-        } else {
-            Color::from_hex("#B6F3F1")
-        };
+        let original_spacing = SetTextCharacterExtra(hdc, (layout.small_font_px / 10).min(1));
         draw_value_line(
             hdc, &font_name, layout.small_font_px + 1,
-            COLORREF(provider_color.into_colorref()), &layout.provider_rect, provider,
+            COLORREF(text_color.into_colorref()), &layout.provider_rect, provider,
         );
+        SetTextCharacterExtra(hdc, original_spacing);
         let color = inputs.session_pct.map(visual::saldo).unwrap_or(muted_color);
         let pct = inputs.session_pct.map(visual::pct).unwrap_or_else(|| "—".into());
         let secondary = secondary_balance(inputs);
@@ -2667,13 +2717,15 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 small_font,
                 muted_color,
                 &layout.reset_title_rect,
-                if inputs.session_pct.is_some() { "Renova em" } else { "Estado da cota" },
+                &if inputs.session_pct.is_none() { "Estado da cota".into() }
+                else if secondary.is_some() { format!("{} · Renova em", inputs.quota_label) }
+                else { "Renova em".into() },
             );
             draw_value_line(
                 hdc,
                 &font_name,
                 layout.main_font_px + 3,
-                COLORREF(0x00FFFFFF),
+                COLORREF(Color::from_hex("#DDE6F5").into_colorref()),
                 &layout.countdown_rect,
                 &visual::brief(&inputs.session_text),
             );
@@ -2696,7 +2748,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 hdc,
                 &font_name,
                 layout.main_font_px + 3,
-                COLORREF(Color::from_hex("#8DEBE7").into_colorref()),
+                COLORREF(text_color.into_colorref()),
                 &layout.today_value_rect,
                 today,
             );
@@ -2726,7 +2778,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                     hdc,
                     &font_name,
                     layout.main_font_px + 3,
-                    COLORREF(0x00FFFFFF),
+                    COLORREF(Color::from_hex("#DDE6F5").into_colorref()),
                     &layout.secondary_value_rect,
                     &renewal,
                 );
@@ -2756,19 +2808,8 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
         }
         // One visible affordance in both modes; ring clicks use the same action.
         if layout.toggle_rect.right > layout.toggle_rect.left {
-        let label = if inputs.compact {
-            "Expandir"
-        } else {
-            "Recolher"
-        };
-        let mut button_px = layout.toggle_font_px;
-        while button_px > 4
-            && measure_text_w(hdc, label, button_px, FW_NORMAL.0 as i32)
-                > layout.toggle_rect.right - layout.toggle_rect.left - 4
-        {
-            button_px -= 1;
-        }
-        let toggle_font = create_font(button_px, &font_name, FW_NORMAL.0 as i32);
+        let label = if inputs.compact { "\u{E70D}" } else { "\u{E70E}" };
+        let toggle_font = create_font(layout.toggle_font_px.max(9), &wide_str("Segoe MDL2 Assets"), 400);
         let before_toggle = SelectObject(hdc, toggle_font);
         SetTextColor(hdc, COLORREF(Color::from_hex("#A8A8B8").into_colorref()));
         draw_text_in_rect(hdc, &layout.toggle_rect, label, DT_CENTER);
@@ -2822,12 +2863,12 @@ fn create_font(height_px: i32, name_w: &[u16], weight: i32) -> HFONT {
             0,
             0,
             0,
-            weight,
+            if height_px <= 7 && weight == 600 { 700 } else { weight },
             0,
             0,
             0,
             DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
+            OUT_TT_ONLY_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32,
             CLEARTYPE_QUALITY.0 as u32,
             (FF_SWISS.0 | DEFAULT_PITCH.0) as u32,
@@ -3029,6 +3070,15 @@ mod metric_layout_tests {
                             assert!(f.w>=single.w && f.h>=single.h);
                         }
                         if view==0 {
+                            let button = format_button_rect(dpi);
+                            for r in &f.rings {
+                                let title = r.provider_rect;
+                                assert!(((title.left + title.right) as f32 * 0.5 - r.ring_cx).abs() <= 0.5);
+                                assert!(title.left >= button.right || title.top >= button.bottom);
+                            }
+                            if !compact {
+                                assert_eq!(f.rings[0].today_value_rect.top, f.rings[1].today_value_rect.top);
+                            }
                             assert!(f.rings[0].ring_cx < (f.w/2) as f32);
                             assert!(f.rings[1].ring_cx > (f.w/2) as f32);
                             assert!(f.rings[0].toggle_rect.bottom<=f.h-f.rings[0].shadow_margin);
@@ -3086,16 +3136,16 @@ mod metric_layout_tests {
                         );
                         let pairs = [
                             (mask & 1 != 0, &l.reset_title_rect, &l.countdown_rect),
-                            (
-                                mask & 4 != 0 && model != ProviderId::OpenCodeGo,
-                                &l.today_title_rect,
-                                &l.today_value_rect,
-                            ),
                             (mask & 2 != 0, &l.secondary_title_rect, &l.secondary_value_rect),
                             (
                                 mask & 16 != 0 && model == ProviderId::ChatGpt,
                                 &l.credits_title_rect,
                                 &l.credits_value_rect,
+                            ),
+                            (
+                                mask & 4 != 0 && model != ProviderId::OpenCodeGo,
+                                &l.today_title_rect,
+                                &l.today_value_rect,
                             ),
                         ];
                         let mut previous = 0;
@@ -3138,13 +3188,13 @@ mod metric_layout_tests {
                     let layout = compute_bubble_layout(
                         width, dpi, HDC::default(), dual, ProviderId::ChatGpt, false,
                     );
-                    assert!(layout.today_value_rect.bottom < layout.credits_title_rect.top);
+                    assert!(layout.credits_value_rect.bottom < layout.today_title_rect.top);
                     assert!(
                         layout.toggle_rect.bottom <= layout.canvas_h - layout.shadow_margin,
                         "width={width} dpi={dpi}"
                     );
                     if dual {
-                        assert!(layout.today_value_rect.bottom < layout.secondary_title_rect.top);
+                        assert!(layout.secondary_value_rect.bottom < layout.today_title_rect.top);
                     }
                 }
             }
@@ -3164,40 +3214,40 @@ mod metric_layout_tests {
             assert_eq!(codex.countdown_rect.top, claude.countdown_rect.top);
             assert_eq!(codex.today_title_rect.top, claude.today_title_rect.top);
             assert_eq!(codex.today_value_rect.top, claude.today_value_rect.top);
-            assert!(claude.today_value_rect.bottom < claude.secondary_title_rect.top);
-            assert!(codex.today_value_rect.bottom < codex.credits_title_rect.top);
+            assert!(claude.secondary_value_rect.bottom < claude.today_title_rect.top);
+            assert!(codex.credits_value_rect.bottom < codex.today_title_rect.top);
         }
     }
 
     #[test]
-    fn daily_metric_retains_units_and_separates_missing_and_api_readings() {
+    fn daily_metric_uses_one_unit_and_separates_missing_and_api_readings() {
         assert_eq!(
             daily_metric(DAILY_TITLE, "356.507 tokens\n7d · estimativa"),
-            ("Tokens hoje", "356.507 tokens")
+            ("Tokens hoje", "356.507")
         );
         assert_eq!(daily_metric("Consumo da API:", "18 min"), ("Consumo da API", "18 min"));
-        assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0 tokens");
+        assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0");
         for missing in ["", "-", "—", "\n7d · estimativa"] {
             assert_eq!(daily_metric(DAILY_TITLE, missing).1, "Indisponível");
         }
     }
 
     #[test]
-    fn billion_token_values_fit_at_native_bold_width() {
+    fn billion_token_values_fit_at_native_semibold_width() {
         unsafe {
             let dc = CreateCompatibleDC(None);
-            let font_name = wide_str("Segoe UI");
+            let font_name = wide_str(widget_face());
             for dpi in [96, 120, 144, 192] {
                 for width in [50, 80, 120, 180, 240] {
                     let layout = layout_with_sections(width, dpi, dc, true, ProviderId::Claude, false, 31 | CYCLE_ROW);
                     for (rect, text, base) in [
-                        (layout.today_value_rect, "1.943.201.348 tokens", layout.main_font_px + 3),
+                        (layout.today_value_rect, "1.943.201.348", layout.main_font_px + 3),
                         (layout.today_value_rect, "≈ 1.234.567.890 equiv.", layout.main_font_px + 3),
                         (layout.cycle_value_rect, "7d · 1.234.567.890 equiv.", layout.main_font_px + 1),
                     ] {
                         let avail = rect.right - rect.left;
                         let px = value_font_size(dc, text, base, avail);
-                        let font = create_font(px, &font_name, FW_BOLD.0 as i32);
+                        let font = create_font(px, &font_name, FW_SEMIBOLD.0 as i32);
                         let previous = SelectObject(dc, font);
                         let mut size = windows::Win32::Foundation::SIZE::default();
                         let chars: Vec<u16> = text.encode_utf16().collect();
@@ -3228,14 +3278,9 @@ mod metric_layout_tests {
                         let l = layout(two, false);
                         assert!(l.canvas_h > layout(single, false).canvas_h);
                         assert!(l.today_value_rect.bottom < l.cycle_value_rect.top);
-                        let next = if dual {
-                            l.secondary_title_rect
-                        } else if model == ProviderId::ChatGpt {
-                            l.credits_title_rect
-                        } else {
-                            l.toggle_rect
-                        };
-                        assert!(l.cycle_value_rect.bottom < next.top);
+                        assert!(l.cycle_value_rect.bottom < l.toggle_rect.top);
+                        assert!(l.secondary_value_rect.bottom < l.today_title_rect.top);
+                        assert!(l.credits_value_rect.bottom < l.today_title_rect.top);
                         assert!(l.toggle_rect.bottom <= l.canvas_h - l.shadow_margin,
                             "width={width} dpi={dpi} dual={dual} model={model:?}");
                         assert_eq!(layout(two, true).canvas_h, layout(single, true).canvas_h);
@@ -3344,7 +3389,7 @@ mod metric_layout_tests {
             );
             let mut pixmap = frame.background(&items).unwrap();
             copy_pixmap_to_dib(&pixmap, pixels);
-            frame.text(dc,&items);
+            frame.text(dc,&items,false);
             let _ = GdiFlush();
             restore_alpha_from_pixmap(&pixmap, pixels);
             for (pixel, rgba) in pixels.iter().zip(pixmap.data_mut().chunks_exact_mut(4)) {

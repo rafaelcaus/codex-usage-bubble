@@ -2,13 +2,10 @@
 use super::*;
 
 const WHITE: Color = Color::new(247, 247, 255);
-const MUTED: Color = Color::new(182, 197, 226);
-const TOKEN_VALUE: Color = Color::new(141, 235, 231);
-const METRIC_SURFACE: Color = Color::new(28, 41, 68);
+const MUTED: Color = Color::new(167, 183, 207);
 const QUOTA_SURFACE: Color = Color::new(35, 47, 78);
-const TEAL: Color = Color::new(69, 224, 200);
-const VIOLET: Color = Color::new(190, 164, 255);
 const LINE: Color = Color::new(54, 69, 104);
+const DIVIDER: Color = Color::new(36, 47, 75);
 const EDGE: i32 = 13;
 
 const COMPACT_BADGE: i32 = 91;
@@ -89,36 +86,39 @@ impl Layout {
     }
     fn step(&self) -> i32 {
         if self.strip {
-            24
+            22
         } else {
-            32
+            26
         }
     }
     fn quota_y(&self, p: &PaintInputs, slot: i32) -> i32 {
-        let center = if self.strip { 35 } else { 41 };
+        let center = if self.strip { 30 } else { 34 };
         center
             + self.step() * slot
-            + if self.paired_weekly && !self.weekly(p) {
-                self.step() / 2
+            + if self.paired_weekly
+                && !self.weekly(p)
+                && p.quota_label.trim_end_matches('*') == "7d"
+            {
+                self.step()
             } else {
                 0
             }
     }
     fn metric_top(&self, p: &PaintInputs) -> i32 {
-        (if self.strip { 54 } else { 65 })
+        (if self.strip { 46 } else { 51 })
             + self.step() * i32::from(self.paired_weekly || self.weekly(p))
     }
     fn footer_top(&self, p: &PaintInputs) -> i32 {
-        self.metric_top(p) + 26 * i32::from(self.usage(p)) + 18 * i32::from(self.cycle(p))
+        self.metric_top(p) + 20 * i32::from(self.usage(p)) + 16 * i32::from(self.cycle(p))
     }
     fn height(&self, p: &PaintInputs) -> i32 {
         if p.compact {
-            return 46;
+            return 39;
         }
         if self.strip {
-            return self.metric_top(p) + 25 * i32::from(self.usage(p)) + 5;
+            return self.metric_top(p) + 19 * i32::from(self.usage(p)) + 5;
         }
-        self.footer_top(p) + 18 * i32::from(self.credits(p)) + 7
+        self.footer_top(p) + 16 * i32::from(self.credits(p)) + 5
     }
     fn end(&self) -> i32 {
         self.column - EDGE
@@ -158,7 +158,7 @@ pub(super) fn background(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) 
             width as f32,
             height as f32,
             0.5,
-            LINE,
+            DIVIDER,
         );
     }
     for (index, p) in items.iter().enumerate() {
@@ -167,29 +167,12 @@ pub(super) fn background(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) 
         let plate = |pix: &mut Pixmap, (x, y, w, h), radius, color| {
             fill_rounded_rect(pix, x, y, w, h, l.px(radius) as f32, color);
         };
-        let accent = provider_accent(p.model);
-        if index != 0 {
-            plate(&mut pix, rect(EDGE, 15, 6, 6), 3, accent);
-        }
         if p.compact {
             plate(
                 &mut pix,
-                rect(l.end() - COMPACT_BADGE, 8, COMPACT_BADGE, 23),
+                rect(l.end() - COMPACT_BADGE, 5, COMPACT_BADGE, 21),
                 7,
                 QUOTA_SURFACE,
-            );
-        }
-        if l.usage(p) {
-            plate(
-                &mut pix,
-                rect(
-                    EDGE,
-                    l.metric_top(p),
-                    l.column - EDGE * 2,
-                    if l.strip { 23 } else { 24 },
-                ),
-                7,
-                METRIC_SURFACE,
             );
         }
         for slot in 0..=i32::from(l.weekly(p)) {
@@ -199,13 +182,13 @@ pub(super) fn background(view: u8, width: i32, dpi: u32, items: &[PaintInputs]) 
                 p.weekly_pct
             };
             let y = if p.compact {
-                35
+                30
             } else {
-                l.quota_y(p, slot) + if l.strip { 9 } else { 12 }
+                l.quota_y(p, slot) + if l.strip { 9 } else { 10 }
             };
             bar(
                 &mut pix,
-                rect(EDGE, y, l.column - EDGE * 2, if l.strip { 3 } else { 4 }),
+                rect(EDGE, y, l.column - EDGE * 2, if l.strip { 2 } else { 3 }),
                 used,
                 used.map(visual::saldo).unwrap_or(MUTED),
             );
@@ -268,14 +251,6 @@ fn bar(pix: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), used: Option<f64>, 
     }
 }
 
-fn provider_accent(model: ProviderId) -> Color {
-    if model == ProviderId::Claude {
-        VIOLET
-    } else {
-        TEAL
-    }
-}
-
 fn provider(model: ProviderId) -> &'static str {
     match model {
         ProviderId::ChatGpt if crate::external_usage::is_external(model) => "CODEX · API",
@@ -299,7 +274,7 @@ fn period(raw: &str, compact: bool) -> String {
 
 pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs]) {
     let l = Layout::new(view, width, dpi, items);
-    let face = wide_str("Segoe UI");
+    let face = wide_str(widget_face());
     unsafe {
         SetBkMode(dc, TRANSPARENT);
     }
@@ -321,34 +296,47 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
                 top: y + l.px(center - font),
                 bottom: y + l.px(center + font),
             };
-            let weight = if font >= 14 { FW_BOLD } else { FW_SEMIBOLD };
+            let title = s == provider(p.model);
+            let weight = if title || font >= 13 || s.ends_with("Esgotado") {
+                FW_SEMIBOLD
+            } else {
+                FW_NORMAL
+            };
+            let tracking = if title { l.px(1) } else { 0 };
+            let available = rect.right - rect.left - 1 - tracking * s.chars().count() as i32;
             let mut px = l.px(font);
             // A truncated token count could hide entire groups of digits.
             let min_px = l.px(10);
-            while px > min_px
-                && measure_text_w(dc, s, px, weight.0 as i32) > rect.right - rect.left - 1
-            {
+            while px > min_px && measure_text_w(dc, s, px, weight.0 as i32) > available {
                 px -= 1;
             }
             unsafe {
                 let f = create_font(px, &face, weight.0 as i32);
                 let old = SelectObject(dc, f);
                 SetTextColor(dc, COLORREF(color.into_colorref()));
+                let spacing = if title {
+                    SetTextCharacterExtra(dc, tracking)
+                } else {
+                    0
+                };
                 draw_tail_text_in_rect(dc, &rect, s, align | DT_NOPREFIX);
+                if title {
+                    SetTextCharacterExtra(dc, spacing);
+                }
                 SelectObject(dc, old);
                 let _ = DeleteObject(f);
             }
         };
         let end = l.end();
-        let name_start = if index == 0 { 34 } else { 25 };
+        let name_start = 27;
         let mid = l.column / 2;
         let renew = l.mask & 1 != 0;
         let header = if p.compact {
-            19
-        } else if l.strip {
             15
+        } else if l.strip {
+            13
         } else {
-            17
+            14
         };
         if p.compact {
             let left = end - COMPACT_BADGE;
@@ -356,7 +344,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
                 name_start,
                 left - 4,
                 header,
-                14,
+                12,
                 WHITE,
                 DT_LEFT,
                 provider(p.model),
@@ -386,7 +374,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
             name_start,
             value_x - 32,
             header,
-            13,
+            12,
             WHITE,
             DT_LEFT,
             provider(p.model),
@@ -434,7 +422,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
                 value_x - 51,
                 center,
                 12,
-                if exhausted { color } else { WHITE },
+                if exhausted { color } else { MUTED },
                 DT_LEFT,
                 &period(window, false),
             );
@@ -459,7 +447,7 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
                     end,
                     center,
                     11,
-                    MUTED,
+                    WHITE,
                     DT_RIGHT,
                     if t.is_empty() { "—" } else { &t },
                 );
@@ -468,13 +456,13 @@ pub(super) fn text(dc: HDC, view: u8, width: i32, dpi: u32, items: &[PaintInputs
 
         if l.usage(p) {
             let (title, value) = daily_metric(&p.today_title, &p.today_text);
-            let center = l.metric_top(p) + 12;
-            let split = EDGE + 8 + 78;
-            label(EDGE + 8, split, center, 11, MUTED, DT_LEFT, title);
-            label(split + 4, end - 8, center, 14, TOKEN_VALUE, DT_RIGHT, value);
+            let center = l.metric_top(p) + 9;
+            let split = EDGE + 85;
+            label(EDGE, split, center, 11, MUTED, DT_LEFT, title);
+            label(split + 4, end, center, 13, WHITE, DT_RIGHT, value);
             if !l.strip && l.cycle(p) {
                 if let Some(cycle) = p.today_text.lines().nth(1) {
-                    label(EDGE + 8, end, center + 22, 11, MUTED, DT_LEFT, cycle);
+                    label(EDGE, end, center + 18, 11, MUTED, DT_LEFT, cycle);
                 }
             }
         }
@@ -523,6 +511,7 @@ mod tests {
                 assert!(l.quota_y(&data[0], 0) + 16 <= l.metric_top(&data[0]));
                 if view == 2 {
                     assert_eq!(l.metric_top(&data[0]), l.metric_top(&data[1]));
+                    assert_eq!(l.quota_y(&data[0], 0), l.quota_y(&data[1], 1));
                 }
                 l.mask = 5;
                 assert!(!l.weekly(&data[1]));
