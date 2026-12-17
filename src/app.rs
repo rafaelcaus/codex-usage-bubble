@@ -86,6 +86,7 @@ const IDM_SIZE_LARGER: u16 = 35;
 const IDM_RESET_SIZE: u16 = 36;
 // Fork (Rafael): focus-follow toggle — bubbles only over the ChatGPT app.
 const IDM_ONLY_CHATGPT: u16 = 37;
+const IDM_ALWAYS: u16 = 38;
 // 50 is reserved by tray::IDM_TOGGLE_WIDGET — keep the auto-update range
 // clear of it (and any future tray ids in the 5x band).
 const IDM_UPDATE_AUTO_OFF: u16 = 60;
@@ -563,9 +564,11 @@ fn toggle_compact_mode() {
     });
     if let Some((compact, windows)) = snapshot {
         panel::hide();
+        crate::preferences::sync_display(Some(compact), None, None);
         for hwnd in windows {
             bubble::set_compact(hwnd.to_hwnd(), compact);
         }
+        crate::preferences::avoid_widget();
     }
 }
 
@@ -575,6 +578,7 @@ fn on_bubble_right_click(hwnd: HWND, _model: ProviderId, _pt: POINT) {
 
 fn on_bubble_moved(model: ProviderId, pos: (i32, i32)) {
     update_settings(|s| s.settings.bubble_positions.set(model, pos));
+    crate::preferences::avoid_widget();
 }
 
 fn on_bubble_resized(_model: ProviderId, size_logical: i32) {
@@ -605,7 +609,7 @@ fn on_menu_command(id: u32, _owner_hwnd: HWND) {
         IDM_MODEL_CHATGPT => toggle_model(ProviderId::ChatGpt),
         IDM_MODEL_OPENCODE_GO => {}
         IDM_START_WITH_WINDOWS => toggle_startup(),
-        IDM_ONLY_CHATGPT => toggle_only_over_chatgpt(),
+        IDM_ALWAYS | IDM_ONLY_CHATGPT => select_visibility(id == IDM_ONLY_CHATGPT),
         IDM_RESET_POSITION => reset_positions(),
         IDM_VERSION_ACTION | IDM_QUICK_UPDATE => check_updates_now(),
         IDM_HELP => show_help(_owner_hwnd),
@@ -627,7 +631,10 @@ fn on_menu_command(id: u32, _owner_hwnd: HWND) {
         IDM_UPDATE_AUTO_WEEKLY => {
             set_update_check_interval(Some(settings::UPDATE_CHECK_WEEKLY_SECS))
         }
-        tray::IDM_TOGGLE_WIDGET => toggle_widget_visibility(),
+        tray::IDM_TOGGLE_WIDGET => {
+            let visible = lock_state().as_ref().is_some_and(|s| s.settings.widget_visible);
+            if visible { toggle_widget_visibility(); }
+        }
         IDM_RESTART => restart_app(),
         _ => {}
     }
@@ -1611,7 +1618,16 @@ fn announce_update_applied(_msg_hwnd: HWND, version: &str) {
 
 // ---------- Context menu ----------
 
+pub(crate) fn widget_bounds() -> Option<RECT> {
+    let hwnd = lock_state().as_ref()?.bubbles.values().next()?.to_hwnd();
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()?; }
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
 struct ContextMenuSnapshot {
+    focus_only: bool,
+    updating: bool,
     widget_visible: bool,
     compact: bool,
 }
@@ -1645,14 +1661,23 @@ fn build_context_menu(snap: &ContextMenuSnapshot) -> Option<PopupMenu> {
     append_item(menu, IDM_REFRESH, "Atualizar dados", normal);
     separator(menu);
     append_item(menu, IDM_COMPACT, "Modo compacto", checked(snap.compact));
-    let visibility = if snap.widget_visible { "Ocultar widget" } else { "Mostrar widget" };
-    append_item(menu, tray::IDM_TOGGLE_WIDGET, visibility, normal);
+    separator(menu);
+    append_item(menu, IDM_ALWAYS, "Mostrar sempre", checked(snap.widget_visible && !snap.focus_only));
+    append_item(menu, IDM_ONLY_CHATGPT, "Só no Claude ou Codex", checked(snap.widget_visible && snap.focus_only));
+    append_item(menu, tray::IDM_TOGGLE_WIDGET, "Ocultar widget", checked(!snap.widget_visible));
+    separator(menu);
     append_item(menu, IDM_PREFERENCES, "Configurações…", normal);
+    if snap.updating {
+        append_item(menu, IDM_QUICK_UPDATE, "Atualizando aplicativo…", MF_GRAYED);
+    } else {
+        append_item(menu, IDM_QUICK_UPDATE, "Atualizar aplicativo", normal);
+    }
     separator(menu);
     append_item(menu, IDM_EXIT, "Sair", normal);
     Some(root)
 }
 fn show_preferences() {
+    panel::hide();
     let settings = lock_state().as_ref().map(|s| s.settings.clone());
     if let Some(settings) = settings {
         crate::preferences::show(
@@ -1712,6 +1737,8 @@ fn apply_preferences(desired: Settings, startup: bool) {
 fn show_context_menu(owner_hwnd: HWND) {
     let snap = match lock_state().as_ref() {
         Some(s) => ContextMenuSnapshot {
+            focus_only: s.settings.only_over_chatgpt,
+            updating: matches!(s.update_status, UpdateStatus::Checking | UpdateStatus::Applying),
             widget_visible: s.settings.widget_visible,
             compact: s.settings.compact_mode,
         },
@@ -1724,6 +1751,8 @@ fn show_context_menu(owner_hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(owner_hwnd);
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(owner_hwnd).max(96);
+        crate::menu_theme::style(menu.0, dpi);
         let _ = TrackPopupMenu(menu.0, TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner_hwnd, None);
     }
 }
@@ -1827,6 +1856,20 @@ fn toggle_only_over_chatgpt() {
     bubble::set_only_over_chatgpt(enabled);
 }
 
+fn select_visibility(focus_only: bool) {
+    let mut windows = Vec::new();
+    update_settings(|s| {
+        s.settings.only_over_chatgpt = focus_only;
+        s.settings.widget_visible = true;
+        windows.extend(s.bubbles.values().map(|h| h.to_hwnd()));
+    });
+    crate::preferences::sync_display(None, Some(true), Some(focus_only));
+    bubble::set_only_over_chatgpt(focus_only);
+    for hwnd in windows {
+        bubble::set_user_visible(hwnd, true);
+    }
+}
+
 fn toggle_widget_visibility() {
     let (visible, snap) = {
         let mut s = lock_state();
@@ -1841,6 +1884,7 @@ fn toggle_widget_visibility() {
         .as_ref()
         .map(|s| s.bubbles.values().map(|h| h.to_hwnd()).collect())
         .unwrap_or_default();
+    crate::preferences::sync_display(None, Some(visible), None);
     for h in hwnds {
         bubble::set_user_visible(h, visible);
     }
@@ -2240,17 +2284,23 @@ mod context_menu_tests {
     fn menu_is_flat_and_visibility_action_follows_widget_state() {
         for widget_visible in [true, false] {
             for compact in [true, false] {
-                let snap = ContextMenuSnapshot { widget_visible, compact };
+                let snap = ContextMenuSnapshot {
+                    widget_visible, compact, focus_only: compact, updating: !compact
+                };
                 let menu = build_context_menu(&snap).unwrap();
                 let mut items = Vec::new();
                 inventory(menu.0, "", &mut items);
                 assert_eq!(items.iter().map(|e| e.id).collect::<Vec<_>>(), [
-                    IDM_DETAILS, IDM_REFRESH, IDM_COMPACT, tray::IDM_TOGGLE_WIDGET,
-                    IDM_PREFERENCES, IDM_EXIT
+                    IDM_DETAILS, IDM_REFRESH, IDM_COMPACT, IDM_ALWAYS, IDM_ONLY_CHATGPT,
+                    tray::IDM_TOGGLE_WIDGET, IDM_PREFERENCES, IDM_QUICK_UPDATE, IDM_EXIT
                 ]);
                 assert!(items.iter().all(|e| !e.path.contains(" > ")));
                 assert_eq!(items[2].flags & MF_CHECKED.0 != 0, compact);
-                assert_eq!(items[3].path, if widget_visible { "Ocultar widget" } else { "Mostrar widget" });
+                let selected: Vec<_> = items[3..6].iter()
+                    .filter(|e| e.flags & MF_CHECKED.0 != 0).map(|e| e.id).collect();
+                assert_eq!(selected, [if !widget_visible { tray::IDM_TOGGLE_WIDGET }
+                    else if snap.focus_only { IDM_ONLY_CHATGPT } else { IDM_ALWAYS }]);
+                assert_eq!(items[7].flags & MF_GRAYED.0 != 0, snap.updating);
                 unsafe {
                     for i in 0..GetMenuItemCount(menu.0) {
                         assert!(GetSubMenu(menu.0, i).0.is_null());

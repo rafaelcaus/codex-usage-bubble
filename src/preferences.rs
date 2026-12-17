@@ -51,6 +51,7 @@ const UNITS: u16 = 9;
 const HEADER: u16 = 10;
 const ACCOUNTS: [(ProviderId, &str); 2] = [(ProviderId::ChatGpt, "Codex"), (ProviderId::Claude, "Claude")];
 const WIDTH: i32 = 496;
+mod placement;
 mod toggles;
 mod selects;
 const HEIGHT: i32 = 468;
@@ -111,6 +112,7 @@ struct Control {
     font_index: usize,
 }
 struct Dialog {
+    moving: bool,
     hwnd: HWND,
     controls: Vec<Control>,
     fonts: [HFONT; 3],
@@ -268,6 +270,7 @@ pub fn preview_format(view: u8) -> bool {
         unsafe { let _ = InvalidateRect(get(target.0, button), None, true); }
     }
     (target.1)(crate::app::PREVIEW_FORMAT + u32::from(view), target.0);
+    avoid_widget();
     true
 }
 
@@ -276,6 +279,7 @@ pub fn show(settings: Settings, startup: bool, apply: fn(Settings, bool), action
     if let Some(hwnd) = existing {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+            avoid_widget();
             let _ = SetForegroundWindow(hwnd);
         }
         return;
@@ -313,12 +317,31 @@ fn create(
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let widget = crate::app::widget_bounds();
+        let monitor = match widget {
+            Some(bounds) => MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        };
         let _ = GetMonitorInfoW(monitor, &mut work);
         let w = scale(WIDTH, dpi);
         let h = scale(HEIGHT, dpi).min((work.rcWork.bottom - work.rcWork.top - 24).max(360));
         let x = work.rcWork.left + ((work.rcWork.right - work.rcWork.left - w) / 2).max(0);
         let y = work.rcWork.top + ((work.rcWork.bottom - work.rcWork.top - h) / 2).max(0);
+        let (x, y) = if let Some(b) = widget {
+            let gap = scale(12, dpi);
+            let left = if b.right + gap + w <= work.rcWork.right {
+                b.right + gap
+            } else if b.left - gap - w >= work.rcWork.left {
+                b.left - gap - w
+            } else {
+                b.left
+            };
+            let rect = RECT { left, top: b.top, right: left + w, bottom: b.top + h };
+            let pos = placement::fit(work.rcWork, rect, widget, gap);
+            (pos.left, pos.top)
+        } else {
+            (x, y)
+        };
         let class = wide(CLASS);
         let title = wide("Configurações · WIDGET CLAUDE CODEX");
         let module = GetModuleHandleW(PCWSTR::null()).ok()?;
@@ -337,6 +360,7 @@ fn create(
             None,
         )
         .ok()?;
+        let dpi = crate::os::dpi::for_window(hwnd);
         let round = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -359,6 +383,7 @@ fn create(
         let api = [settings.codex_api.clone(), settings.claude_api.clone()];
         let sources = [api[0].source, api[1].source];
         *lock() = Some(Dialog {
+            moving: false,
             hwnd,
             controls: Vec::new(),
             fonts: fonts(dpi),
@@ -375,7 +400,7 @@ fn create(
         for (index, config) in api.iter().enumerate() {
             load_api(hwnd, index, config);
         }
-        layout(hwnd);
+        resize_for_page(hwnd);
         Some(hwnd)
     }
 }
@@ -565,7 +590,7 @@ fn build(h: HWND) {
     check(h, "Mostrar Claude", 111, 252, 104, 196, 0, s.show_claude_code);
     check(h, "Widget visível", 112, 32, 134, 196, 0, s.widget_visible);
     check(h, "Modo compacto", 113, 252, 134, 196, 0, s.compact_mode);
-    check(h, "Só no Codex e Claude", 114, 32, 164, 196, 0, s.only_over_chatgpt);
+    check(h, "Só no Claude ou Codex", 114, 32, 164, 196, 0, s.only_over_chatgpt);
     check(h, "Iniciar com o Windows", 115, 252, 164, 196, 0, startup);
     label(h, "Formato", 20, 216, 100, 0, true);
     for (i, title) in ["Anéis", "Barras", "Faixa"].into_iter().enumerate() {
@@ -804,8 +829,38 @@ fn refresh_login(h: HWND) {
     }
 }
 
+// Don't overwrite a menu change with an older checkbox when the dialog is saved.
+pub(crate) fn sync_display(compact: Option<bool>, visible: Option<bool>, focus: Option<bool>) {
+    let target = lock().as_ref().map(|s| s.hwnd);
+    if let Some(h) = target {
+        for (id, value) in [(112, visible), (113, compact), (114, focus)] {
+            if let Some(on) = value {
+                unsafe {
+                    let c = get(h, id);
+                    SendMessageW(c, BM_SETCHECK, WPARAM(usize::from(on)), LPARAM(0));
+                    let _ = InvalidateRect(c, None, true);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn avoid_widget() {
+    let hwnd = lock().as_ref().filter(|s| !s.moving).map(|s| s.hwnd);
+    if let Some(h) = hwnd {
+        if !unsafe { IsIconic(h) }.as_bool() {
+            position_for_page(h);
+        }
+    }
+}
+
 fn resize_for_page(h: HWND) {
     refresh_login(h);
+    position_for_page(h);
+    layout(h);
+}
+
+fn position_for_page(h: HWND) {
     let (page, sources, dpi) = {
         let guard = lock();
         let Some(s) = guard.as_ref() else { return };
@@ -828,17 +883,20 @@ fn resize_for_page(h: HWND) {
             && GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut work).as_bool()
         {
             let area = work.rcWork;
-            let height = scale(logical_height, dpi).min(area.bottom - area.top - 12);
-            if height > 0 && height != rect.bottom - rect.top {
-                let top = rect.top.clamp(area.top, area.bottom - height);
+            let desired = RECT {
+                right: rect.left + scale(WIDTH, dpi),
+                bottom: rect.top + scale(logical_height, dpi).min((area.bottom - area.top - 12).max(1)),
+                ..rect
+            };
+            let next = placement::fit(area, desired, crate::app::widget_bounds(), scale(12, dpi));
+            if next != rect {
                 let _ = SetWindowPos(
-                    h, None, rect.left, top, rect.right - rect.left, height,
+                    h, None, next.left, next.top, next.right - next.left, next.bottom - next.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
         }
     }
-    layout(h);
 }
 
 fn layout(h: HWND) {
@@ -1186,7 +1244,21 @@ unsafe fn api_help(h: HWND) {
 unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         DM_GETDEFID => LRESULT(((DC_HASDEFID << 16) | (SAVE as u32)) as isize),
+        WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+            if let Some(s) = lock().as_mut() {
+                s.moving = message == WM_ENTERSIZEMOVE;
+            }
+            if message == WM_EXITSIZEMOVE {
+                avoid_widget();
+            }
+            DefWindowProcW(h, message, w, l)
+        }
+        WM_DISPLAYCHANGE => {
+            avoid_widget();
+            DefWindowProcW(h, message, w, l)
+        }
         WM_TIMER if w.0 == SYNC_TIMER => {
+            avoid_widget();
             refresh_login(h);
             refresh_sync(h);
             LRESULT(0)
@@ -1279,6 +1351,7 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
         }
         WM_DPICHANGED => {
             apply_dpi(h, (w.0 & 0xffff) as u32, &*(l.0 as *const RECT));
+            avoid_widget();
             LRESULT(0)
         }
         WM_ERASEBKGND | WM_PRINTCLIENT => {

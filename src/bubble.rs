@@ -805,6 +805,8 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_DRAWITEM | WM_MEASUREITEM => crate::menu_theme::handle(msg, wparam, lparam)
+            .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
         WM_NCHITTEST => hit_test(hwnd, lparam),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -1349,7 +1351,7 @@ pub fn set_only_over_chatgpt(enabled: bool) {
 }
 
 fn is_supported_desktop_executable(name: &str) -> bool {
-    ["ChatGPT.exe", "Codex.exe", "Claude.exe"]
+    ["Codex.exe", "Claude.exe"]
         .iter()
         .any(|exe| name.eq_ignore_ascii_case(exe))
 }
@@ -1713,10 +1715,10 @@ mod fullscreen_tests {
 
     #[test]
     fn focus_follow_recognizes_codex_and_claude_desktop() {
-        for executable in ["ChatGPT.exe", "CODEX.EXE", "claude.exe"] {
+        for executable in ["CODEX.EXE", "claude.exe"] {
             assert!(is_supported_desktop_executable(executable));
         }
-        for executable in ["chrome.exe", "explorer.exe", "MyClaude.exe"] {
+        for executable in ["ChatGPT.exe", "chrome.exe", "explorer.exe", "MyClaude.exe"] {
             assert!(!is_supported_desktop_executable(executable));
         }
     }

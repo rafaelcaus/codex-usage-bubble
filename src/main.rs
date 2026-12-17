@@ -10,6 +10,7 @@ mod claude_local_usage;
 mod codex_tokens;
 mod creds;
 mod login;
+mod menu_theme;
 mod cycle_usage;
 mod calibration;
 mod models;

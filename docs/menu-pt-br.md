@@ -2,10 +2,15 @@
 
 Clique com o botão direito no widget ou no ícone perto do relógio. Todas as ações ficam em uma lista única.
 
+![Menu do widget com Mostrar sempre selecionado](images/menu.png)
+
 - **Ver consumo** abre o detalhamento do serviço selecionado.
 - **Atualizar dados** consulta os saldos.
 - **Modo compacto** alterna a apresentação. A marca indica que o modo está ativo.
-- **Ocultar widget** mantém o aplicativo em execução. Use **Mostrar widget** no ícone perto do relógio para voltar.
+- **Mostrar sempre** mantém o widget visível ao trocar de aplicativo, respeitando a proteção de tela cheia.
+- **Só no Claude ou Codex** acompanha a janela ativa dos aplicativos de desktop.
+- **Ocultar widget** mantém o aplicativo em execução. Para voltar, escolha um dos dois modos de exibição pelo ícone perto do relógio.
+- **Atualizar aplicativo** procura e instala uma versão mais recente.
 - **Configurações** reúne as abas Geral, Informações e Contas. Em Geral ficam a sincronização, o formato, o tamanho e a busca de atualizações do aplicativo.
 - **Sair** encerra o aplicativo.
 
