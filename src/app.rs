@@ -1612,23 +1612,10 @@ fn announce_update_applied(_msg_hwnd: HWND, version: &str) {
 // ---------- Context menu ----------
 
 struct ContextMenuSnapshot {
-    visible_sections: u8,
-    strings: LocaleStrings,
-    current_interval: u32,
-    update_check_interval_secs: Option<u64>,
-    show_claude: bool,
-    show_chatgpt: bool,
-    show_opencode_go: bool,
     widget_visible: bool,
-    only_over_chatgpt: bool,
-    install_channel: InstallChannel,
-    update_status: UpdateStatus,
-    bubble_size_logical: i32,
-    reset_credits: crate::reset_credits::View,
     compact: bool,
 }
 
-/// Owns the entire native menu tree, including on construction failures.
 struct PopupMenu(HMENU);
 impl Drop for PopupMenu {
     fn drop(&mut self) {
@@ -1636,17 +1623,6 @@ impl Drop for PopupMenu {
             let _ = DestroyMenu(self.0);
         }
     }
-}
-fn add_submenu(parent: HMENU, label: &str) -> Option<HMENU> {
-    let child = unsafe { CreatePopupMenu().ok()? };
-    let label = os::to_utf16_nul(label);
-    if unsafe { AppendMenuW(parent, MF_POPUP, child.0 as usize, PCWSTR(label.as_ptr())) }.is_err() {
-        unsafe {
-            let _ = DestroyMenu(child);
-        }
-        return None;
-    }
-    Some(child)
 }
 fn separator(menu: HMENU) {
     unsafe {
@@ -1661,296 +1637,19 @@ fn checked(value: bool) -> MENU_ITEM_FLAGS {
     }
 }
 
-/// Builds menus without reading settings, starting requests or displaying UI.
-/// All state is supplied explicitly so every submenu and update state can be audited.
-fn build_advanced_menu(snap: &ContextMenuSnapshot, startup_enabled: bool) -> Option<PopupMenu> {
-    let menu = PopupMenu(unsafe { CreatePopupMenu().ok()? });
-    let root = menu.0;
-    let text = &snap.strings;
-    append_item(root, IDM_REFRESH, &text.refresh, MENU_ITEM_FLAGS(0));
-    append_item(
-        root,
-        IDM_DETAILS,
-        "Ver detalhes do consumo",
-        MENU_ITEM_FLAGS(0),
-    );
-    let updating = matches!(
-        snap.update_status,
-        UpdateStatus::Checking | UpdateStatus::Applying
-    );
-    append_item(
-        root,
-        IDM_QUICK_UPDATE,
-        if updating {
-            "Atualização em andamento..."
-        } else {
-            "Atualizar aplicativo"
-        },
-        if updating {
-            MF_GRAYED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        },
-    );
-    append_item(
-        root,
-        tray::IDM_TOGGLE_WIDGET,
-        &text.show_widget,
-        checked(snap.widget_visible),
-    );
-    separator(root);
-
-    let display = add_submenu(root, &text.appearance)?;
-    append_item(display, IDM_COMPACT, "Modo compacto", checked(snap.compact));
-    append_item(
-        display,
-        IDM_ONLY_CHATGPT,
-        &text.only_over_chatgpt,
-        checked(snap.only_over_chatgpt),
-    );
-    separator(display);
-    append_item(
-        display,
-        IDM_SIZE_SMALLER,
-        &text.size_smaller,
-        if snap.bubble_size_logical <= bubble::MIN_BUBBLE_SIZE {
-            MF_GRAYED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        },
-    );
-    append_item(
-        display,
-        IDM_SIZE_LARGER,
-        &text.size_larger,
-        if snap.bubble_size_logical >= bubble::MAX_BUBBLE_SIZE {
-            MF_GRAYED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        },
-    );
-    append_item(
-        display,
-        IDM_RESET_SIZE,
-        &text.reset_size,
-        if snap.bubble_size_logical == bubble::DEFAULT_BUBBLE_SIZE {
-            MF_GRAYED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        },
-    );
-    append_item(
-        display,
-        IDM_RESET_POSITION,
-        &text.reset_position,
-        MENU_ITEM_FLAGS(0),
-    );
-
-    let providers = add_submenu(root, &text.providers)?;
-    append_item(
-        providers,
-        IDM_MODEL_CHATGPT,
-        &text.chatgpt_label,
-        checked(snap.show_chatgpt),
-    );
-    append_item(
-        providers,
-        IDM_MODEL_CLAUDE,
-        &text.claude_label,
-        checked(snap.show_claude),
-    );
-    append_item(
-        providers,
-        IDM_MODEL_OPENCODE_GO,
-        &format!("{} (indisponível)", text.opencode_go_label),
-        MF_GRAYED | checked(snap.show_opencode_go),
-    );
-
-    let settings_menu = add_submenu(root, &text.settings)?;
-    let sections = add_submenu(settings_menu, "Informações no widget")?;
-    for (bit, label) in [
-        "Quando renova",
-        "Segundo limite (se disponível)",
-        "Hoje sem leitura de cache",
-        "Média da conta em 7 dias (Codex)",
-        "Resets disponíveis (Codex)",
-    ]
-    .iter()
-    .enumerate()
-    {
-        append_item(
-            sections,
-            70 + bit as u16,
-            label,
-            checked(snap.visible_sections & (1 << bit) != 0),
-        );
-    }
-    append_item(
-        settings_menu,
-        IDM_START_WITH_WINDOWS,
-        &text.start_with_windows,
-        checked(startup_enabled),
-    );
-    let frequency = add_submenu(settings_menu, &text.update_frequency)?;
-    for (id, interval, label) in [
-        (IDM_FREQ_1MIN, POLL_1_MIN, &text.one_minute),
-        (IDM_FREQ_5MIN, POLL_5_MIN, &text.five_minutes),
-        (IDM_FREQ_15MIN, POLL_15_MIN, &text.fifteen_minutes),
-        (IDM_FREQ_1HOUR, POLL_1_HOUR, &text.one_hour),
-    ] {
-        append_item(
-            frequency,
-            id,
-            label,
-            checked(interval == snap.current_interval),
-        );
-    }
-    separator(frequency);
-    append_item(frequency, 0, &text.local_refresh_note, MF_GRAYED);
-    append_item(frequency, 0, &text.history_refresh_note, MF_GRAYED);
-
-    let updates = add_submenu(root, &text.updates_menu)?;
-    let busy = matches!(
-        snap.update_status,
-        UpdateStatus::Checking | UpdateStatus::Applying
-    );
-    append_item(
-        updates,
-        IDM_VERSION_ACTION,
-        &version_action_label(snap),
-        if busy { MF_GRAYED } else { MENU_ITEM_FLAGS(0) },
-    );
-    let status = match snap.update_status {
-        UpdateStatus::Idle => None,
-        UpdateStatus::Checking => Some(&text.checking_for_updates),
-        UpdateStatus::UpToDate => Some(&text.up_to_date),
-        UpdateStatus::Applying => Some(&text.applying_update),
-        UpdateStatus::Failed => Some(&text.update_failed),
-    };
-    if let Some(status) = status {
-        append_item(updates, 0, status, MF_GRAYED);
-    }
-    separator(updates);
-    let automatic = add_submenu(updates, &text.auto_update_check)?;
-    for (id, value, label) in [
-        (IDM_UPDATE_AUTO_OFF, None, &text.auto_check_disabled),
-        (
-            IDM_UPDATE_AUTO_HOURLY,
-            Some(settings::UPDATE_CHECK_HOURLY_SECS),
-            &text.auto_check_hourly,
-        ),
-        (
-            IDM_UPDATE_AUTO_DAILY,
-            Some(settings::UPDATE_CHECK_DAILY_SECS),
-            &text.auto_check_daily,
-        ),
-        (
-            IDM_UPDATE_AUTO_WEEKLY,
-            Some(settings::UPDATE_CHECK_WEEKLY_SECS),
-            &text.auto_check_weekly,
-        ),
-    ] {
-        append_item(
-            automatic,
-            id,
-            label,
-            checked(value == snap.update_check_interval_secs),
-        );
-    }
-
-    let resets = add_submenu(root, "Resets do Codex")?;
-    for detail in &snap.reset_credits.details {
-        append_item(resets, 0, detail, MF_GRAYED);
-    }
-    separator(resets);
-    append_item(
-        resets,
-        0,
-        "Consulta a cada minuto · datas no horário deste PC",
-        MF_GRAYED,
-    );
-    append_item(root, IDM_HELP, &text.controls, MENU_ITEM_FLAGS(0));
-    separator(root);
-    append_item(root, IDM_RESTART, &text.restart, MENU_ITEM_FLAGS(0));
-    append_item(root, IDM_EXIT, &text.exit, MENU_ITEM_FLAGS(0));
-    Some(menu)
-}
-
-fn build_context_menu(snap: &ContextMenuSnapshot, startup: bool) -> Option<PopupMenu> {
+fn build_context_menu(snap: &ContextMenuSnapshot) -> Option<PopupMenu> {
     let root = PopupMenu(unsafe { CreatePopupMenu().ok()? });
-    append_item(
-        root.0,
-        IDM_PREFERENCES,
-        "Abrir configurações...",
-        MENU_ITEM_FLAGS(0),
-    );
-    append_item(
-        root.0,
-        IDM_REFRESH,
-        "Atualizar dados agora",
-        MENU_ITEM_FLAGS(0),
-    );
-    append_item(
-        root.0,
-        IDM_DETAILS,
-        "Ver detalhes do consumo",
-        MENU_ITEM_FLAGS(0),
-    );
-    separator(root.0);
-    if crate::pc_sync::enabled() {
-        append_item(root.0, IDM_SYNC, "Desligar sincronização...", checked(true));
-    } else if let Some(sync) = add_submenu(root.0, "Sincronizar PCs") {
-        append_item(sync, IDM_TAILSCALE, "Tailscale...", MENU_ITEM_FLAGS(0));
-        append_item(sync, IDM_SYNC, "Pasta privada...", MENU_ITEM_FLAGS(0));
-    }
-    append_item(root.0, IDM_COMPACT, "Modo compacto", checked(snap.compact));
-    append_item(
-        root.0,
-        tray::IDM_TOGGLE_WIDGET,
-        "Mostrar bolhas",
-        checked(snap.widget_visible),
-    );
-    separator(root.0);
-    let busy = matches!(
-        snap.update_status,
-        UpdateStatus::Checking | UpdateStatus::Applying
-    );
-    append_item(
-        root.0,
-        IDM_QUICK_UPDATE,
-        if busy {
-            "Atualização em andamento..."
-        } else {
-            "Atualizar aplicativo"
-        },
-        if busy { MF_GRAYED } else { MENU_ITEM_FLAGS(0) },
-    );
-    separator(root.0);
-    let advanced = build_advanced_menu(snap, startup)?;
-    fn remove_action(menu: HMENU, id: u32) {
-        unsafe {
-            for pos in (0..GetMenuItemCount(menu)).rev() {
-                if GetMenuItemID(menu,pos)==id { let _=DeleteMenu(menu,pos as u32,MF_BYPOSITION); }
-                else { let sub=GetSubMenu(menu,pos); if !sub.0.is_null() {remove_action(sub,id);} }
-            }
-        }
-    }
-    for id in [IDM_REFRESH,IDM_DETAILS,IDM_COMPACT,tray::IDM_TOGGLE_WIDGET,IDM_QUICK_UPDATE,IDM_EXIT] {remove_action(advanced.0,id.into());}
-    let label = os::to_utf16_nul("Mais opções");
-    if unsafe {
-        AppendMenuW(
-            root.0,
-            MF_POPUP,
-            advanced.0 .0 as usize,
-            PCWSTR(label.as_ptr()),
-        )
-    }
-    .is_err()
-    {
-        return None;
-    }
-    std::mem::forget(advanced);
-    append_item(root.0, IDM_EXIT, "Sair", MENU_ITEM_FLAGS(0));
+    let menu = root.0;
+    let normal = MENU_ITEM_FLAGS(0);
+    append_item(menu, IDM_DETAILS, "Ver consumo", normal);
+    append_item(menu, IDM_REFRESH, "Atualizar dados", normal);
+    separator(menu);
+    append_item(menu, IDM_COMPACT, "Modo compacto", checked(snap.compact));
+    let visibility = if snap.widget_visible { "Ocultar widget" } else { "Mostrar widget" };
+    append_item(menu, tray::IDM_TOGGLE_WIDGET, visibility, normal);
+    append_item(menu, IDM_PREFERENCES, "Configurações…", normal);
+    separator(menu);
+    append_item(menu, IDM_EXIT, "Sair", normal);
     Some(root)
 }
 fn show_preferences() {
@@ -2013,24 +1712,12 @@ fn apply_preferences(desired: Settings, startup: bool) {
 fn show_context_menu(owner_hwnd: HWND) {
     let snap = match lock_state().as_ref() {
         Some(s) => ContextMenuSnapshot {
-            visible_sections: s.settings.visible_sections,
-            strings: s.i18n.strings().clone(),
-            current_interval: s.settings.poll_interval_ms,
-            update_check_interval_secs: s.settings.update_check_interval_secs,
-            show_claude: s.settings.show_claude_code,
-            show_chatgpt: s.settings.show_codex,
-            show_opencode_go: s.settings.show_opencode_go,
             widget_visible: s.settings.widget_visible,
-            only_over_chatgpt: s.settings.only_over_chatgpt,
-            install_channel: s.install_channel,
-            update_status: s.update_status,
-            bubble_size_logical: s.settings.bubble_size_logical,
-            reset_credits: crate::reset_credits::latest(),
             compact: s.settings.compact_mode,
         },
         None => return,
     };
-    let Some(menu) = build_context_menu(&snap, is_startup_enabled()) else {
+    let Some(menu) = build_context_menu(&snap) else {
         return;
     };
     unsafe {
@@ -2089,17 +1776,6 @@ fn append_item(menu: HMENU, id: u16, label: &str, flags: MENU_ITEM_FLAGS) {
     let w = os::to_utf16_nul(label);
     unsafe {
         let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(w.as_ptr()));
-    }
-}
-
-fn version_action_label(snap: &ContextMenuSnapshot) -> String {
-    let base = &snap.strings.check_for_updates;
-    // Append the running binary's version so the user can see what
-    // they are on without opening an About dialog.
-    let with_version = format!("{base} (v{})", env!("CARGO_PKG_VERSION"));
-    match snap.install_channel {
-        InstallChannel::Winget => format!("{with_version} ({})", snap.strings.update_via_winget),
-        InstallChannel::Portable => with_version,
     }
 }
 
@@ -2561,231 +2237,39 @@ mod context_menu_tests {
         }
     }
     #[test]
-    fn section_menu_checkmarks_follow_saved_choices() {
-        for mask in 0..32 {
-            let mut s = snapshot(UpdateStatus::Idle);
-            s.visible_sections = mask;
-            let menu = build_context_menu(&s, false).unwrap();
-            let mut items = Vec::new();
-            inventory(menu.0, "", &mut items);
-            for bit in 0..5 {
-                let item = items.iter().find(|e| e.id == 70 + bit).unwrap();
-                assert_eq!(item.flags & MF_CHECKED.0 != 0, mask & (1 << bit) != 0);
-            }
-        }
-    }
-    #[test]
-    fn quick_update_is_in_the_root_menu_and_disabled_while_busy() {
-        for status in [
-            UpdateStatus::Idle,
-            UpdateStatus::Checking,
-            UpdateStatus::Applying,
-            UpdateStatus::UpToDate,
-            UpdateStatus::Failed,
-        ] {
-            let menu = build_context_menu(&snapshot(status), false).unwrap();
-            let mut items = Vec::new();
-            inventory(menu.0, "", &mut items);
-            let item = items.iter().find(|e| e.id == IDM_QUICK_UPDATE).unwrap();
-            assert!(!item.path.contains(" > "));
-            assert_eq!(
-                item.flags & MF_GRAYED.0 != 0,
-                matches!(status, UpdateStatus::Checking | UpdateStatus::Applying)
-            );
-            assert!(items.iter().any(|e| e.id == IDM_VERSION_ACTION));
-        }
-    }
-    fn snapshot(status: UpdateStatus) -> ContextMenuSnapshot {
-        ContextMenuSnapshot {
-            visible_sections: 31,
-            strings: i18n::I18n::load().strings().clone(),
-            current_interval: POLL_5_MIN,
-            update_check_interval_secs: Some(settings::UPDATE_CHECK_DAILY_SECS),
-            show_claude: false,
-            show_chatgpt: true,
-            show_opencode_go: false,
-            widget_visible: true,
-            only_over_chatgpt: true,
-            install_channel: InstallChannel::Portable,
-            update_status: status,
-            bubble_size_logical: bubble::DEFAULT_BUBBLE_SIZE,
-            reset_credits: crate::reset_credits::Snapshot::default().view(),
-            compact: false,
-        }
-    }
-    #[test]
-    fn every_menu_state_preserves_actions_without_an_extra_install_button() {
-        let mut report = String::new();
-        for status in [
-            UpdateStatus::Idle,
-            UpdateStatus::Checking,
-            UpdateStatus::UpToDate,
-            UpdateStatus::Applying,
-            UpdateStatus::Failed,
-        ] {
-            let snap = snapshot(status);
-            let menu = build_context_menu(&snap, true).unwrap();
-            let mut items = Vec::new();
-            inventory(menu.0, "", &mut items);
-            let ids: std::collections::HashSet<_> =
-                items.iter().filter(|e| e.id != 0).map(|e| e.id).collect();
-            assert_eq!(
-                ids.len(),
-                items.iter().filter(|e| e.id != 0).count(),
-                "duplicate actionable ID"
-            );
-            for id in [
-                IDM_REFRESH,
-                IDM_EXIT,
-                IDM_RESTART,
-                IDM_HELP,
-                IDM_COMPACT,
-                IDM_DETAILS,
-                IDM_FREQ_1MIN,
-                IDM_FREQ_5MIN,
-                IDM_FREQ_15MIN,
-                IDM_FREQ_1HOUR,
-                IDM_MODEL_CLAUDE,
-                IDM_MODEL_CHATGPT,
-                IDM_MODEL_OPENCODE_GO,
-                IDM_START_WITH_WINDOWS,
-                IDM_RESET_POSITION,
-                IDM_VERSION_ACTION,
-                IDM_ONLY_CHATGPT,
-                IDM_SIZE_SMALLER,
-                IDM_SIZE_LARGER,
-                IDM_RESET_SIZE,
-                IDM_UPDATE_AUTO_OFF,
-                IDM_UPDATE_AUTO_HOURLY,
-                IDM_UPDATE_AUTO_DAILY,
-                IDM_UPDATE_AUTO_WEEKLY,
-                tray::IDM_TOGGLE_WIDGET,
-            ] {
-                assert!(ids.contains(&id), "missing action {id}");
-            }
-            let search = items.iter().find(|e| e.id == IDM_VERSION_ACTION).unwrap();
-            assert!(search.path.ends_with(&format!(
-                "Buscar nova atualização (v{})",
-                env!("CARGO_PKG_VERSION")
-            )));
-            let busy = matches!(status, UpdateStatus::Checking | UpdateStatus::Applying);
-            assert_eq!(search.flags & MF_GRAYED.0 != 0, busy);
-            assert!(
-                !ids.contains(&38),
-                "the former extra installation action must not be required"
-            );
-            for id in [
-                IDM_MODEL_CHATGPT,
-                IDM_FREQ_5MIN,
-                IDM_UPDATE_AUTO_DAILY,
-                IDM_START_WITH_WINDOWS,
-                tray::IDM_TOGGLE_WIDGET,
-                IDM_ONLY_CHATGPT,
-            ] {
-                assert!(items.iter().find(|e| e.id == id).unwrap().flags & MF_CHECKED.0 != 0);
-            }
-            assert!(
-                items
-                    .iter()
-                    .find(|e| e.id == IDM_MODEL_OPENCODE_GO)
-                    .unwrap()
-                    .flags
-                    & MF_GRAYED.0
-                    != 0
-            );
-            for e in &items {
-                for old in [
-                    "Refresh",
-                    "Settings",
-                    "Providers",
-                    "Controls",
-                    "Check for updates",
-                    "Update frequency",
-                    "Start with Windows",
-                    "Restart",
-                    "Exit",
-                    "Update failed",
-                ] {
-                    assert!(!e.path.contains(old), "untranslated label: {}", e.path);
+    fn menu_is_flat_and_visibility_action_follows_widget_state() {
+        for widget_visible in [true, false] {
+            for compact in [true, false] {
+                let snap = ContextMenuSnapshot { widget_visible, compact };
+                let menu = build_context_menu(&snap).unwrap();
+                let mut items = Vec::new();
+                inventory(menu.0, "", &mut items);
+                assert_eq!(items.iter().map(|e| e.id).collect::<Vec<_>>(), [
+                    IDM_DETAILS, IDM_REFRESH, IDM_COMPACT, tray::IDM_TOGGLE_WIDGET,
+                    IDM_PREFERENCES, IDM_EXIT
+                ]);
+                assert!(items.iter().all(|e| !e.path.contains(" > ")));
+                assert_eq!(items[2].flags & MF_CHECKED.0 != 0, compact);
+                assert_eq!(items[3].path, if widget_visible { "Ocultar widget" } else { "Mostrar widget" });
+                unsafe {
+                    for i in 0..GetMenuItemCount(menu.0) {
+                        assert!(GetSubMenu(menu.0, i).0.is_null());
+                    }
                 }
             }
-            report.push_str(&format!("\n{status:?}\n"));
-            for e in &items {
-                report.push_str(&format!("{} [id={}, flags={}]\n", e.path, e.id, e.flags));
-            }
         }
-        if let Ok(path) = std::env::var("CODEX_WIDGET_MENU_AUDIT_PATH") {
-            std::fs::write(path, report).unwrap();
-        }
-    }
-    #[test]
-    fn reset_credit_details_are_read_only_and_preserve_the_reported_count() {
-        let mut snap = snapshot(UpdateStatus::Idle);
-        snap.reset_credits = crate::reset_credits::Snapshot::parse(&serde_json::json!({
-        "rateLimitResetCredits":{"availableCount":2,"credits":[
-            {"id":"fixture-a","status":"available","expiresAt":2000000000_i64},
-            {"id":"fixture-b","status":"available","expiresAt":null}
-        ]}}))
-        .view();
-        let menu = build_context_menu(&snap, false).unwrap();
-        let mut items = Vec::new();
-        inventory(menu.0, "", &mut items);
-        let resets: Vec<_> = items
-            .iter()
-            .filter(|e| e.path.contains("Resets do Codex >"))
-            .collect();
-        assert!(resets.len() >= 4);
-        assert!(resets
-            .iter()
-            .all(|e| e.id == 0 && e.flags & MF_GRAYED.0 != 0));
-        assert!(resets
-            .iter()
-            .any(|e| e.path.contains("Resets disponíveis na conta: 2")));
-        assert!(resets.iter().any(|e| e.path.contains("sem vencimento")));
-        assert!(resets.iter().any(|e| e.path.contains("hora local")));
     }
 
     #[test]
-    fn changed_preferences_and_size_limits_are_reflected_in_the_native_menu() {
-        let mut snap = snapshot(UpdateStatus::Idle);
-        snap.show_chatgpt = false;
-        snap.show_claude = true;
-        snap.only_over_chatgpt = false;
-        snap.widget_visible = false;
-        snap.current_interval = POLL_1_HOUR;
-        snap.update_check_interval_secs = None;
-        snap.compact = true;
-        for width in [bubble::MIN_BUBBLE_SIZE, bubble::MAX_BUBBLE_SIZE] {
-            snap.bubble_size_logical = width;
-            let menu = build_context_menu(&snap, false).unwrap();
-            let mut items = Vec::new();
-            inventory(menu.0, "", &mut items);
-            let flags = |id| items.iter().find(|e| e.id == id).unwrap().flags;
-            for id in [
-                IDM_MODEL_CHATGPT,
-                IDM_ONLY_CHATGPT,
-                IDM_START_WITH_WINDOWS,
-                tray::IDM_TOGGLE_WIDGET,
-            ] {
-                assert_eq!(flags(id) & MF_CHECKED.0, 0);
-            }
-            for id in [
-                IDM_MODEL_CLAUDE,
-                IDM_FREQ_1HOUR,
-                IDM_UPDATE_AUTO_OFF,
-                IDM_COMPACT,
-            ] {
-                assert_ne!(flags(id) & MF_CHECKED.0, 0);
-            }
-            assert_eq!(
-                flags(IDM_SIZE_SMALLER) & MF_GRAYED.0 != 0,
-                width == bubble::MIN_BUBBLE_SIZE
-            );
-            assert_eq!(
-                flags(IDM_SIZE_LARGER) & MF_GRAYED.0 != 0,
-                width == bubble::MAX_BUBBLE_SIZE
-            );
-        }
+    fn reset_credit_details_keep_count_and_expiry_outside_menu() {
+        let view = crate::reset_credits::Snapshot::parse(&serde_json::json!({
+            "rateLimitResetCredits":{"availableCount":2,"credits":[
+                {"id":"fixture-a","status":"available","expiresAt":2000000000_i64},
+                {"id":"fixture-b","status":"available","expiresAt":null}
+            ]}
+        })).view();
+        assert!(view.count_text.contains('2'));
+        assert!(view.details.iter().any(|line| line.contains("sem vencimento")));
     }
 }
 

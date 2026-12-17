@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "claude-code-usage-bubble"
-version = "0.6.40"
+version = "0.6.41"
 dependencies = [
  "chrono",
  "dirs",
