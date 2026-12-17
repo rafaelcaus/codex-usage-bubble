@@ -340,6 +340,7 @@ fn create_inner(config: BubbleConfig, visible: bool) -> HWND {
             user_hidden: false,
             hidden_by_focus: false,
             focus_miss_count: 0,
+            last_foreground: 0,
             pulse_phase: 0,
             pulse_timer_armed: false,
             transitions: Vec::new(),
@@ -778,6 +779,7 @@ struct BubbleState {
     /// Consecutive ticks on unrelated windows. Two misses prevent flicker
     /// during quick focus changes.
     focus_miss_count: u8,
+    last_foreground: isize,
     /// Frame counter for the ≥95% pulse animation. Increments on each
     /// TIMER_PULSE tick when at least one bar is in the alarm band.
     pulse_phase: u32,
@@ -1317,28 +1319,70 @@ fn check_fullscreen(bubble_hwnd: HWND) {
     let fg = unsafe { GetForegroundWindow() };
     let evaluation = evaluate_foreground_fullscreen(fg, bubble_hwnd);
 
-    let (was_hidden_by_fs, user_hidden) = {
-        let bubbles = lock_bubbles();
-        let Some(b) = bubbles.get(&(bubble_hwnd.0 as isize)) else {
+    let follow = ONLY_OVER_CHATGPT.load(Ordering::Relaxed);
+    let supported = follow && foreground_is_supported_or_own(bubble_hwnd, fg);
+    let (visible, raise, fs_changed, focus_changed, user_hidden) = {
+        let mut bubbles = lock_bubbles();
+        let Some(b) = bubbles.get_mut(&(bubble_hwnd.0 as isize)) else {
             return;
         };
-        (b.hidden_by_fullscreen, b.user_hidden)
+        let fs_changed = b.hidden_by_fullscreen != evaluation.is_fullscreen;
+        let (hidden, misses) = next_focus_state(
+            b.hidden_by_focus || b.hidden_by_fullscreen,
+            b.focus_miss_count,
+            !follow || supported,
+        );
+        let focus_changed = hidden != b.hidden_by_focus;
+        let raise = supported && b.last_foreground != fg.0 as isize;
+        b.last_foreground = fg.0 as isize;
+        b.hidden_by_focus = hidden;
+        b.focus_miss_count = misses;
+        b.hidden_by_fullscreen = evaluation.is_fullscreen;
+        (
+            !hidden && !evaluation.is_fullscreen && !b.user_hidden,
+            raise,
+            fs_changed,
+            focus_changed,
+            b.user_hidden,
+        )
     };
 
-    if evaluation.is_fullscreen && !was_hidden_by_fs {
+    // Apply both rules together so leaving fullscreen cannot reveal the
+    // bubble over an unrelated app. Never call ShowWindow under the lock.
+    let was_visible = unsafe { IsWindowVisible(bubble_hwnd).as_bool() };
+    if visible != was_visible {
         unsafe {
-            let _ = ShowWindow(bubble_hwnd, SW_HIDE);
+            let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            let _ = ShowWindow(bubble_hwnd, cmd);
         }
-        if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
-            b.hidden_by_fullscreen = true;
+        if visible {
+            render(bubble_hwnd);
         }
-        log_fullscreen_decision("hide", &evaluation, false);
-    } else if !evaluation.is_fullscreen && was_hidden_by_fs {
-        show_after_fullscreen(bubble_hwnd, user_hidden);
-        log_fullscreen_decision("show", &evaluation, user_hidden);
     }
+    if visible && (raise || !was_visible) {
+        unsafe {
+            let _ = SetWindowPos(
+                bubble_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    let action = if visible { "show" } else { "hide" };
+    if fs_changed {
+        log_fullscreen_decision(action, &evaluation, user_hidden);
+    }
+    if focus_changed {
+        log::info!("focus-follow: {action} (foreground: {})", describe_foreground(fg));
+    }
+}
 
-    check_focus_follow(bubble_hwnd, fg);
+fn next_focus_state(hidden: bool, misses: u8, allowed: bool) -> (bool, u8) {
+    if allowed {
+        return (false, 0);
+    }
+    // Ignore a single transient focus steal, but never unhide on a miss.
+    let misses = misses.saturating_add(1);
+    (hidden || misses >= 2, misses)
 }
 
 // ---------- Fork (Rafael): focus-follow ("Só no Codex e Claude") ----------
@@ -1350,113 +1394,27 @@ pub fn set_only_over_chatgpt(enabled: bool) {
     ONLY_OVER_CHATGPT.store(enabled, Ordering::Relaxed);
 }
 
-fn is_supported_desktop_executable(name: &str) -> bool {
-    ["Codex.exe", "Claude.exe"]
-        .iter()
-        .any(|exe| name.eq_ignore_ascii_case(exe))
+fn is_supported_desktop_executable(path: &str) -> bool {
+    let mut parts = path.rsplit(['\\', '/']);
+    let name = parts.next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("Codex.exe") || name.eq_ignore_ascii_case("Claude.exe") {
+        return true;
+    }
+    // Codex and standalone ChatGPT can share a binary name on Windows.
+    name.eq_ignore_ascii_case("ChatGPT.exe")
+        && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("app"))
+        && parts.next().is_some_and(|s| s.to_ascii_lowercase().starts_with("openai.codex_"))
+        && parts.next().is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps"))
 }
 
-/// Runs on the same 0.35s foreground timer as the fullscreen check: hides the
-/// bubble while the user works in any other app. Codex, Claude and our own
-/// windows keep the widget visible.
-fn check_focus_follow(bubble_hwnd: HWND, fg: HWND) {
-    if !ONLY_OVER_CHATGPT.load(Ordering::Relaxed) {
-        // Feature off: release any focus-hide so the bubble comes back.
-        let needs_show = {
-            let mut bubbles = lock_bubbles();
-            match bubbles.get_mut(&(bubble_hwnd.0 as isize)) {
-                Some(b) if b.hidden_by_focus => {
-                    b.hidden_by_focus = false;
-                    !b.hidden_by_fullscreen && !b.user_hidden
-                }
-                _ => false,
-            }
-        };
-        if needs_show {
-            unsafe {
-                let _ = ShowWindow(bubble_hwnd, SW_SHOWNOACTIVATE);
-            }
-            render(bubble_hwnd);
-        }
-        return;
-    }
-
-    let supported_fg = foreground_is_supported_or_own(bubble_hwnd, fg);
-    let (hidden_by_focus, hidden_by_fs, user_hidden, miss_count) = {
-        let bubbles = lock_bubbles();
-        match bubbles.get(&(bubble_hwnd.0 as isize)) {
-            Some(b) => (
-                b.hidden_by_focus,
-                b.hidden_by_fullscreen,
-                b.user_hidden,
-                b.focus_miss_count,
-            ),
-            None => return,
-        }
-    };
-
-    if supported_fg {
-        if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
-            b.focus_miss_count = 0;
-        }
-        if hidden_by_focus {
-            if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
-                b.hidden_by_focus = false;
-            }
-            if !hidden_by_fs && !user_hidden {
-                unsafe {
-                    let _ = ShowWindow(bubble_hwnd, SW_SHOWNOACTIVATE);
-                }
-                render(bubble_hwnd);
-            }
-            log::info!(
-                "focus-follow: show (supported foreground: {})",
-                describe_foreground(fg)
-            );
-        }
-        return;
-    }
-
-    // Hide only after 2 consecutive misses (~0.7s) so a
-    // transient focus steal doesn't flicker the bubble.
-    let misses = miss_count.saturating_add(1);
-    if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
-        b.focus_miss_count = misses;
-    }
-    if misses >= 2 && !hidden_by_focus && !user_hidden {
-        unsafe {
-            let _ = ShowWindow(bubble_hwnd, SW_HIDE);
-        }
-        if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
-            b.hidden_by_focus = true;
-        }
-        log::info!(
-            "focus-follow: hide (unrelated foreground: {})",
-            describe_foreground(fg)
-        );
-    }
-}
-
-/// True when the foreground window belongs to a supported desktop app or to
-/// our own UI (bubble/panel/context menu share our PID, so interacting with
-/// them never hides the bubble). Fails open: an unidentifiable foreground
-/// window keeps the bubble visible rather than hiding it.
 fn foreground_is_supported_or_own(bubble_hwnd: HWND, fg: HWND) -> bool {
-    if fg == HWND::default() || fg == bubble_hwnd {
+    if fg == bubble_hwnd {
         return true;
     }
-    let mut pid: u32 = 0;
-    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid as *mut u32)) };
-    if pid == 0 {
-        return true;
-    }
-    if pid == unsafe { GetCurrentProcessId() } {
-        return true;
-    }
-    match foreground_image_file_name(pid) {
-        Some(name) => is_supported_desktop_executable(&name),
-        None => true,
-    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    pid == unsafe { GetCurrentProcessId() }
+        || (pid != 0 && foreground_image_path(pid).is_some_and(|p| is_supported_desktop_executable(&p)))
 }
 
 /// Short foreground description for focus-follow log lines, e.g.
@@ -1473,13 +1431,13 @@ fn describe_foreground(fg: HWND) -> String {
     if pid == unsafe { GetCurrentProcessId() } {
         return String::from("own-ui");
     }
-    match foreground_image_file_name(pid) {
-        Some(name) => name,
+    match foreground_image_path(pid) {
+        Some(path) => path.rsplit(['\\', '/']).next().unwrap_or_default().to_owned(),
         None => format!("unidentified(pid={pid})"),
     }
 }
 
-fn foreground_image_file_name(pid: u32) -> Option<String> {
+fn foreground_image_path(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut len: u32 = 512;
@@ -1496,7 +1454,7 @@ fn foreground_image_file_name(pid: u32) -> Option<String> {
             return None;
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit(['\\', '/']).next().map(|s| s.to_string())
+        Some(full)
     }
 }
 
@@ -1577,20 +1535,6 @@ fn evaluate_foreground_fullscreen(fg: HWND, bubble_hwnd: HWND) -> FullscreenEval
     evaluation
 }
 
-fn show_after_fullscreen(bubble_hwnd: HWND, user_hidden: bool) {
-    if !user_hidden {
-        unsafe {
-            let _ = ShowWindow(bubble_hwnd, SW_SHOWNOACTIVATE);
-        }
-        // Re-paint so the layered surface has the cached data again
-        // (see comment in `set_user_visible`).
-        render(bubble_hwnd);
-    }
-    if let Some(b) = lock_bubbles().get_mut(&(bubble_hwnd.0 as isize)) {
-        b.hidden_by_fullscreen = false;
-    }
-}
-
 fn visible_window_bounds(hwnd: HWND) -> Option<(RECT, &'static str)> {
     let mut rect = RECT::default();
     let dwm_ok = unsafe {
@@ -1665,7 +1609,7 @@ fn window_style_bits_allow_fullscreen(style: u32) -> bool {
     let has_caption = style & WS_CAPTION.0 != 0;
     let has_resize_frame = style & WS_THICKFRAME.0 != 0;
 
-    !has_child && (has_popup || (!has_caption && !has_resize_frame))
+    style & WS_MAXIMIZE.0 == 0 && !has_child && (has_popup || (!has_caption && !has_resize_frame))
 }
 
 fn rect_covers_monitor(rect: &RECT, bounds: &RECT) -> bool {
@@ -1724,7 +1668,30 @@ mod fullscreen_tests {
     }
 
     #[test]
+    fn codex_store_package_is_distinct_from_standalone_chatgpt() {
+        assert!(is_supported_desktop_executable(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+        ));
+        assert!(!is_supported_desktop_executable(
+            r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1\app\ChatGPT.exe"
+        ));
+        assert!(!is_supported_desktop_executable(
+            r"C:\Other\OpenAI.Codex_1\app\ChatGPT.exe"
+        ));
+    }
+
+    #[test]
+    fn transient_focus_loss_does_not_flash_or_reveal_the_bubble() {
+        assert_eq!(next_focus_state(false, 0, false), (false, 1));
+        assert_eq!(next_focus_state(false, 1, true), (false, 0));
+        assert_eq!(next_focus_state(false, 1, false), (true, 2));
+        assert_eq!(next_focus_state(true, 0, false), (true, 1));
+        assert_eq!(next_focus_state(true, 2, true), (false, 0));
+    }
+
+    #[test]
     fn style_bits_allow_popup_or_borderless_windows_only() {
+        assert!(!window_style_bits_allow_fullscreen(WS_MAXIMIZE.0 | WS_POPUP.0));
         assert!(window_style_bits_allow_fullscreen(WS_POPUP.0));
         assert!(window_style_bits_allow_fullscreen(0));
         assert!(!window_style_bits_allow_fullscreen(

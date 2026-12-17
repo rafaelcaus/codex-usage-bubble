@@ -1,6 +1,6 @@
 # Menu do widget
 
-Clique com o botão direito no widget ou no ícone perto do relógio. Todas as ações ficam em uma lista única.
+Clique com o botão direito no widget ou no ícone perto do relógio. Todas as ações ficam em uma lista única. No widget, o menu abre abaixo do cartão. Se faltar espaço, procura a parte superior ou uma lateral livre. Pelo ícone da bandeja, abre junto ao ponteiro.
 
 ![Menu do widget com Mostrar sempre selecionado](images/menu.png)
 

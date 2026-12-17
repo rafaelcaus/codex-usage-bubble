@@ -573,7 +573,7 @@ fn toggle_compact_mode() {
 }
 
 fn on_bubble_right_click(hwnd: HWND, _model: ProviderId, _pt: POINT) {
-    show_context_menu(hwnd);
+    show_context_menu(hwnd, true);
 }
 
 fn on_bubble_moved(model: ProviderId, pos: (i32, i32)) {
@@ -1504,7 +1504,7 @@ fn handle_tray_action(action: TrayAction) {
                 .map(|h| h.to_hwnd())
                 .unwrap_or_default();
             if owner != HWND::default() {
-                show_context_menu(owner);
+                show_context_menu(owner, false);
             }
         }
     }
@@ -1734,7 +1734,25 @@ fn apply_preferences(desired: Settings, startup: bool) {
     refresh_countdowns();
     spawn_poll_thread();
 }
-fn show_context_menu(owner_hwnd: HWND) {
+// The widget window includes its shadow. Keep the full rectangle clear.
+fn menu_anchor(card: RECT, work: RECT, size: (i32, i32), inset: i32) -> POINT {
+    let (width, height) = size;
+    let x = (card.left + inset).clamp(work.left, (work.right - width).max(work.left));
+    let y = card.top.clamp(work.top, (work.bottom - height).max(work.top));
+    if card.bottom + height <= work.bottom {
+        POINT { x, y: card.bottom }
+    } else if card.top - height >= work.top {
+        POINT { x, y: card.top - height }
+    } else if card.right + width <= work.right {
+        POINT { x: card.right, y }
+    } else if card.left - width >= work.left {
+        POINT { x: card.left - width, y }
+    } else {
+        POINT { x, y: card.bottom.min(work.bottom - 1) }
+    }
+}
+
+fn show_context_menu(owner_hwnd: HWND, from_widget: bool) {
     let snap = match lock_state().as_ref() {
         Some(s) => ContextMenuSnapshot {
             focus_only: s.settings.only_over_chatgpt,
@@ -1753,7 +1771,25 @@ fn show_context_menu(owner_hwnd: HWND) {
         let _ = SetForegroundWindow(owner_hwnd);
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(owner_hwnd).max(96);
         crate::menu_theme::style(menu.0, dpi);
-        let _ = TrackPopupMenu(menu.0, TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner_hwnd, None);
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        let mut card = RECT::default();
+        let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut exclude = None;
+        if from_widget && GetWindowRect(owner_hwnd, &mut card).is_ok()
+            && GetMonitorInfoW(MonitorFromRect(&card, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+        {
+            let inset = (12 * dpi as i32 + 48) / 96;
+            pt = menu_anchor(card, monitor.rcWork, crate::menu_theme::bounds(dpi), inset);
+            exclude = Some(TPMPARAMS {
+                cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
+                rcExclude: card,
+            });
+        }
+        // Native exclusion also covers theme borders and accessibility font changes.
+        let _ = TrackPopupMenuEx(menu.0, (TPM_RIGHTBUTTON | TPM_VERTICAL).0,
+            pt.x, pt.y, owner_hwnd, exclude.as_ref().map(|e| e as *const _));
     }
 }
 
@@ -2280,6 +2316,23 @@ mod context_menu_tests {
             }
         }
     }
+    #[test]
+    fn popup_prefers_below_and_avoids_widget_at_edges() {
+        let work = RECT { left: -1280, top: 0, right: 0, bottom: 960 };
+        for width in [154, 284, 352, 580] {
+            for left in [-1280, -960, -width] {
+                for top in [0, 320, 660] {
+                    let b = RECT { left, top, right: left + width, bottom: top + 300 };
+                    let p = menu_anchor(b, work, (264, 360), 12);
+                    assert!(p.x >= work.left && p.x + 264 <= work.right);
+                    assert!(p.y >= work.top && p.y + 360 <= work.bottom);
+                    assert!(p.y >= b.bottom || p.y + 360 <= top || p.x >= b.right || p.x + 264 <= left);
+                    if b.bottom + 360 <= work.bottom { assert_eq!(p.y, b.bottom); }
+                }
+            }
+        }
+    }
+
     #[test]
     fn menu_is_flat_and_visibility_action_follows_widget_state() {
         for widget_visible in [true, false] {

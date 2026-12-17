@@ -118,6 +118,23 @@ pub fn style(menu: HMENU, dpi: u32) {
     }
 }
 
+// Estimate the themed rows, check gutter and frame before Windows creates the popup.
+pub fn bounds(dpi: u32) -> (i32, i32) {
+    THEME.with(|slot| {
+        let theme = slot.borrow();
+        let Some(theme) = theme.as_ref() else { return (px(264, dpi), px(364, dpi)) };
+        let mut width = 0;
+        let mut height = 0;
+        for label in &theme.labels {
+            let mut row = MEASUREITEMSTRUCT::default();
+            unsafe { theme.measure(&mut row, label); }
+            width = width.max(row.itemWidth as i32);
+            height += row.itemHeight as i32;
+        }
+        (width + px(28, dpi), height + px(10, dpi))
+    })
+}
+
 fn glyph(id: u32) -> u16 {
     match id {
         1 => 0xE72C,
