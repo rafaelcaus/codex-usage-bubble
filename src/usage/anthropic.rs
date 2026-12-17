@@ -232,7 +232,8 @@ pub fn failure_note(e: &Error) -> String {
         Error::Network(_) => "Falha de conexão".into(),
         Error::BadResponse(s) => s.clone(),
         Error::TokenExpired => "Login expirado".into(),
-        _ => "Login do Claude indisponível".into(),
+        Error::NoCredentials => "Entrar em Contas".into(),
+        _ => "Confira a sessão em Contas".into(),
     }
 }
 
@@ -302,4 +303,11 @@ mod quota_tests {
             w.secondary.utilization
         );
     }
+}
+
+
+#[test]
+fn missing_login_points_to_accounts_without_masking_http_errors() {
+    assert_eq!(failure_note(&Error::NoCredentials), "Entrar em Contas");
+    assert!(failure_note(&Error::Network(crate::net::Error::Status(429))).contains("429"));
 }

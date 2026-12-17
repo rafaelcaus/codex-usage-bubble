@@ -39,10 +39,9 @@ impl Orchestrator {
         let Some(home) = dirs::home_dir() else {
             return Outcome::CliMissing;
         };
-        let cli = home.join(".local/bin/claude.exe");
-        if !cli.is_file() {
+        let Some(cli) = crate::login::executable(true) else {
             return Outcome::CliMissing;
-        }
+        };
         // Only an SDK control frame. No user message, shell, or OAuth file writes.
         let mut child = match Command::new(cli)
             .current_dir(home)

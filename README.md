@@ -34,6 +34,7 @@ O cartão mostra **Tokens hoje**. A leitura de cache fica fora desse número. Ab
 <summary><strong>Veja o painel de configurações</strong></summary>
 
 <p align="center"><img src="docs/images/configuracoes.png" alt="Configurações de formato, tamanho e sincronização" width="480"></p>
+<p align="center"><img src="docs/images/contas.png" alt="Entrar no Codex e no Claude pela aba Contas" width="480"></p>
 
 </details>
 
@@ -44,7 +45,9 @@ O cartão mostra **Tokens hoje**. A leitura de cache fica fora desse número. Ab
 1. [Baixe o ZIP oficial](https://github.com/rafaelcaus/codex-usage-bubble/releases/latest/download/Codex-Claude-Widget-Windows.zip).
 2. Extraia a pasta inteira e abra **Instalar Widget.cmd**.
 3. O instalador verifica SHA-256, instala somente no perfil do usuário e cria um atalho na área de trabalho. Não precisa de administrador nem de login no GitHub.
-4. Entre nos aplicativos oficiais. Para o Claude, abra o modo Code no Desktop ou use o Claude Code autenticado.
+4. Em **Configurações → Contas**, selecione **Oficial** e clique em **Entrar no Claude** ou **Entrar no Codex**. Conclua a autorização no navegador aberto pelo cliente oficial. Se o cliente não for encontrado, o botão abre o guia de instalação. Após instalar, clique novamente. Salve se tiver alterado a fonte.
+
+O login vale para este PC. O Tailscale sincroniza contadores e não transfere credenciais. A sessão do Claude Desktop pode estar ativa mesmo quando falta a do Claude Code. O aviso de sessão local indica apenas que há uma credencial disponível. A confirmação da cota depende da consulta ao serviço.
 
 Codex e Claude ficam habilitados. Se uma conta não estiver conectada, seus dados podem aparecer indisponíveis; isso não impede o outro serviço de funcionar.
 

@@ -659,9 +659,16 @@ fn on_timer(hwnd: HWND, id: usize) {
 /// could let two poll cycles interleave their writes to the snapshot map.
 static POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+static LOGIN_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn after_login() {
+    LOGIN_PENDING.store(true, Ordering::SeqCst);
+    spawn_poll_thread();
+}
+
 fn spawn_poll_thread() {
     if POLL_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
@@ -674,8 +681,12 @@ fn spawn_poll_thread() {
         }
     };
     std::thread::spawn(move || {
+        LOGIN_PENDING.store(false, Ordering::SeqCst);
         do_poll();
-        POLL_IN_FLIGHT.store(false, Ordering::Release);
+        POLL_IN_FLIGHT.store(false, Ordering::SeqCst);
+        if LOGIN_PENDING.swap(false, Ordering::SeqCst) {
+            spawn_poll_thread();
+        }
         unsafe {
             let _ = PostMessageW(
                 msg_hwnd.to_hwnd(),
@@ -783,9 +794,9 @@ fn apply_results(
                                 usage::Error::NoCredentials
                                 | usage::Error::Creds(crate::creds::Error::MissingField(_)),
                                 ProviderId::Claude,
-                            ) => "Login do Claude Code indisponível",
+                            ) => "Entrar em Contas",
                             (usage::Error::NoCredentials, ProviderId::ChatGpt) => {
-                                "Login do Codex indisponível"
+                                "Entrar em Contas"
                             }
                             _ => "Verifique login e conexão",
                         }

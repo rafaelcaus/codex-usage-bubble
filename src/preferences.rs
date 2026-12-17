@@ -14,7 +14,7 @@ use windows::Win32::UI::Controls::{
     ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_SHIFT, VK_TAB,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -31,6 +31,10 @@ const VIEW: u16 = 1010;
 const VIEW_END: u16 = VIEW + 2;
 const PAGE_ACCOUNTS: i32 = 2;
 const API_PAGE: i32 = 3;
+const LOGIN_PAGE: i32 = API_PAGE + 2;
+const LOGIN: u16 = 11;
+const LOGIN_STATUS: u16 = 12;
+const LOGIN_HEIGHT: i32 = 68;
 const ACCOUNT_BASE: u16 = 300;
 const ACCOUNT_STRIDE: u16 = 20;
 const ACCOUNT_END: u16 = ACCOUNT_BASE + 2 * ACCOUNT_STRIDE - 1;
@@ -180,6 +184,10 @@ fn control_on_page(control: Control, page: i32, sources: [Source; 2]) -> bool {
     if control.page < 0 || control.page == page {
         return true;
     }
+    if control.page >= LOGIN_PAGE {
+        return page == PAGE_ACCOUNTS
+            && sources[(control.page - LOGIN_PAGE) as usize] == Source::Subscription;
+    }
     page == PAGE_ACCOUNTS
         && sources
             .get(control.page.wrapping_sub(API_PAGE) as usize)
@@ -187,8 +195,18 @@ fn control_on_page(control: Control, page: i32, sources: [Source; 2]) -> bool {
 }
 
 fn logical_y(control: Control, sources: [Source; 2]) -> i32 {
+    if control.page >= LOGIN_PAGE {
+        return control.y + if control.page == LOGIN_PAGE + 1 && sources[0] == Source::Subscription {
+            LOGIN_HEIGHT
+        } else {
+            0
+        };
+    }
     if control.page == API_PAGE + 1 && sources[0] == Source::ExternalApi {
         return control.y + API_SECTION_HEIGHT;
+    }
+    if control.page >= API_PAGE && sources.contains(&Source::Subscription) {
+        return control.y + LOGIN_HEIGHT;
     }
     control.y
 }
@@ -617,6 +635,24 @@ fn build(h: HWND) {
         }
     }
     for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
+        let page = LOGIN_PAGE + index as i32;
+        child(
+            h, "BUTTON", &format!("Entrar no {name}"), account_id(index, LOGIN), TAB_BUTTON,
+            20, API_TOP + 3, 145, 30, page, 0, 1,
+        );
+        child(
+            h, "STATIC", "", account_id(index, LOGIN_STATUS), WINDOW_STYLE(0),
+            174, API_TOP + 8, 282, 31, page, 0, 0,
+        );
+        let hint = if index == 0 {
+            "Use sua conta ChatGPT. Se necessário, instale o Codex CLI."
+        } else {
+            "Use sua conta Claude. Se necessário, instale o Claude Code."
+        };
+        label(h, hint,
+            20, API_TOP + 39, 436, page, false);
+    }
+    for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
         build_api_fields(h, index, name);
     }
 
@@ -750,7 +786,26 @@ fn choose_source(h: HWND, index: usize, source: Source) {
     resize_for_page(h);
 }
 
+fn refresh_login(h: HWND) {
+    let Some(sources) = lock().as_ref().filter(|s| s.page == PAGE_ACCOUNTS).map(|s| s.sources)
+    else { return };
+    for (index, source) in sources.into_iter().enumerate() {
+        if source != Source::Subscription { continue; }
+        let running = crate::login::running(index == 1);
+        let button = account_id(index, LOGIN);
+        let status = account_id(index, LOGIN_STATUS);
+        let title = if running { "Entrando…".to_owned() } else {
+            format!("Entrar no {}", ACCOUNTS[index].1)
+        };
+        unsafe { let _ = EnableWindow(get(h, button), !running); }
+        if text(h, button) != title { set_text(h, button, &title); }
+        let message = crate::login::status(index == 1);
+        if text(h, status) != message { set_text(h, status, &message); }
+    }
+}
+
 fn resize_for_page(h: HWND) {
+    refresh_login(h);
     let (page, sources, dpi) = {
         let guard = lock();
         let Some(s) = guard.as_ref() else { return };
@@ -758,7 +813,8 @@ fn resize_for_page(h: HWND) {
     };
     let logical_height = match page {
         1 => 431,
-        PAGE_ACCOUNTS if sources == [Source::Subscription; 2] => 312,
+        PAGE_ACCOUNTS if sources == [Source::Subscription; 2] => 312 + 2 * LOGIN_HEIGHT,
+        PAGE_ACCOUNTS if sources.contains(&Source::Subscription) => 534 + LOGIN_HEIGHT,
         PAGE_ACCOUNTS => 534,
         _ => HEIGHT,
     };
@@ -797,7 +853,7 @@ fn layout(h: HWND) {
         let bottom = match s.page {
             0 => 370,
             1 => 335,
-            _ => API_TOP + external as i32 * API_SECTION_HEIGHT,
+            _ => API_TOP + external as i32 * API_SECTION_HEIGHT + (2 - external as i32) * LOGIN_HEIGHT,
         };
         let max = (scale(bottom + FOOTER, s.dpi) - client.bottom).max(0);
         s.offset = s.offset.clamp(0, max);
@@ -1131,6 +1187,7 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
     match message {
         DM_GETDEFID => LRESULT(((DC_HASDEFID << 16) | (SAVE as u32)) as isize),
         WM_TIMER if w.0 == SYNC_TIMER => {
+            refresh_login(h);
             refresh_sync(h);
             LRESULT(0)
         }
@@ -1160,6 +1217,16 @@ unsafe extern "system" fn proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                         choose_source(h, index, source);
                     } else if (id - ACCOUNT_BASE) % ACCOUNT_STRIDE == API_HELP {
                         api_help(h);
+                    } else if (id - ACCOUNT_BASE) % ACCOUNT_STRIDE == LOGIN {
+                        let index = usize::from((id - ACCOUNT_BASE) / ACCOUNT_STRIDE);
+                        let official = lock().as_ref().is_some_and(|s|
+                            s.page == PAGE_ACCOUNTS && s.sources[index] == Source::Subscription);
+                        if official && !crate::login::running(index == 1) {
+                            if let Err(message) = crate::login::start(index == 1) {
+                                error(h, &message);
+                            }
+                            refresh_login(h);
+                        }
                     }
                 }
                 VIEW..=VIEW_END => {
@@ -1404,9 +1471,15 @@ mod tests {
         }
         assert!(!control_shown(h, codex(URL)));
         assert!(!control_shown(h, claude(URL)));
+        for item in [LOGIN, LOGIN_STATUS] {
+            assert!(control_shown(h, codex(item)));
+            assert!(control_shown(h, claude(item)));
+        }
         capture_preview(h, "widget-compacto-contas-oficiais.png");
 
         command(h, codex(API_MODE));
+        assert!(!control_shown(h, codex(LOGIN)));
+        assert!(control_shown(h, claude(LOGIN)));
         assert!(control_shown(h, codex(URL)));
         assert!(!control_shown(h, claude(URL)));
         let codex_url = "https://codex-uso.exemplo.test/limites";
@@ -1417,6 +1490,7 @@ mod tests {
         capture_preview(h, "widget-compacto-contas-api.png");
 
         command(h, claude(API_MODE));
+        assert!(!control_shown(h, claude(LOGIN)));
         assert!(control_shown(h, claude(URL)));
         assert!(!control_shown(h, codex(URL)));
         assert!(control_shown(h, codex(OFFICIAL)));
