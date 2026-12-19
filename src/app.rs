@@ -26,6 +26,7 @@ use crate::i18n::{self, I18n, LocaleStrings};
 use crate::net;
 use crate::os;
 use crate::panel::{self, PanelData};
+use crate::preferences::TokenMetric;
 use crate::settings::{self, Settings, POLL_15_MIN, POLL_1_HOUR, POLL_1_MIN, POLL_5_MIN};
 use crate::tray::{self, TrayAction, TrayIcon as TrayIconData, WM_APP_TRAY};
 use crate::update::{self, Channel as InstallChannel, CheckOutcome};
@@ -766,14 +767,14 @@ fn apply_results(
                     entry.primary_text = i18n::format_window_remaining(&windows.primary, &strings);
                     entry.secondary_text =
                         i18n::format_window_remaining(&windows.secondary, &strings);
-                    refresh_detail_texts(entry, id, &strings);
+                    refresh_detail_texts(entry, id, &strings, state.settings.token_metric);
                     collect_thresholds(id, entry, &mut crossings);
                     any_ok = true;
                 }
                 Err(e) if id==ProviderId::Claude && !crate::external_usage::is_external(id)=>{
                     let entry=state.snapshots.entry(id).or_default();
                     entry.direct_error=Some(usage::anthropic::failure_note(&e));
-                    refresh_detail_texts(entry,id,&strings);
+                    refresh_detail_texts(entry,id,&strings,state.settings.token_metric);
                 }
                 Err(usage::Error::AuthRequired | usage::Error::TokenExpired) => {
                     if !crate::external_usage::is_external(id){auth_failures.push(id);}
@@ -902,7 +903,7 @@ fn expire_quota(windows: &mut UsageWindows, now: SystemTime) {
 }
 
 /// UI formatting only: local disk scans and account reads run on workers.
-fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &LocaleStrings) {
+fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &LocaleStrings, metric: TokenMetric) {
     let external = crate::external_usage::is_external(id);
     let now = SystemTime::now();
     let desktop = if id == ProviderId::Claude && !external {
@@ -912,6 +913,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
     };
     let mut desktop_weekly_observed_at = None;
     let mut desktop_oldest = None;
+    let mut desktop_primary = None;
     entry.claude_quota_stale = [false; 2];
     if id == ProviderId::Claude && !external {
         expire_quota(&mut entry.claude_code_quota, now);
@@ -927,6 +929,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
             };
             if use_desktop {
                 desktop_weekly_observed_at = desktop.weekly_at;
+                desktop_primary = desktop.primary_at;
                 desktop_oldest = [desktop.primary_at, desktop.weekly_at].into_iter().flatten().min();
                 for (slot, window) in entry.windows.displayed().into_iter().enumerate() {
                     entry.claude_quota_stale[slot] = desktop.stale_at(window, now);
@@ -965,6 +968,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         id,
         if external { UsageWindows::default() } else { entry.windows },
         desktop_weekly_observed_at,
+        if entry.desktop_quota { desktop_primary } else { entry.quota_observed_at },
     );
     entry.cycle_lines = cycles;
 
@@ -1041,7 +1045,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         let today = chrono::Local::now().date_naive();
         let local = crate::local_usage::latest();
         let models = local.models.clone();
-        show_daily(entry, id, local.stats, local.age_secs());
+        show_daily(entry, id, local.stats, local.age_secs(), metric);
         apply_estimate(entry, id, &models, cycle_card);
         let credits = crate::reset_credits::latest();
         entry.credits_title = credits.title;
@@ -1069,7 +1073,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.credits_expiry_text.clear();
         if id == ProviderId::Claude {
             let local = crate::claude_local_usage::latest();
-            show_daily(entry, id, local.stats, local.age_secs());
+            show_daily(entry, id, local.stats, local.age_secs(), metric);
             apply_estimate(entry, id, &local.models, cycle_card);
         } else {
             entry.today_micro.clear();
@@ -1110,6 +1114,7 @@ fn show_daily(
     id: ProviderId,
     mut stats: crate::ledger::Stats,
     mut age: i64,
+    metric: TokenMetric,
 ) {
     let provider = if id == ProviderId::Claude {
         "claude"
@@ -1133,7 +1138,7 @@ fn show_daily(
             status = Some(crate::pc_sync::status());
         }
     }
-    display_stats(entry, id, stats, &source, age);
+    display_stats(entry, id, stats, &source, age, metric);
     if let Some(note) = status {
         entry.summary.push(("Sincronização".into(), note.into()));
     }
@@ -1145,15 +1150,26 @@ fn display_stats(
     stats: crate::ledger::Stats,
     source: &str,
     age: i64,
+    metric: TokenMetric,
 ) {
     let missing = stats.count == 0 && (stats.partial || stats.inconsistent || stats.net.is_none());
-    entry.today_title = bubble::DAILY_TITLE.into();
+    entry.today_title = match metric {
+        TokenMetric::Weighted => bubble::WEIGHTED_TITLE,
+        TokenMetric::Net => bubble::DAILY_TITLE,
+        TokenMetric::Gross => bubble::GROSS_TITLE,
+    }.into();
     let amount = |value: Option<u64>| {
         value.filter(|_| !missing)
             .map(|n| format!("{} tokens", crate::codex_tokens::format_tokens(n)))
             .unwrap_or_else(|| "Indisponível".into())
     };
-    entry.today_micro = amount(stats.net);
+    entry.today_micro = match metric {
+        TokenMetric::Net => amount(stats.net),
+        TokenMetric::Gross => amount(Some(stats.gross)),
+        TokenMetric::Weighted => stats.weighted.filter(|_| !missing)
+            .map(|n| format!("≈ {} equiv.", crate::codex_tokens::format_tokens(n)))
+            .unwrap_or_else(|| "Indisponível".into()),
+    };
     entry.tokens_today_text = format!("Hoje · inclui cache: {}", amount(Some(stats.gross)));
     if missing {
         let why = if stats.inconsistent {
@@ -1170,6 +1186,17 @@ fn display_stats(
     } else {
         entry.summary = panel::summary(stats, source, age);
         entry.token_breakdown = panel::composition(stats, id);
+        let equiv = stats.weighted.map(|n| format!("≈ {} equiv.", crate::codex_tokens::format_tokens(n)))
+            .unwrap_or_else(|| "Indisponível".into());
+        entry.summary.push(("Ponderado · hoje".into(), equiv));
+        let reference = if id == ProviderId::Claude { "Opus 5.5" } else { "GPT-6.3 Astra" };
+        entry.token_breakdown.push(format!("Base: {reference} · entrada padrão"));
+        if stats.assumed_speed { entry.token_breakdown.push("Velocidade ausente: padrão presumido".into()); }
+        entry.token_breakdown.push("Estimativa de custo relativo, sem conversão em cota".into());
+        if stats.free_gross > 0 {
+            entry.token_breakdown.push(format!("Revisão gratuita: {} brutos",crate::codex_tokens::format_tokens(stats.free_gross)));
+            entry.token_breakdown.push(format!("{} sem leitura · peso zero",crate::codex_tokens::format_tokens(stats.free_net)));
+        }
     }
 }
 
@@ -1191,7 +1218,7 @@ fn apply_estimate(
             .push(format!("Este PC ≈ {value} equiv. · base {reference}"));
     }
     if let Some(cycle) = cycle {
-        entry.summary.push(("Ciclo neste PC".into(), cycle));
+        entry.summary.push(("Ciclo".into(), cycle));
     }
     crate::cycle_usage::append_models(&mut entry.token_breakdown, totals, id);
 }
@@ -1208,7 +1235,7 @@ fn refresh_countdowns() {
             entry.primary_text = i18n::format_window_remaining(&entry.windows.primary, &strings);
             entry.secondary_text =
                 i18n::format_window_remaining(&entry.windows.secondary, &strings);
-            refresh_detail_texts(entry, *id, &strings);
+            refresh_detail_texts(entry, *id, &strings, s.settings.token_metric);
             collect_thresholds(*id, entry, &mut crossings);
         }
     }
@@ -1711,6 +1738,7 @@ fn apply_preferences(desired: Settings, startup: bool) {
             s.settings.show_claude_code = desired.show_claude_code;
         }
         s.settings.widget_view = desired.widget_view;
+        s.settings.token_metric = desired.token_metric;
     });
     crate::external_usage::configure(&desired);
     if old.compact_mode != desired.compact_mode {
@@ -2429,7 +2457,7 @@ mod local_token_display_tests {
                 output: Some(353),
                 ..Default::default()
             };
-            display_stats(&mut entry, id, stats, "2 PCs", 39);
+            display_stats(&mut entry, id, stats, "2 PCs", 39, TokenMetric::Net);
             show_account_usage(&mut entry, &account, today);
             assert_eq!(entry.today_title, bubble::DAILY_TITLE);
             assert_eq!(entry.today_micro, detail);
@@ -2445,13 +2473,26 @@ mod local_token_display_tests {
     }
 
     #[test]
+    fn switch_metric_preserves_raw_and_official_quota() {
+        let mut entry = ProviderUiState::default();
+        let stats = crate::ledger::Stats { gross: 10000, net: Some(500), weighted: Some(1375), count: 1, ..Default::default() };
+        for id in [ProviderId::Claude, ProviderId::ChatGpt] {
+            for (metric, expected) in [(TokenMetric::default(), "≈ 1.375 equiv."), (TokenMetric::Net, "500 tokens"), (TokenMetric::Gross, "10.000 tokens")] {
+                display_stats(&mut entry, id, stats, "2 PCs", 1, metric);
+                assert_eq!(entry.today_micro, expected);
+                assert!(entry.tokens_today_text.ends_with("10.000 tokens"));
+            }
+        }
+    }
+
+    #[test]
     fn unknown_coverage_is_not_measured_zero() {
         let mut entry = ProviderUiState::default();
         let mut stats = crate::ledger::Stats::default();
         for (missing, value) in [(true, "Indisponível"), (false, "0 tokens")] {
             stats.partial = missing;
             stats.net = Some(0);
-            display_stats(&mut entry, ProviderId::Claude, stats, "Este PC", 1);
+            display_stats(&mut entry, ProviderId::Claude, stats, "Este PC", 1, TokenMetric::Net);
             assert_eq!(entry.today_micro, value);
             apply_estimate(
                 &mut entry,
@@ -2465,7 +2506,7 @@ mod local_token_display_tests {
         stats.gross = 42;
         stats.net = None;
         stats.partial = true;
-        display_stats(&mut entry, ProviderId::ChatGpt, stats, "Este PC", 1);
+        display_stats(&mut entry, ProviderId::ChatGpt, stats, "Este PC", 1, TokenMetric::Net);
         assert_eq!(entry.today_title, bubble::DAILY_TITLE);
         assert_eq!(entry.today_micro, "Indisponível");
         assert_eq!(entry.summary[0].1, "42 tokens");

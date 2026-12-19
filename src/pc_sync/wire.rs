@@ -1,4 +1,4 @@
-//! One framed exchange behind a loopback-only Tailscale Serve PROXY v1 endpoint.
+//! One bounded exchange behind a loopback-only Tailscale Serve PROXY v1 endpoint.
 //! The greeting distinguishes protocols. Peer authorization comes from Serve and
 //! the local host is trusted to supply the PROXY header.
 use super::Sample;
@@ -13,17 +13,24 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const LIMIT: usize = 8 * 1024 * 1024;
 const HELLO_V1: &[u8] = b"UsageBubble/1 hello\r\n";
 const READY_V1: &[u8] = b"UsageBubble/1 ready\r\n";
-const HELLO: &[u8] = b"UsageBubble/2 hello\r\n";
-const READY: &[u8] = b"UsageBubble/2 ready\r\n";
+const HELLO_V2: &[u8] = b"UsageBubble/2 hello\r\n";
+const READY_V2: &[u8] = b"UsageBubble/2 ready\r\n";
+const HELLO: &[u8] = b"UsageBubble/3 hello\r\n";
+const READY: &[u8] = b"UsageBubble/3 ready\r\n";
+// One frame per provider plus at most one rotating historical day.
+const FRAMES: usize = 3;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid counter exchange")
 }
 
 fn validate(samples: &[Sample]) -> io::Result<()> {
+    if samples.len() > FRAMES {
+        return Err(invalid());
+    }
     let mut providers = HashSet::new();
     for s in samples {
-        if !s.valid() || !providers.insert(&s.provider) {
+        if !s.valid() || !providers.insert((&s.provider, s.day)) {
             return Err(invalid());
         }
     }
@@ -102,8 +109,15 @@ impl Channel {
     }
 
     fn receive(&mut self) -> io::Result<Vec<Sample>> {
-        let bytes = self.frame()?;
-        let samples: Vec<Sample> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let mut count = [0];
+        self.read_exact(&mut count)?;
+        if count[0] as usize > FRAMES {
+            return Err(invalid());
+        }
+        let mut samples = Vec::new();
+        for _ in 0..count[0] {
+            samples.push(serde_json::from_slice(&self.frame()?).map_err(|_| invalid())?);
+        }
         validate(&samples)?;
         self.remaining()?;
         Ok(samples)
@@ -111,12 +125,21 @@ impl Channel {
 
     fn send(&mut self, local: &[Sample]) -> io::Result<()> {
         validate(local)?;
-        let bytes = serde_json::to_vec(local).map_err(|_| invalid())?;
-        if bytes.len() > LIMIT {
-            return Err(invalid());
+        let mut frames = Vec::new();
+        for sample in local {
+            let bytes = serde_json::to_vec(sample).map_err(|_| invalid())?;
+            // An oversized provider must not block its sibling. Omitted
+            // snapshots remain explicitly partial at the receiver.
+            if bytes.len() <= LIMIT {
+                frames.push(bytes);
+            }
         }
-        self.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        self.write_all(&bytes)
+        self.write_all(&[frames.len() as u8])?;
+        for bytes in frames {
+            self.write_all(&(bytes.len() as u32).to_be_bytes())?;
+            self.write_all(&bytes)?;
+        }
+        Ok(())
     }
 }
 
@@ -154,12 +177,15 @@ pub(super) fn serve_once(
     channel.authorize(allowed)?;
     let mut hello = [0; HELLO.len()];
     channel.read_exact(&mut hello)?;
-    if hello == HELLO_V1 {
-        // An empty V1 reply clears any previously cached remote counters in
-        // old clients. Never exchange session totals for V2 responses.
-        channel.write_all(READY_V1)?;
+    if hello == HELLO_V1 || hello == HELLO_V2 {
+        // Clear stale totals in old clients, never downgrade measurements.
+        channel.write_all(if hello == HELLO_V1 {
+            READY_V1
+        } else {
+            READY_V2
+        })?;
         channel.frame()?;
-        channel.send(&[])?;
+        channel.write_all(b"\0\0\0\x02[]")?;
         return Err(io::ErrorKind::Unsupported.into());
     }
     if hello != HELLO {
@@ -177,21 +203,24 @@ pub(super) fn client(peer: SocketAddrV4, local: &[Sample]) -> io::Result<Vec<Sam
     let mut channel = Channel { socket, deadline };
     channel.write_all(HELLO)?;
     if let Err(e) = channel.expect(READY) {
-        // V1 servers close on unknown greetings. Probe only the greeting and
-        // exchange an empty list to clear stale V1 state, never downgrade data.
+        // Old servers close on unknown greetings. Probe only the greeting and
+        // exchange an empty list to clear stale state, never downgrade data.
         if matches!(
             e.kind(),
             io::ErrorKind::ConnectionReset
                 | io::ErrorKind::UnexpectedEof
                 | io::ErrorKind::ConnectionAborted
         ) {
-            let socket = TcpStream::connect_timeout(&peer.into(), channel.remaining()?)?;
-            let mut old = Channel { socket, deadline };
-            old.write_all(HELLO_V1)?;
-            old.expect(READY_V1)?;
-            old.send(&[])?;
-            old.frame()?;
-            return Err(io::ErrorKind::Unsupported.into());
+            for (hello, ready) in [(HELLO_V2, READY_V2), (HELLO_V1, READY_V1)] {
+                let socket = TcpStream::connect_timeout(&peer.into(), channel.remaining()?)?;
+                let mut old = Channel { socket, deadline };
+                old.write_all(hello)?;
+                if old.expect(ready).is_ok() {
+                    old.write_all(b"\0\0\0\x02[]")?;
+                    old.frame()?;
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+            }
         }
         return Err(e);
     }
@@ -310,13 +339,14 @@ mod tests {
     #[test]
     fn rejects_large_frame_and_extra_fields() {
         let l = bind();
-        let mut bad = serde_json::to_value([example()]).unwrap();
-        bad[0]["extra"] = true.into();
+        let mut bad = serde_json::to_value(example()).unwrap();
+        bad["extra"] = true.into();
         let bytes = serde_json::to_vec(&bad).unwrap();
         for (size, body) in [(LIMIT + 1, &[][..]), (bytes.len(), bytes.as_slice())] {
             let mut s = connected(&l);
             s.write_all(HEADER).unwrap();
             s.write_all(HELLO).unwrap();
+            s.write_all(&[1]).unwrap();
             s.write_all(&(size as u32).to_be_bytes()).unwrap();
             s.write_all(body).unwrap();
             let err = serve(&l, &[]).unwrap_err();
@@ -353,6 +383,9 @@ mod tests {
         let mut bad = s.clone();
         std::sync::Arc::make_mut(&mut bad.records)[0].model = "private".into();
         assert!(validate(&[bad]).is_err());
+        let mut bad = s.clone();
+        std::sync::Arc::make_mut(&mut bad.records)[0].speed = "private".into();
+        assert!(validate(&[bad]).is_err());
         std::sync::Arc::make_mut(&mut s.records)[0].id = "raw-id".into();
         assert!(validate(&[s]).is_err());
     }
@@ -360,29 +393,63 @@ mod tests {
     #[test]
     fn legacy_client_receives_only_empty_list() {
         let listener = bind();
-        let mut peer = connected(&listener);
-        peer.write_all(HEADER).unwrap();
-        peer.write_all(HELLO_V1).unwrap();
-        peer.write_all(&2_u32.to_be_bytes()).unwrap();
-        peer.write_all(b"[]").unwrap();
-        assert_eq!(
-            serve(&listener, &[example()]).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        let mut answer = Vec::new();
-        peer.read_to_end(&mut answer).unwrap();
-        assert_eq!(answer, [READY_V1, &2_u32.to_be_bytes(), b"[]"].concat());
+        for (hello, ready) in [(HELLO_V1, READY_V1), (HELLO_V2, READY_V2)] {
+            let mut peer = connected(&listener);
+            peer.write_all(HEADER).unwrap();
+            peer.write_all(hello).unwrap();
+            peer.write_all(&2_u32.to_be_bytes()).unwrap();
+            peer.write_all(b"[]").unwrap();
+            assert_eq!(
+                serve(&listener, &[example()]).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            let mut answer = Vec::new();
+            peer.read_to_end(&mut answer).unwrap();
+            assert_eq!(answer, [ready, &2_u32.to_be_bytes(), b"[]"].concat());
+        }
     }
 
     #[test]
-    fn legacy_server_never_receives_v2_totals() {
+    fn three_frames_preserve_today_and_rotating_day() {
+        let listener = bind();
+        let deadline = Instant::now() + TIMEOUT;
+        let mut client = Channel {
+            socket: connected(&listener),
+            deadline,
+        };
+        let mut server = Channel {
+            socket: listener.accept().unwrap().0,
+            deadline,
+        };
+        server.socket.set_nonblocking(false).unwrap();
+        let mut first = example();
+        let r = &mut std::sync::Arc::make_mut(&mut first.records)[0];
+        r.model = "gpt-6.3-astra".into();
+        r.speed = "fast".into();
+        let mut second = example();
+        second.provider = "claude".into();
+        let mut old = first.clone();
+        old.day = old.day.pred_opt().unwrap();
+        std::sync::Arc::make_mut(&mut old.records)[0].at -= 86_400_000;
+        let snapshots = [first, second, old];
+        client.send(&snapshots).unwrap();
+        assert_eq!(server.receive().unwrap(), snapshots);
+        client.write_all(&[4]).unwrap();
+        assert_eq!(
+            server.receive().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn legacy_server_never_receives_v3_totals() {
         let listener = bind();
         listener.set_nonblocking(false).unwrap();
         let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
             unreachable!()
         };
         let caller = std::thread::spawn(move || client(addr, &[example()]));
-        for version in [HELLO, HELLO_V1] {
+        for version in [HELLO, HELLO_V2, HELLO_V1] {
             let mut peer = Channel {
                 socket: listener.accept().unwrap().0,
                 deadline: Instant::now() + TIMEOUT,
@@ -391,7 +458,7 @@ mod tests {
             if version == HELLO_V1 {
                 peer.write_all(READY_V1).unwrap();
                 assert_eq!(peer.frame().unwrap(), b"[]");
-                peer.send(&[]).unwrap();
+                peer.write_all(b"\0\0\0\x02[]").unwrap();
             }
         }
         assert_eq!(

@@ -2,8 +2,11 @@
 //! This ratio never changes the service's reported percentage or token weights.
 use crate::codex_tokens::format_tokens;
 use crate::usage::{ProviderId, Window};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +14,162 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MIN_POINTS: f64 = 3.0;
 // The local cycle worker samples every ten seconds, independently of the quota.
 const LOG_GRACE_SECS: u64 = 30;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Local,
+    LocalPartial,
+    UnionComplete,
+    UnionPartial,
+}
+
+impl Scope {
+    fn new(paired: bool, partial: bool) -> Self {
+        match (paired, partial) {
+            (false, false) => Self::Local,
+            (false, true) => Self::LocalPartial,
+            (true, false) => Self::UnionComplete,
+            (true, true) => Self::UnionPartial,
+        }
+    }
+}
+
+// Only quota and aggregate values. In particular, do not serialize a provider
+// response, pairing metadata, model details, user or machine identifiers.
+#[derive(Clone, Copy, Serialize)]
+struct Snapshot {
+    provider: &'static str,
+    duration_secs: u64,
+    reset_unix: u64,
+    used_pct: f64,
+    units: Option<u64>,
+    scope: Scope,
+    // The source timestamp may be missing or cached. Keep it distinct from
+    // the time the widget paired this percentage with the cycle's units.
+    observed_unix: Option<u64>,
+    captured_unix: u64,
+}
+
+impl Snapshot {
+    fn unchanged(&self, previous: &Self) -> bool {
+        self.reset_unix == previous.reset_unix
+            && self.used_pct == previous.used_pct
+            && self.units == previous.units
+            && self.scope == previous.scope
+            && self.observed_unix.is_some() == previous.observed_unix.is_some()
+    }
+}
+
+const HISTORY_DAYS: i64 = 35;
+
+fn expired(name: &str, today: NaiveDate) -> bool {
+    name.strip_suffix(".jsonl")
+        .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+        .is_some_and(|date| today.signed_duration_since(date).num_days() >= HISTORY_DAYS)
+}
+
+fn prune(dir: &Path, today: NaiveDate) {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in files.flatten() {
+        if expired(&entry.file_name().to_string_lossy(), today) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn write_history(rx: mpsc::Receiver<Snapshot>) {
+    let Some(dir) = crate::settings::settings_dir().map(|d| d.join("quota-history-v3")) else {
+        return;
+    };
+    let mut last = BTreeMap::new();
+    let mut day = None;
+    for snapshot in rx {
+        let Some(time) = DateTime::<Utc>::from_timestamp(snapshot.captured_unix as i64, 0) else {
+            continue;
+        };
+        let today = time.date_naive();
+        if day != Some(today) {
+            if std::fs::create_dir_all(&dir).is_err() {
+                continue;
+            }
+            prune(&dir, today);
+            last.clear();
+            day = Some(today);
+        }
+        let key = (snapshot.provider, snapshot.duration_secs);
+        if last.get(&key).is_some_and(|prev| snapshot.unchanged(prev)) {
+            continue;
+        }
+        let Ok(mut json) = serde_json::to_vec(&snapshot) else {
+            continue;
+        };
+        json.push(b'\n');
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{today}.jsonl")))
+            .and_then(|mut file| file.write_all(&json))
+            .is_ok()
+        {
+            last.insert(key, snapshot);
+        }
+    }
+}
+
+pub fn track(
+    provider: ProviderId,
+    window: Window,
+    units: Option<u64>,
+    paired: bool,
+    partial: bool,
+    observed_at: Option<SystemTime>,
+) {
+    let (Some(end), Some(duration_secs)) = (window.resets_at, window.duration_secs) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let Some(start) = end.checked_sub(Duration::from_secs(duration_secs)) else {
+        return;
+    };
+    if !window.reported
+        || !(start..end).contains(&now)
+        || !(0.0..=100.0).contains(&window.utilization)
+    {
+        return;
+    }
+    let (Ok(reset), Ok(captured)) = (
+        end.duration_since(UNIX_EPOCH),
+        now.duration_since(UNIX_EPOCH),
+    ) else {
+        return;
+    };
+    static WRITER: OnceLock<Option<mpsc::SyncSender<Snapshot>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(64);
+        std::thread::Builder::new()
+            .name("quota-history".into())
+            .spawn(move || write_history(rx))
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(writer) = writer {
+        let _ = writer.try_send(Snapshot {
+            provider: provider.slug(),
+            duration_secs,
+            reset_unix: reset.as_secs(),
+            used_pct: window.utilization,
+            units,
+            scope: Scope::new(paired, partial),
+            observed_unix: observed_at
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| t.as_secs()),
+            captured_unix: captured.as_secs(),
+        });
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Point {
@@ -101,9 +260,29 @@ struct Boundary {
 struct Ledger {
     records: Records,
     boundaries: BTreeMap<String, Boundary>,
+    scopes: BTreeMap<String, Scope>,
 }
 
 impl Ledger {
+    fn from_v2(bytes: &[u8]) -> Option<Self> {
+        // Old estimates may use a different set of machines and token weights.
+        #[derive(Deserialize)]
+        struct Legacy {
+            boundaries: BTreeMap<String, Boundary>,
+        }
+        Some(Self {
+            boundaries: serde_json::from_slice::<Legacy>(bytes).ok()?.boundaries,
+            ..Self::default()
+        })
+    }
+
+    fn select_scope(&mut self, key: &str, scope: Scope) {
+        if self.scopes.get(key) != Some(&scope) {
+            self.records.remove(key);
+            self.scopes.insert(key.to_owned(), scope);
+        }
+    }
+
     fn update_boundary(
         &mut self,
         key: &str,
@@ -139,13 +318,20 @@ struct Store {
 
 impl Store {
     fn load() -> Self {
-        // Older observations were computed before subagent accounting changed.
-        let path = crate::settings::settings_dir().map(|dir| dir.join("calibration-v2.json"));
-        let ledger = path
+        let path = crate::settings::settings_dir().map(|dir| dir.join("calibration-v3.json"));
+        let saved = path
             .as_ref()
             .and_then(|file| std::fs::read(file).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+            .and_then(|bytes| serde_json::from_slice::<Ledger>(&bytes).ok());
+        let migrate = saved.is_none() && path.as_ref().is_some_and(|file| !file.exists());
+        let ledger = if migrate {
+            path.as_ref()
+                .and_then(|file| std::fs::read(file.with_file_name("calibration-v2.json")).ok())
+                .and_then(|bytes| Ledger::from_v2(&bytes))
+                .unwrap_or_default()
+        } else {
+            saved.unwrap_or_default()
+        };
         let writer = path.and_then(|path| {
             let (tx, rx) = mpsc::channel::<Ledger>();
             std::thread::Builder::new()
@@ -167,7 +353,11 @@ impl Store {
                 .ok()
                 .map(|_| tx)
         });
-        Self { ledger, writer }
+        let store = Self { ledger, writer };
+        if migrate && !store.ledger.boundaries.is_empty() {
+            store.persist();
+        }
+        store
     }
 
     fn persist(&self) {
@@ -195,9 +385,19 @@ pub fn observed_start(provider: ProviderId, window: Window, now: SystemTime) -> 
     next.observed_start
 }
 
-pub fn observe(provider: ProviderId, window: Window, units: u64) -> Option<String> {
+pub fn observe(
+    provider: ProviderId,
+    window: Window,
+    units: u64,
+    paired: bool,
+    partial: bool,
+) -> Option<String> {
+    let key = format!("{}-{}", provider.slug(), window.duration_secs?);
+    let scope = Scope::new(paired, partial);
     let mut store = store().lock().ok()?;
-    let previous = store.ledger.records.clone();
+    let changed_scope = store.ledger.scopes.get(&key) != Some(&scope);
+    let previous = store.ledger.records.get(&key).copied();
+    store.ledger.select_scope(&key, scope);
     let ratio = record(
         &mut store.ledger.records,
         provider,
@@ -205,12 +405,12 @@ pub fn observe(provider: ProviderId, window: Window, units: u64) -> Option<Strin
         SystemTime::now(),
         units,
     );
-    if store.ledger.records != previous {
+    if changed_scope || store.ledger.records.get(&key).copied() != previous {
         store.persist();
     }
     ratio.map(|n| {
         format!(
-            "Observado neste PC · ≈ {} equiv. por 1 p.p.",
+            "Observado no ciclo · ≈ {} equiv. por 1 p.p.",
             format_tokens(n)
         )
     })
@@ -219,6 +419,92 @@ pub fn observe(provider: ProviderId, window: Window, units: u64) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_preserves_boundaries_but_discards_estimates() {
+        let now = UNIX_EPOCH + Duration::from_secs(20_000);
+        let end = now + Duration::from_secs(1_000);
+        let mut ledger = Ledger::default();
+        ledger.update_boundary("claude-18000", end, 80., now);
+        ledger.update_boundary("claude-18000", end, 1., now);
+        sample(&mut ledger.records, 1., 100, 21_000);
+        let legacy =
+            serde_json::json!({"records": ledger.records, "boundaries": ledger.boundaries});
+        let restored = Ledger::from_v2(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(restored.records.is_empty());
+        assert!(restored.scopes.is_empty());
+        assert_eq!(
+            restored.boundaries["claude-18000"].observed_start,
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn calibration_restarts_on_machine_or_coverage_change() {
+        let mut ledger = Ledger::default();
+        for scope in [
+            Scope::Local,
+            Scope::UnionComplete,
+            Scope::UnionPartial,
+            Scope::LocalPartial,
+            Scope::Local,
+        ] {
+            ledger.select_scope("claude-18000", scope);
+            assert!(ledger.records.is_empty());
+            sample(&mut ledger.records, 1., 100, 21_000);
+            ledger.select_scope("claude-18000", scope);
+            assert_eq!(sample(&mut ledger.records, 4., 400, 21_000), Some(100));
+        }
+    }
+
+    #[test]
+    fn snapshots_ignore_refresh_ticks_but_keep_changes_and_missing_units() {
+        let previous = Snapshot {
+            provider: "claude",
+            duration_secs: 18_000,
+            reset_unix: 21_000,
+            used_pct: 1.,
+            units: None,
+            scope: Scope::new(false, false),
+            observed_unix: Some(20_000),
+            captured_unix: 20_000,
+        };
+        let refresh = Snapshot {
+            observed_unix: Some(20_001),
+            captured_unix: 20_001,
+            ..previous
+        };
+        assert!(refresh.unchanged(&previous));
+        for changed in [
+            Snapshot {
+                units: Some(0),
+                ..refresh
+            },
+            Snapshot {
+                used_pct: 2.,
+                ..refresh
+            },
+            Snapshot {
+                scope: Scope::new(true, true),
+                ..refresh
+            },
+            Snapshot {
+                reset_unix: 22_000,
+                ..refresh
+            },
+        ] {
+            assert!(!changed.unchanged(&previous));
+        }
+    }
+
+    #[test]
+    fn retention_keeps_today_and_34_previous_utc_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        assert!(!expired("2026-11-15.jsonl", today));
+        assert!(expired("2026-11-14.jsonl", today));
+        assert!(!expired("2026-11-14.json", today));
+        assert!(!expired("unrelated.jsonl", today));
+    }
 
     #[test]
     fn early_adjustment_survives_restart_and_is_scoped_to_one_deadline() {

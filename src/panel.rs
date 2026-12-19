@@ -36,7 +36,7 @@ const QUOTA_NOTE_GAP_LOGICAL: i32 = 5;
 const TAB_HEIGHT: i32 = 34;
 const DETAIL_STEP_LOGICAL: i32 = 23;
 const SUMMARY_STEP_LOGICAL: i32 = 35;
-const TAB_LABELS: [&str; 3] = ["Resumo", "Composição", "Ciclos no PC"];
+const TAB_LABELS: [&str; 3] = ["Resumo", "Composição", "Ciclos"];
 pub const MODEL_START: &str = "Por modelo";
 pub const MODEL_END: &str = "Fim dos modelos";
 

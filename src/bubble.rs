@@ -2048,16 +2048,21 @@ fn paint_widget_shell(pixmap: &mut Pixmap, width: i32, height: i32, margin: i32,
 /// The card has a narrow caption; keep the full metric name for the detail view.
 pub(crate) const DAILY_TITLE: &str = "Tokens de hoje sem leitura de cache";
 
+pub(crate) const WEIGHTED_TITLE: &str = "Hoje · ponderado estimado";
+pub(crate) const GROSS_TITLE: &str = "Hoje · bruto com cache";
+
 fn daily_metric<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
     let caption = match title {
-        DAILY_TITLE => "Tokens hoje",
+        DAILY_TITLE => "Hoje · sem leitura",
+        WEIGHTED_TITLE => "Hoje · ponderado",
+        GROSS_TITLE => "Hoje · bruto",
         other => other.trim_end_matches(':'),
     };
     let value = match text.lines().next().map(str::trim) {
         None | Some("" | "-" | "—") => "Indisponível",
         Some(value) => value,
     };
-    let value = if title == DAILY_TITLE {
+    let value = if title == WEIGHTED_TITLE { value.strip_suffix(" equiv.").unwrap_or(value) } else if title == DAILY_TITLE || title == GROSS_TITLE {
         value.strip_suffix(" tokens").or_else(|| value.strip_suffix(" token")).unwrap_or(value)
     } else { value };
     (caption, value)
@@ -2733,7 +2738,9 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
             let cycle = inputs.today_text.lines().nth(1).unwrap_or_default();
             let area = &layout.today_title_rect;
             let short_caption = match inputs.today_title.as_str() {
-                DAILY_TITLE => "Hoje",
+                DAILY_TITLE => "Sem leitura",
+                GROSS_TITLE => "Bruto",
+                WEIGHTED_TITLE => "Ponderado",
                 _ => caption,
             };
             let caption = if measure_text_w(hdc, caption, layout.small_font_px, FW_SEMIBOLD.0 as i32)
@@ -3223,7 +3230,7 @@ mod metric_layout_tests {
     fn daily_metric_uses_one_unit_and_separates_missing_and_api_readings() {
         assert_eq!(
             daily_metric(DAILY_TITLE, "356.507 tokens\n7d · estimativa"),
-            ("Tokens hoje", "356.507")
+            ("Hoje · sem leitura", "356.507")
         );
         assert_eq!(daily_metric("Consumo da API:", "18 min"), ("Consumo da API", "18 min"));
         assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0");

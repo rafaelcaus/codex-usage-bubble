@@ -5,6 +5,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
 
 use crate::bubble::DEFAULT_BUBBLE_SIZE;
+use crate::preferences::TokenMetric;
 use crate::usage::ProviderId;
 
 // 140px matches MIN_BUBBLE_SIZE — a saved top-left a few px past the work-area
@@ -139,6 +140,8 @@ pub struct Settings {
     pub claude_api: crate::external_usage::ApiConfig,
     #[serde(default = "default_visible_sections")]
     pub visible_sections: u8,
+    #[serde(default, deserialize_with = "deserialize_token_metric")]
+    pub token_metric: TokenMetric,
     #[serde(default)]
     pub compact_mode: bool,
     /// 0 = Anéis, 1 = Barras, 2 = Faixa.
@@ -168,6 +171,11 @@ pub struct Settings {
     pub only_over_chatgpt: bool,
 }
 
+fn deserialize_token_metric<'de, D: serde::Deserializer<'de>>(input: D) -> Result<TokenMetric, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 fn deserialize_widget_view<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u8, D::Error> {
     let value = serde_json::Value::deserialize(input)?;
     Ok(value.as_u64().filter(|&n| n <= 2).unwrap_or(0) as u8)
@@ -183,6 +191,7 @@ impl Default for Settings {
             codex_api: Default::default(),
             claude_api: Default::default(),
             visible_sections: default_visible_sections(),
+            token_metric: TokenMetric::default(),
             show_claude_code: default_show_claude(),
             compact_mode: false,
             widget_view: 0,
@@ -271,6 +280,30 @@ fn migrate_hourly_updates(settings:&mut Settings)->bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_metric_defaults_to_weighted_without_resetting_other_preferences() {
+        assert_eq!(Settings::default().token_metric, TokenMetric::Weighted);
+        let legacy: Settings = serde_json::from_str(r#"{"visible_sections":7}"#).unwrap();
+        assert_eq!(legacy.token_metric, TokenMetric::Weighted);
+        assert_eq!(legacy.visible_sections, 7);
+        for invalid in ["null", "3", r#""unknown""#] {
+            let json = format!(r#"{{"token_metric":{invalid},"widget_view":2}}"#);
+            let restored: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.token_metric, TokenMetric::Weighted);
+            assert_eq!(restored.widget_view, 2);
+        }
+    }
+
+    #[test]
+    fn token_metric_roundtrips_for_every_choice() {
+        for token_metric in [TokenMetric::Weighted, TokenMetric::Net, TokenMetric::Gross] {
+            let settings = Settings { token_metric, ..Settings::default() };
+            let json = serde_json::to_string(&settings).unwrap();
+            let restored: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.token_metric, token_metric);
+        }
+    }
 
     #[test]
     fn widget_view_roundtrips_and_invalid_values_preserve_other_settings() {

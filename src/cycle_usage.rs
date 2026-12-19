@@ -33,6 +33,9 @@ impl Cycle {
 struct Reading {
     cycle: Cycle,
     sample: Option<(u64, crate::models::Totals)>,
+    partial: bool,
+    paired: bool,
+    gross: Option<u64>,
 }
 
 #[derive(Default)]
@@ -62,14 +65,31 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
                     else {
                         continue;
                     };
-                    let tokens = if ProviderId::LIVE_USAGE[provider] == ProviderId::Claude {
-                        claude.sample(cycle.start, now)
+                    let is_claude = ProviderId::LIVE_USAGE[provider] == ProviderId::Claude;
+                    let name = if is_claude { "claude" } else { "codex" };
+                    let from = DateTime::<Local>::from(cycle.start);
+                    let to = DateTime::<Local>::from(now);
+                    let (records, gap) = crate::ledger::local_days(name,from.date_naive(),to.date_naive());
+                    let synced = crate::pc_sync::enabled();
+                    let merged = if synced {
+                        crate::pc_sync::cycle(name,records.clone(),from.timestamp_millis(),to.timestamp_millis())
+                    } else {None};
+                    let paired = merged.is_some();
+                    let (stats, totals) = merged.unwrap_or_else(|| crate::ledger::range_provider(records,from.timestamp_millis(),to.timestamp_millis(),is_claude));
+                    let partial = gap || stats.partial || stats.inconsistent || (synced && !paired);
+                    // Transcripts can predate the first journal. Never add their
+                    // totals to journal totals or a peer's already merged data.
+                    let fallback = gap && !paired && stats.count==0;
+                    let sample = if fallback {
+                        if is_claude { claude.sample(cycle.start,now) } else { codex.sample(cycle.start,now) }.ok().flatten()
+                    } else if stats.inconsistent || (stats.count==0 && partial) {
+                        None
                     } else {
-                        codex.sample(cycle.start, now)
+                        stats.net.map(|n| (n,totals))
                     };
                     result[provider][slot] = Some(Reading {
-                        cycle,
-                        sample: tokens.ok().flatten(),
+                        cycle, sample, paired, partial,
+                        gross: (!fallback && !stats.inconsistent && (stats.count>0 || !partial)).then_some(stats.gross),
                     });
                 }
             }
@@ -96,6 +116,7 @@ pub fn lines(
     provider: ProviderId,
     windows: UsageWindows,
     weekly_observed_at: Option<SystemTime>,
+    observed_at: Option<SystemTime>,
 ) -> (Vec<String>, Option<String>) {
     let Some(index) = ProviderId::LIVE_USAGE.iter().position(|&id| id == provider) else {
         return (Vec::new(), None);
@@ -128,6 +149,8 @@ pub fn lines(
             .filter(|reading| reading.cycle == cycle);
         let sample = reading.and_then(|reading| reading.sample.as_ref());
         let label = window.label();
+        let paired = reading.is_some_and(|r| r.paired);
+        let incomplete = reading.is_none_or(|r| r.partial);
         let amount = match sample {
             Some((tokens, _)) => format!("{} sem leitura de cache", format_tokens(*tokens)),
             None if reading.is_none() => "aguardando leitura".into(),
@@ -140,7 +163,18 @@ pub fn lines(
         } else {
             "desde o reset"
         };
-        lines.push(format!("{label} {period} · {amount}"));
+        let scope = if paired { "PCs sincronizados" } else { "Este PC" };
+        let coverage = if incomplete { " · parcial" } else { "" };
+        lines.push(format!("{label} · {scope}{coverage}"));
+        lines.push(format!("{period} · {amount}"));
+        if let Some(n)=reading.and_then(|r| r.gross) {
+            lines.push(format!("Com cache · {} tokens", format_tokens(n)));
+        }
+        let observed = if cycle.duration_secs == 604800 { weekly_observed_at.or(observed_at) } else { observed_at };
+        let units = sample.and_then(|(_,t)| t.estimate(provider));
+        if reading.is_some() && observed.is_some() {
+            crate::calibration::track(provider,*window,units,paired,incomplete,observed);
+        }
         if partial {
             lines.push("Parcial · horário exato do ajuste desconhecido".into());
         }
@@ -149,13 +183,13 @@ pub fn lines(
                 let value = format_tokens(units);
                 lines.push(format!("Estimativa do ciclo ≈ {value} equiv."));
                 if card.is_none() {
-                    let marker = if partial { " parcial" } else { "" };
+                    let marker = if partial || incomplete { " parcial" } else { "" };
                     card = Some(format!("{label}{marker} · {value} equiv."));
                 }
-                let ratio = crate::calibration::observe(provider, *window, units);
-                lines.push(
-                    ratio.unwrap_or_else(|| "Calibrando · mínimo de 3 pontos percentuais".into()),
-                );
+                if !incomplete && observed.is_some_and(|t| now.duration_since(t).unwrap_or_default() < Duration::from_secs(180)) {
+                    let ratio = crate::calibration::observe(provider, *window, units, paired, incomplete);
+                    lines.push(ratio.unwrap_or_else(|| "Calibrando · mínimo de 3 pontos percentuais".into()));
+                }
             }
         }
         let minutes = now

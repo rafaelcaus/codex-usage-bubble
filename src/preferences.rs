@@ -29,6 +29,9 @@ const SYNC_TIMER: usize = 71;
 const NAV: u16 = 1000;
 const VIEW: u16 = 1010;
 const VIEW_END: u16 = VIEW + 2;
+const TOKEN_METRIC: u16 = 163;
+const INFO_ROW_STEP: i32 = 34;
+const INFO_CARD_BOTTOM: i32 = 122 + 5 * INFO_ROW_STEP + 2;
 const PAGE_ACCOUNTS: i32 = 2;
 const API_PAGE: i32 = 3;
 const LOGIN_PAGE: i32 = API_PAGE + 2;
@@ -99,6 +102,21 @@ const UPDATES: [Option<u64>; 4] = [Some(86400), Some(3600), Some(604800), None];
 const PERIODS: [u64; 4] = [0, 86400, 604800, 2592000];
 const UNITS_VALUES: [&str; 3] = ["tokens", "créditos", "requisições"];
 const HEADERS: [&str; 3] = ["bearer", "x-api-key", "none"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenMetric {
+    #[default]
+    Weighted,
+    Net,
+    Gross,
+}
+
+const TOKEN_METRICS: [(TokenMetric, &str); 3] = [
+    (TokenMetric::Weighted, "Ponderado (estimativa)"),
+    (TokenMetric::Net, "Sem leitura de cache"),
+    (TokenMetric::Gross, "Bruto com cache"),
+];
 
 #[derive(Clone, Copy)]
 struct Control {
@@ -632,7 +650,7 @@ fn build(h: HWND) {
     for (i, title) in [
         "Tempo até renovar a cota",
         "Segundo limite, quando disponível",
-        "Hoje sem leitura de cache",
+        "Tokens de hoje",
         "Média da conta em 7 dias (Codex)",
         "Resets disponíveis do Codex",
     ]
@@ -640,10 +658,16 @@ fn build(h: HWND) {
     .enumerate()
     {
         check(
-            h, title, 120 + i as u16, 34, 130 + i as i32 * 39, 412, 1,
+            h, title, 120 + i as u16, 34, 130 + i as i32 * INFO_ROW_STEP, 412, 1,
             s.visible_sections & (1 << i) != 0,
         );
     }
+    label(h, "Métrica de tokens", 20, INFO_CARD_BOTTOM + 14, 140, 1, true);
+    combo(
+        h, TOKEN_METRIC, &TOKEN_METRICS.map(|(_, label)| label),
+        TOKEN_METRICS.iter().position(|&(metric, _)| metric == s.token_metric).unwrap_or(0),
+        168, INFO_CARD_BOTTOM + 11, 292, 1,
+    );
 
     child(h, "STATIC", "Fonte dos limites", 0, WINDOW_STYLE(0), 20, 99, 400, 18, PAGE_ACCOUNTS, 1, 1);
     for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
@@ -1023,6 +1047,9 @@ fn save(h: HWND) {
     s.bubble_size_logical = SIZES[selected(h, 160).min(5)];
     s.poll_interval_ms = POLLS[selected(h, 161).min(3)];
     s.update_check_interval_secs = UPDATES[selected(h, 162).min(3)];
+    s.token_metric = TOKEN_METRICS.get(selected(h, TOKEN_METRIC))
+        .map(|&(metric, _)| metric)
+        .unwrap_or_default();
     s.codex_api = api[0].clone();
     s.claude_api = api[1].clone();
     apply(s, startup);
@@ -1090,7 +1117,7 @@ unsafe fn dialog_background(h: HWND, dc: HDC) {
     FillRect(dc,&RECT{left:x(20),right:x(460),top:footer,bottom:footer+1},brush);
     let saved=SaveDC(dc);
     let _=IntersectClipRect(dc,0,px(CONTENT_TOP),rect.right,footer);
-    let mut card=if page==0 {bounds(20,97,460,197)} else {bounds(20,122,460,if page==1 {319}else{210})};
+    let mut card=if page==0 {bounds(20,97,460,197)} else {bounds(20,122,460,if page==1 {INFO_CARD_BOTTOM}else{210})};
     let scroll=if page==PAGE_ACCOUNTS{0}else{offset};
     card.top-=scroll;
     card.bottom-=scroll;
@@ -1104,7 +1131,7 @@ unsafe fn dialog_background(h: HWND, dc: HDC) {
         rounded(dc, views, px(16), CARD, CARD);
     } else {
         for i in 0..if page==1 {4}else{1} {
-            let y=px(if page==1 {162+i*39}else{166})-scroll;
+            let y=px(if page==1 {123+(i+1)*INFO_ROW_STEP}else{166})-scroll;
             FillRect(dc,&RECT{left:x(34),right:x(446),top:y,bottom:y+1},brush);
         }
     }
@@ -1466,6 +1493,35 @@ mod tests {
             }
         }
         command(h,CANCEL);
+    }
+
+    #[test]
+    fn token_metric_is_visible_on_information_and_applies_only_on_save() {
+        static SAVED: Mutex<Option<TokenMetric>> = Mutex::new(None);
+        let _serial = TEST_DIALOG.lock().unwrap();
+        let open = |token_metric| {
+            let s = Settings { token_metric, ..Settings::default() };
+            let h = create(s, false, |s, _| {
+                *SAVED.lock().unwrap() = Some(s.token_metric);
+            }, action).unwrap();
+            assert!(!control_shown(h, TOKEN_METRIC));
+            command(h, NAV + 1);
+            assert!(control_shown(h, TOKEN_METRIC));
+            h
+        };
+        let h = open(TokenMetric::Weighted);
+        select(h, TOKEN_METRIC, 2);
+        command(h, CANCEL);
+        assert_eq!(*SAVED.lock().unwrap(), None);
+        for (index, (metric, _)) in TOKEN_METRICS.into_iter().enumerate() {
+            let h = open(metric);
+            assert_eq!(selected(h, TOKEN_METRIC), index);
+            let next = (index + 1) % TOKEN_METRICS.len();
+            select(h, TOKEN_METRIC, next);
+            command(h, NAV);
+            command(h, SAVE);
+            assert_eq!(*SAVED.lock().unwrap(), Some(TOKEN_METRICS[next].0));
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+mod history;
 mod peers;
 mod wire;
 
@@ -20,8 +21,10 @@ mod wire;
 // alias (Claude). They cannot safely be unioned with per-response V2 data.
 // V2 carries the response AND its aliases atomically, including adjacent-day
 // observations. Only the destination ledger assigns the reconciled event a day.
-const VERSION: u8 = 2;
-const DIRECTORY: &str = "WidgetClaudeCodex-v2";
+// V3 adds only allowlisted labels for weighted and free usage. Pseudonyms
+// stay stable across versions. Do not combine V2 and V3 snapshots.
+const VERSION: u8 = 3;
+const DIRECTORY: &str = "WidgetClaudeCodex-v3";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +60,8 @@ mod packed {
         bool,
         bool,
         bool,
+        I,
+        I,
     );
 
     pub(super) fn serialize<S: Serializer>(
@@ -79,6 +84,8 @@ mod packed {
                 r.legacy,
                 r.partial,
                 r.inconsistent,
+                &r.model,
+                &r.speed,
             ))?;
         }
         seq.end()
@@ -105,6 +112,8 @@ mod packed {
                         legacy,
                         partial,
                         inconsistent,
+                        model,
+                        speed,
                     )| Record {
                         id,
                         aliases,
@@ -119,7 +128,8 @@ mod packed {
                         legacy,
                         partial,
                         inconsistent,
-                        ..Default::default()
+                        model,
+                        speed,
                     },
                 )
                 .collect(),
@@ -132,9 +142,7 @@ impl Sample {
         self.version == VERSION
             && matches!(self.provider.as_str(), "codex" | "claude")
             && self.records.iter().all(|r| {
-                r.model.is_empty()
-                    && r.speed.is_empty()
-                    && r.valid_wire()
+                r.valid_wire()
                     && chrono::DateTime::from_timestamp_millis(r.at).is_some_and(|at| {
                         (at.with_timezone(&Local).date_naive() - self.day)
                             .num_days()
@@ -164,7 +172,7 @@ pub struct Total {
 struct State {
     folder: Option<PathBuf>,
     link: Option<Link>,
-    remote: Vec<Sample>,
+    history: history::History,
     incompatible: bool,
     connected: Option<std::time::Instant>,
     pending: HashMap<&'static str, Sample>,
@@ -177,6 +185,22 @@ fn state() -> &'static Mutex<State> {
 pub fn enabled() -> bool {
     let s = state().lock().unwrap();
     s.folder.is_some() || s.link.is_some()
+}
+/// Called by the cycle worker with local, already pseudonymized ledger rows.
+pub fn cycle(
+    provider: &str,
+    local: Vec<Record>,
+    from_ms: i64,
+    to_ms: i64,
+) -> Option<(Stats, crate::models::Totals)> {
+    let history = {
+        let s = state().lock().unwrap();
+        if s.incompatible || (s.folder.is_none() && s.link.is_none()) {
+            return None;
+        }
+        s.history.clone()
+    };
+    history.cycle(provider, local, from_ms, to_ms, Local::now())
 }
 pub fn latest(provider: &str) -> Option<Total> {
     let s = state().lock().unwrap();
@@ -205,11 +229,13 @@ fn sample(
     partial: bool,
     inconsistent: bool,
 ) -> Sample {
-    // Never transmit a model or other free text. IDs are stable pseudonyms
-    // created by the ledger, checked again before either transport writes.
+    // Never transmit arbitrary text or assume a standard rate for an
+    // unrecognized speed. Both transports revalidate pseudonyms and labels.
     for r in &mut records {
-        r.model.clear();
-        r.speed.clear();
+        if !crate::models::wire_labels_valid(&r.model, &r.speed) {
+            r.model.clear();
+            r.speed.clear();
+        }
     }
     records.sort_unstable_by(|a, b| a.id.cmp(&b.id).then(a.at.cmp(&b.at)));
     Sample {
@@ -246,6 +272,24 @@ fn valid_key(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// Warn on either side of a disputed day/reset even when the reconciliation
+// moves the count away. Codex interval memberships aren't response aliases.
+fn disputed(records: &[Record], provider: &str, inside: impl Fn(&Record) -> bool) -> bool {
+    let mut positions = HashMap::new();
+    for r in records.iter().filter(|r| !r.provisional && !r.legacy) {
+        let included = inside(r);
+        for id in std::iter::once(&r.id).chain(r.aliases.iter().filter(|_| provider == "claude")) {
+            if positions
+                .insert(id, included)
+                .is_some_and(|old| old != included)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn merge(samples: &[Sample], includes_local: bool) -> Option<Total> {
     let first = samples.first()?;
     if samples
@@ -256,32 +300,19 @@ fn merge(samples: &[Sample], includes_local: bool) -> Option<Total> {
     }
     // Do not select the largest session or split provisional data before
     // merging aliases. Use the same normalization and choices as the reader.
-    let records = samples
+    let records: Vec<_> = samples
         .iter()
         .flat_map(|s| s.records.iter().cloned())
         .collect();
-    // A peer timestamp is an observation, not proof of a second completion.
-    // Warn on both disputed dates even when reconciliation moves the count away.
-    let mut dates = HashMap::new();
-    let mut disputed = false;
-    for r in samples
-        .iter()
-        .flat_map(|s| s.records.iter())
-        .filter(|r| !r.provisional && !r.legacy)
-    {
-        let date = r.day()?;
-        for id in
-            std::iter::once(&r.id).chain(r.aliases.iter().filter(|_| first.provider == "claude"))
-        {
-            if let Some(old) = dates.insert(id, date) {
-                disputed |= date != old && (date == first.day || old == first.day);
-            }
-        }
-    }
-    let mut stats = crate::ledger::summarize(records, first.day);
+    let disputed = disputed(&records, &first.provider, |r| r.day() == Some(first.day));
+    let mut stats =
+        crate::ledger::summarize_provider(records, first.day, first.provider == "claude");
     stats.partial |= disputed;
     stats.partial |= samples.iter().any(|s| s.partial);
     stats.inconsistent |= samples.iter().any(|s| s.inconsistent);
+    if stats.inconsistent {
+        stats.weighted = None;
+    }
     Some(Total {
         pcs: samples.len(),
         includes_local,
@@ -326,28 +357,28 @@ fn read_folder_sample(data: &[u8]) -> Option<Sample> {
     sample.valid().then_some(sample)
 }
 
-// V1 days stay on disk for the old installation. Warn only for other
-// devices that have not already supplied V2 for this day and provider.
+// Leave old snapshots alone. Warn only for devices without a V3 sample.
 fn legacy_devices(
     folder: &Path,
     day: NaiveDate,
     provider: &str,
     devices: &HashSet<String>,
 ) -> bool {
-    let dir = folder
-        .join("WidgetClaudeCodex-v1")
-        .join(day.to_string())
-        .join(provider);
-    fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|item| {
-            let path = item.path();
-            path.extension().and_then(|s| s.to_str()) == Some("json")
-                && path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|id| valid_key(id) && !devices.contains(id))
+    ["WidgetClaudeCodex-v1", "WidgetClaudeCodex-v2"]
+        .iter()
+        .any(|version| {
+            let dir = folder.join(version).join(day.to_string()).join(provider);
+            fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|item| {
+                    let path = item.path();
+                    path.extension().and_then(|s| s.to_str()) == Some("json")
+                        && path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|id| valid_key(id) && !devices.contains(id))
+                })
+            })
         })
-    })
 }
 
 fn exchange(
@@ -357,7 +388,11 @@ fn exchange(
     device: &str,
     local: Option<&Sample>,
     now: i64,
+    history: &mut history::History,
 ) -> Option<Total> {
+    let today = chrono::DateTime::from_timestamp(now, 0)?
+        .with_timezone(&Local)
+        .date_naive();
     if !folder.is_dir() {
         return None;
     }
@@ -385,13 +420,17 @@ fn exchange(
                     && old.records == s.records
                     && old.partial == s.partial
                     && old.inconsistent == s.inconsistent
-                    && now.abs_diff(old.at) < 110
+                    && (now.abs_diff(old.at) < 110
+                        || day < today
+                            && old.at > 0
+                            && chrono::DateTime::from_timestamp(old.at, 0)
+                                .is_some_and(|dt| dt.with_timezone(&Local).date_naive() > day))
             });
         if !unchanged {
             replace(&file, &data).ok()?;
         }
     }
-    let mut samples = Vec::new();
+    let mut observed = HashMap::new();
     let mut size = 0;
     let mut devices = HashSet::new();
     for item in fs::read_dir(&dir).ok()? {
@@ -402,7 +441,7 @@ fn exchange(
         }
         if !valid_key(path.file_stem()?.to_str()?)
             || !item.file_type().ok()?.is_file()
-            || samples.len() >= 32
+            || observed.len() >= 32
         {
             return None;
         }
@@ -412,14 +451,35 @@ fn exchange(
             return None;
         }
         let s = read_folder_sample(&data)?;
-        if s.provider != provider || s.day != day || s.at > now + 300 || s.at < now - 90000 {
+        if s.provider != provider
+            || s.day != day
+            || s.at > now + 300
+            || s.at < now - 9 * 86400
+            || (day == today && s.at < now - 90000)
+        {
             return None;
         }
-        devices.insert(path.file_stem()?.to_str()?.to_ascii_lowercase());
-        samples.push(s);
+        let id = path.file_stem()?.to_str()?.to_ascii_lowercase();
+        if !devices.insert(id.clone()) {
+            return None;
+        }
+        observed.insert(id, s);
     }
+    let local = observed.remove(device);
+    let legacy = legacy_devices(folder, day, provider, &devices);
+    if legacy {
+        for sample in observed.values_mut() {
+            sample.partial = true;
+        }
+    }
+    history.update(provider, day, today, observed);
+    if day != today {
+        return None;
+    }
+    let mut samples = history.samples(provider, day);
+    samples.extend(local);
     let mut total = merge(&samples, devices.contains(device))?;
-    total.stats.partial |= legacy_devices(folder, day, provider, &devices);
+    total.stats.partial |= legacy;
     Some(total)
 }
 pub fn start(notify: impl Fn() + Send + 'static) {
@@ -440,18 +500,19 @@ pub fn start(notify: impl Fn() + Send + 'static) {
         "widget-device/{pc}/{}",
         std::env::var("USERNAME").unwrap_or_default()
     ));
+    let mut rotation = history::Rotation::default();
     std::thread::spawn(move || loop {
         let folder = state().lock().unwrap().folder.clone();
         if let Some(folder) = folder {
             let now = Local::now();
             let day = now.date_naive();
             for provider in ["codex", "claude"] {
-                let local = {
+                let (local, mut history) = {
                     let mut s = state().lock().unwrap();
                     if s.folder.as_ref() != Some(&folder) {
                         break;
                     }
-                    s.pending.remove(provider)
+                    (s.pending.remove(provider), s.history.clone())
                 };
                 let result = exchange(
                     &folder,
@@ -460,13 +521,47 @@ pub fn start(notify: impl Fn() + Send + 'static) {
                     &device,
                     local.as_ref(),
                     now.timestamp(),
+                    &mut history,
                 );
+                let result = result.or_else(|| {
+                    history.update(provider, day, day, HashMap::new());
+                    let mut samples = history.samples(provider, day);
+                    if samples.is_empty() {
+                        return None;
+                    }
+                    let local = local.filter(|v| v.day == day);
+                    let includes_local = local.is_some();
+                    samples.extend(local);
+                    merge(&samples, includes_local).map(|mut total| {
+                        total.stats.partial = true;
+                        total
+                    })
+                });
                 let mut s = state().lock().unwrap();
                 if s.folder.as_ref() == Some(&folder) {
+                    s.history = history;
                     s.view.insert(provider, (day, result));
                 }
             }
             notify();
+            let (provider, date) = rotation.next(day);
+            let local = history::archived(provider, date);
+            let mut snapshot = state().lock().unwrap().clone();
+            if snapshot.folder.as_ref() == Some(&folder) {
+                exchange(
+                    &folder,
+                    provider,
+                    date,
+                    &device,
+                    local.as_ref(),
+                    now.timestamp(),
+                    &mut snapshot.history,
+                );
+                let mut s = state().lock().unwrap();
+                if s.folder.as_ref() == Some(&folder) {
+                    s.history = snapshot.history;
+                }
+            }
         }
         std::thread::sleep(Duration::from_secs(if enabled() { 30 } else { 2 }));
     });
@@ -495,7 +590,7 @@ pub fn configure(owner: windows::Win32::Foundation::HWND, tailscale: bool) {
             return;
         }
         for peer in peers {
-            let answer=message(&format!("Conectar a {} pelo Tailscale? Escolha o PC que recebe conexões. Os dois widgets trocarão contadores diários do Claude e Codex, horários e identificadores codificados, sem conversas ou chaves. Use as mesmas contas e fuso.",peer.name),MB_YESNOCANCEL|MB_DEFBUTTON2);
+            let answer=message(&format!("Conectar a {} pelo Tailscale? Escolha o PC que recebe conexões. Os dois widgets trocarão contadores diários do Claude e Codex, modelos e velocidades reconhecidos, horários e identificadores codificados, sem conversas ou chaves. Os PCs guardarão amostras para os ciclos. Use as mesmas contas e fuso.",peer.name),MB_YESNOCANCEL|MB_DEFBUTTON2);
             if answer == IDCANCEL {
                 return;
             }
@@ -531,7 +626,7 @@ pub fn configure(owner: windows::Win32::Foundation::HWND, tailscale: bool) {
         }
         None
     } else {
-        if message("Escolha a mesma pasta privada sincronizada nos seus PCs, com as mesmas contas e o mesmo fuso. O widget grava contagens diárias, horário e identificadores codificados de sessões e solicitações do Codex e Claude, inclusive com cartão oculto. Quem acessar a pasta poderá ler esses dados. Não inclui conversas nem chaves. Continuar?",MB_YESNO|MB_DEFBUTTON2)!=IDYES{return}
+        if message("Escolha a mesma pasta privada sincronizada nos seus PCs, com as mesmas contas e o mesmo fuso. O widget grava contagens diárias, modelos e velocidades reconhecidos, horário e identificadores codificados de sessões e solicitações do Codex e Claude, inclusive com cartão oculto. Quem acessar a pasta poderá ler esses dados. Os PCs guardarão amostras para os ciclos. Não inclui conversas nem chaves. Continuar?",MB_YESNO|MB_DEFBUTTON2)!=IDYES{return}
         unsafe fn pick(owner: windows::Win32::Foundation::HWND) -> windows::core::Result<PathBuf> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -614,7 +709,15 @@ mod tests {
             assert!(!data.contains("sensitive-session-id"));
             assert!(!data.contains("private-model"));
             let read = |device: &str, local: Option<&Sample>| {
-                exchange(&root, provider, day, device, local, now)
+                exchange(
+                    &root,
+                    provider,
+                    day,
+                    device,
+                    local,
+                    now,
+                    &mut history::History::default(),
+                )
             };
             let empty = sample(provider, day, vec![], false, false);
             let legacy = root
@@ -637,7 +740,16 @@ mod tests {
             assert_eq!((total.pcs, total.net, total.gross), (2, Some(25), 2300));
             assert!(!total.stats.partial);
             assert_eq!(read(&a, None).unwrap(), total);
-            assert!(exchange(&root, provider, day.succ_opt().unwrap(), &a, None, now).is_none());
+            assert!(exchange(
+                &root,
+                provider,
+                day.succ_opt().unwrap(),
+                &a,
+                None,
+                now,
+                &mut history::History::default()
+            )
+            .is_none());
             let path = root
                 .join(DIRECTORY)
                 .join(day.to_string())
@@ -741,6 +853,8 @@ mod tests {
     fn two_days_of_large_samples_fit_frame() {
         let day = Local::now().date_naive();
         let mut r = record("A", 194398, 190035);
+        r.model = "claude-opus-5-5".into();
+        r.speed = "fast".into();
         r.aliases.push(key("message"));
         r.write = Some(2667);
         r.output = Some(1694);
@@ -749,6 +863,27 @@ mod tests {
         let data = serde_json::to_vec(&[s]).unwrap();
         assert!(data.len() as u64 <= MAX);
         eprintln!("40000 packed rows: {} bytes", data.len());
+    }
+
+    #[test]
+    fn claude_weights_include_cache_write_ttl_once_and_unknown_labels_are_scrubbed() {
+        let day = Local::now().date_naive();
+        let mut r = record("same", 100, 20);
+        r.model = "claude-opus-5-5".into();
+        r.speed = "fast".into();
+        r.write = Some(20);
+        r.write60 = Some(8);
+        let s = sample("claude", day, vec![r.clone()], false, false);
+        let copy = read_folder_sample(&serde_json::to_vec(&s).unwrap()).unwrap();
+        let stats = merge(&[s, copy], true).unwrap().stats;
+        // (60 fresh + 1 cached + 15 short write + 16 long write) * 2.
+        assert_eq!((stats.count, stats.weighted), (1, Some(184)));
+        r.speed = "private-speed".into();
+        let unknown = sample("claude", day, vec![r], false, false);
+        assert!(!serde_json::to_string(&unknown)
+            .unwrap()
+            .contains("private-speed"));
+        assert_eq!(merge(&[unknown], true).unwrap().stats.weighted, None);
     }
 
     #[test]
@@ -830,10 +965,7 @@ fn refresh_pair(snapshot: &State, provider: &'static str) {
     if s.link == snapshot.link
         && !s.incompatible
         && same(s.pending.get(provider), snapshot.pending.get(provider))
-        && same(
-            s.remote.iter().find(|a| a.provider == provider),
-            snapshot.remote.iter().find(|a| a.provider == provider),
-        )
+        && s.history.revision == snapshot.history.revision
     {
         s.view.insert(provider, (now.date_naive(), result));
     }
@@ -843,8 +975,10 @@ fn paired_total(s: &State, provider: &str, now: chrono::DateTime<Local>) -> Opti
     let valid = |v: &&Sample| {
         v.day == now.date_naive() && v.provider == provider && v.at <= now.timestamp() + 60
     };
-    let remote = s.remote.iter().find(valid)?;
-    let mut samples = vec![remote.clone()];
+    let mut samples = s.history.samples(provider, now.date_naive());
+    if samples.is_empty() {
+        return None;
+    }
     if let Some(local) = s.pending.get(provider).filter(valid) {
         samples.push(local.clone());
     }
@@ -856,13 +990,34 @@ fn run_link() {
     use std::time::Instant;
     const PORT: u16 = 47629;
     let mut bound = None;
+    let mut rotation = history::Rotation::default();
+    let mut loaded = None;
     loop {
         let link = state().lock().unwrap().link.clone();
         let Some(link) = link else {
             bound = None;
+            loaded = None;
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
+        let root = history::cache(&link);
+        if loaded.as_ref() != Some(&link) {
+            let history = root
+                .as_deref()
+                .map(|dir| history::History::restore(dir, Local::now()))
+                .unwrap_or_default();
+            let mut s = state().lock().unwrap();
+            if s.link.as_ref() != Some(&link) {
+                continue;
+            }
+            s.history = history;
+            let snapshot = s.clone();
+            drop(s);
+            for provider in ["codex", "claude"] {
+                refresh_pair(&snapshot, provider);
+            }
+            loaded = Some(link.clone());
+        }
         let Some(peer) = peers::list().into_iter().find(|p| p.id == link.peer_id) else {
             bound = None;
             std::thread::sleep(Duration::from_secs(10));
@@ -884,24 +1039,28 @@ fn run_link() {
         let begin = Instant::now();
         let mut local = Vec::new();
         let mut sampled = None::<Instant>;
+        let mut archive = None;
         while begin.elapsed().as_secs() < 60 {
-            {
+            if sampled.is_none_or(|at| at.elapsed().as_secs() >= 2) {
+                let now = Local::now();
+                let historical = archive.get_or_insert_with(|| {
+                    let (provider, day) = rotation.next(now.date_naive());
+                    history::archived(provider, day)
+                });
                 let s = state().lock().unwrap();
                 if s.link.as_ref() != Some(&link) {
                     break;
                 }
-                if sampled.is_none_or(|at| at.elapsed().as_secs() >= 2) {
-                    let now = Local::now();
-                    local = s
-                        .pending
-                        .values()
-                        .filter(|v| {
-                            v.day == now.date_naive() && now.timestamp().abs_diff(v.at) < 90
-                        })
-                        .cloned()
-                        .collect();
-                    sampled = Some(Instant::now());
-                }
+                local = s
+                    .pending
+                    .values()
+                    .filter(|v| v.day == now.date_naive() && now.timestamp().abs_diff(v.at) < 90)
+                    .cloned()
+                    .chain(historical.clone())
+                    .collect();
+                sampled = Some(Instant::now());
+            } else if state().lock().unwrap().link.as_ref() != Some(&link) {
+                break;
             }
             let reply = if let Some(listener) = &bound {
                 wire::serve_once(listener, peer.ip, &local)
@@ -909,17 +1068,24 @@ fn run_link() {
                 wire::client(SocketAddrV4::new(peer.ip, PORT), &local)
             };
             if let Ok(samples) = reply {
+                sampled = None;
+                archive = None;
                 let now = Local::now();
+                let mut history = {
+                    let s = state().lock().unwrap();
+                    if s.link.as_ref() != Some(&link) {
+                        break;
+                    }
+                    s.history.clone()
+                };
+                history.receive(samples, now, root.as_deref());
                 let mut s = state().lock().unwrap();
                 if s.link.as_ref() != Some(&link) {
                     break;
                 }
                 s.incompatible = false;
                 s.connected = Some(Instant::now());
-                s.remote = samples
-                    .into_iter()
-                    .filter(|v| v.day == now.date_naive() && now.timestamp().abs_diff(v.at) < 120)
-                    .collect();
+                s.history = history;
                 let snapshot = s.clone();
                 drop(s);
                 for provider in ["codex", "claude"] {
@@ -931,7 +1097,7 @@ fn run_link() {
                 if s.link.as_ref() == Some(&link) {
                     s.incompatible = true;
                     s.connected = None;
-                    s.remote.clear();
+                    s.history = Default::default();
                     s.view.clear();
                 }
             }
@@ -955,7 +1121,7 @@ mod paired_tests {
         let day = now.date_naive();
         for p in ["claude", "codex"] {
             let remote = sample(p, day, vec![record("same", 1000, 985)], false, false);
-            s.remote.push(remote.clone());
+            s.history.receive(vec![remote], now, None);
             assert_eq!(paired_total(&s, p, now).unwrap().net, Some(15));
             s.pending.insert(
                 p,

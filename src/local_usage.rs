@@ -260,6 +260,7 @@ pub fn diagnose() -> std::io::Result<()> {
 }
 struct Pending {
     id: String,
+    at: i64,
     usage: Counts,
     endpoint: Option<Counts>,
     index: Option<usize>,
@@ -277,7 +278,9 @@ struct Accumulator {
     reset: i64,
     // Per-file offsets only advance on newline. Pending pair state survives polls.
     pending: std::collections::VecDeque<Pending>,
-    pending_ids: HashSet<String>,
+    // Replaying a response can enrich its fields in the ledger, but cannot
+    // cover another snapshot, even after its first match or a counter reset.
+    seen_ids: HashSet<String>,
     records: Vec<Record>,
     gaps: Vec<(i64, Gap)>,
     malformed: bool,
@@ -396,6 +399,9 @@ impl Accumulator {
                 return;
             }
             let endpoint = Counts::parse(&p["thread_token_usage"]).ok();
+            if c.gross == 0 || !self.seen_ids.insert(id.to_owned()) {
+                return;
+            }
             // A contradictory thread endpoint rules out a reverse pairing.
             // Without an endpoint, a close match is only a provisional
             // exclusion. Never publish an alias based solely on proximity.
@@ -417,6 +423,7 @@ impl Accumulator {
                     let legacy = self.records.remove(i - 1);
                     if verified {
                         self.records[i - 1].aliases.push(legacy.id);
+                        self.records[i - 1].aliases.extend(legacy.aliases);
                     } else {
                         self.records[i - 1].partial = true;
                         self.gap(at, Gap::Unknown);
@@ -424,14 +431,21 @@ impl Accumulator {
                     return;
                 }
             }
-            if c.gross > 0 && self.pending_ids.insert(id.to_owned()) {
-                self.pending.push_back(Pending {
-                    id: id.to_owned(),
-                    usage: c,
-                    endpoint,
-                    index,
-                });
+            if self
+                .baseline
+                .zip(endpoint)
+                .is_some_and(|(b, t)| t.gross <= b.gross)
+            {
+                self.gap(at, Gap::ResetOrReplay);
+                return;
             }
+            self.pending.push_back(Pending {
+                id: id.to_owned(),
+                at,
+                usage: c,
+                endpoint,
+                index,
+            });
             return;
         }
 
@@ -460,7 +474,6 @@ impl Accumulator {
                 self.baseline = Some(total);
                 self.reset = at;
                 self.pending.clear();
-                self.pending_ids.clear();
                 self.gap(at, Gap::ResetOrReplay);
                 return;
             }
@@ -488,7 +501,11 @@ impl Accumulator {
         let gross = total.gross - previous.map_or(0, |prev| prev.gross);
         let session = self.session_id.as_deref().unwrap_or("unknown");
         let key = format!("legacy:{session}:{}:{at}:{}", self.reset, total.gross);
-        if !self.pending.is_empty() {
+        if self
+            .pending
+            .front()
+            .is_some_and(|p| p.endpoint.is_none_or(|end| end.gross <= total.gross))
+        {
             // A snapshot may cover a prefix of pending responses (delayed
             // delivery) or several distinct responses at once.
             let mut covered = Counts {
@@ -498,13 +515,23 @@ impl Accumulator {
                 ..Default::default()
             };
             let mut matched = 0;
+            let mut endpoint_conflict = false;
             for pending in &self.pending {
+                if pending.endpoint.is_some_and(|end| end.gross > total.gross) {
+                    break;
+                }
                 let Some(sum) = covered.plus(pending.usage) else {
                     self.gap(at, Gap::Inconsistent);
                     return;
                 };
                 covered = sum;
                 matched += 1;
+                if let Some(end) = pending.endpoint {
+                    endpoint_conflict |= previous.is_some_and(|base| {
+                        base.plus(covered)
+                            .is_none_or(|expected| !expected.agrees(end))
+                    }) || (end.gross == total.gross && !end.agrees(total));
+                }
                 if covered.gross >= gross
                     || (previous.is_none() && pending.endpoint.is_some_and(|t| t.agrees(total)))
                 {
@@ -513,7 +540,6 @@ impl Accumulator {
             }
             let tail = &self.pending[matched - 1];
             let usage = tail.usage;
-            let index = tail.index;
             let endpoint = tail.endpoint;
             let anchored = previous.is_some() || endpoint.is_some();
             // Only subtract known coverage, never import the full lifetime
@@ -526,14 +552,29 @@ impl Accumulator {
                 self.gap(at, Gap::Unknown);
                 return;
             }
-            let indices: Vec<_> = self
-                .pending
-                .iter()
-                .take(matched)
-                .filter_map(|p| p.index)
-                .collect();
+            let mut indices = Vec::with_capacity(matched);
             for pending in self.pending.drain(..matched) {
-                self.pending_ids.remove(&pending.id);
+                if let Some(i) = pending.index {
+                    indices.push(i);
+                } else if at >= self.since {
+                    // The response preceded the window but its snapshot did
+                    // not. Reconcile its archive before filtering by time.
+                    indices.push(self.records.len());
+                    self.records.push(Record {
+                        id: format!("response:{}", pending.id),
+                        at: pending.at,
+                        gross: pending.usage.gross,
+                        output: Some(pending.usage.output),
+                        read: pending.usage.read,
+                        write: pending.usage.write,
+                        reasoning: pending.usage.reasoning,
+                        ..Default::default()
+                    });
+                }
+            }
+            if endpoint_conflict && covered.gross != gross {
+                self.gap(at, Gap::Inconsistent);
+                return;
             }
             if let Some(extra) =
                 remainder.filter(|d| d.gross > 0 && last.is_some_and(|l| l.agrees(*d)))
@@ -541,7 +582,19 @@ impl Accumulator {
                 if !anchored {
                     self.gap(at, Gap::Unknown);
                 }
-                self.push(at, key, extra, true);
+                if previous.is_some() && indices.len() == matched {
+                    // A legacy-only copy reports the entire interval under
+                    // this key. Give the residual its own identity so it is
+                    // not confused with the full archived delta.
+                    if let Some(i) = self.push(at, format!("suffix:{key}"), extra, true) {
+                        indices.push(i);
+                        for i in indices {
+                            self.records[i].aliases.push(format!("interval:{key}"));
+                        }
+                    }
+                } else {
+                    self.push(at, key, extra, true);
+                }
                 return;
             }
             if covered.gross == gross
@@ -552,7 +605,8 @@ impl Accumulator {
                 let comparable = diff.or_else(|| {
                     (previous.is_none() && total.gross == covered.gross).then_some(total)
                 });
-                if comparable.is_some_and(|d| !d.agrees(covered))
+                if endpoint_conflict
+                    || comparable.is_some_and(|d| !d.agrees(covered))
                     || last.is_some_and(|l| l.gross == usage.gross && !l.agrees(usage))
                 {
                     // Equal gross alone does not establish any split. Preserve
@@ -578,7 +632,7 @@ impl Accumulator {
                     } else {
                         self.gap(at, Gap::Unknown);
                     }
-                } else if let Some(i) = index {
+                } else if let Some(&i) = indices.first() {
                     self.records[i].aliases.push(key);
                 }
                 return;
@@ -820,6 +874,9 @@ impl CycleCounter {
             return Ok(None);
         }
         let (stats, models) = batch.summarize(from, to);
+        if stats.inconsistent || stats.partial {
+            return Ok(None);
+        }
         self.models = models;
         Ok(stats.net)
     }
@@ -940,6 +997,15 @@ mod tests {
         value
     }
 
+    fn response_for(id: &str, snapshot: &serde_json::Value) -> serde_json::Value {
+        let info = &snapshot["payload"]["info"];
+        serde_json::json!({
+            "type": "token_usage_record", "timestamp": snapshot["timestamp"],
+            "payload": {"response_id": id, "usage": info["last_token_usage"],
+                        "thread_token_usage": info["total_token_usage"]}
+        })
+    }
+
     #[test]
     fn replaced_file_discards_the_old_cursor_even_when_larger() {
         let path =
@@ -975,6 +1041,7 @@ mod tests {
             described_event(100, [5, 10, 3], [5, 10, 3]),
             serde_json::json!({"type":"turn_context","payload":{"model":"second"}}),
             described_event(101, [5, 10, 3], [5, 10, 3]),
+            response_for("second", &described_event(102, [9, 12, 4], [4, 2, 1])),
             described_event(102, [9, 12, 4], [4, 2, 1]),
         ];
         fs::write(
@@ -1135,6 +1202,7 @@ mod tests {
             log(&[
                 parent.clone(),
                 context("first"),
+                response_for("parent-r", &described_event(101, [8, 10, 2], [8, 10, 2])),
                 described_event(101, [8, 10, 2], [8, 10, 2]),
             ]),
         )
@@ -1143,6 +1211,7 @@ mod tests {
             child,
             parent,
             context("second"),
+            response_for("child-r", &described_event(102, [2, 5, 1], [2, 5, 1])),
             described_event(102, [2, 5, 1], [2, 5, 1]),
         ]);
         fs::write(&child_path, &child_log).unwrap();
@@ -1258,13 +1327,14 @@ mod tests {
         let mut start_event = described_event(100, [44, 52, 14], [4, 2, 4]);
         start_event["timestamp"] = "1970-01-01T00:01:40.500Z".into();
         let header = serde_json::json!({"type":"session_meta","payload":{"id":"same-session"}});
-        let log = format!(
-            "{}\n{}\n{}\n{}\n",
-            header,
-            described_event(99, [40, 50, 10], [40, 50, 10]),
-            start_event,
-            described_event(120, [47, 62, 15], [3, 10, 1]),
-        );
+        let mut log = format!("{header}\n");
+        for (id, snapshot) in [
+            ("prior", described_event(99, [40, 50, 10], [40, 50, 10])),
+            ("start", start_event),
+            ("next", described_event(120, [47, 62, 15], [3, 10, 1])),
+        ] {
+            log.push_str(&format!("{}\n{snapshot}\n", response_for(id, &snapshot)));
+        }
         fs::write(&active, &log).unwrap();
         fs::write(&archived, &log).unwrap();
         let ts = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
@@ -1280,7 +1350,9 @@ mod tests {
         );
 
         let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
-        writeln!(file, "{}", described_event(125, [50, 70, 17], [3, 8, 2])).unwrap();
+        let snapshot = described_event(125, [50, 70, 17], [3, 8, 2]);
+        writeln!(file, "{}", response_for("appended", &snapshot)).unwrap();
+        writeln!(file, "{snapshot}").unwrap();
         drop(file);
         assert_eq!(
             counter.totals_in(&root, ts(120_000), ts(126_000)).unwrap(),
@@ -1759,5 +1831,129 @@ mod tests {
         a.ingest(&cumulative(101, 2));
         assert!(a.gaps.iter().any(|(_, g)| *g == Gap::Unknown));
         assert!(a.records.iter().all(|r| r.aliases.is_empty()));
+    }
+
+    #[test]
+    fn replay_cannot_claim_a_second_snapshot() {
+        let mut a = series();
+        a.ingest(&cumulative(99, 10));
+        a.ingest(&individual(100000, "A", 11));
+        a.ingest(&cumulative(101, 11));
+        a.ingest(&individual(100000, "A", 11));
+        a.ingest(&cumulative(102, 12));
+        let s = a.summary();
+        assert_eq!(
+            (s.gross, s.net, s.count, s.partial),
+            (20, Some(12), 2, true)
+        );
+        assert!(a.gaps.is_empty());
+        assert!(a.pending.is_empty());
+        assert!(a.records.last().unwrap().legacy);
+    }
+
+    #[test]
+    fn future_endpoint_waits_for_its_own_snapshot_despite_equal_deltas() {
+        let mut a = series();
+        a.ingest(&cumulative(99, 10));
+        a.ingest(&individual(100000, "B", 12));
+        a.ingest(&cumulative(101, 11));
+        assert_eq!(a.pending.len(), 1);
+        assert!(a.records[1].aliases.is_empty());
+        a.ingest(&cumulative(102, 12));
+        assert_eq!(a.records[1].aliases, ["legacy:T:0:102000:120"]);
+        assert_eq!(a.summary().net, Some(12));
+        assert!(a.gaps.is_empty());
+    }
+
+    #[test]
+    fn a_disputed_endpoint_cannot_create_an_alias() {
+        let mut a = series();
+        a.ingest(&cumulative(99, 10));
+        let mut event = individual(100000, "A", 11);
+        event["payload"]["thread_token_usage"]["cached_input_tokens"] = 43.into();
+        a.ingest(&event);
+        a.ingest(&cumulative(101, 11));
+        let s = a.summary();
+        assert_eq!((s.gross, s.net, s.inconsistent), (10, None, true));
+        assert!(a.records[1].aliases.is_empty());
+    }
+
+    #[test]
+    fn archived_full_delta_does_not_duplicate_a_modern_prefix_and_legacy_suffix() {
+        let mut live = series();
+        let mut copy = series();
+        for log in [&mut live, &mut copy] {
+            log.ingest(&described_event(99, [100, 0, 0], [10, 0, 0]));
+        }
+        let mut event = modern(100, "A", 10);
+        event["payload"]["thread_token_usage"] = modern(100, "", 110)["payload"]["usage"].clone();
+        live.ingest(&event);
+        for log in [&mut live, &mut copy] {
+            log.ingest(&described_event(101, [115, 0, 0], [5, 0, 0]));
+        }
+        let mut rows = live.records.clone();
+        rows.extend(copy.records.clone());
+        for _ in 0..2 {
+            rows.reverse();
+            let s = crate::ledger::summarize_range(rows.clone(), 100000, 200000).0;
+            assert_eq!((s.gross, s.net, s.count), (15, Some(15), 2));
+            assert!(s.partial && !s.inconsistent);
+        }
+
+        let mut late = modern(102, "B", 5);
+        late["payload"]["thread_token_usage"] = modern(102, "", 115)["payload"]["usage"].clone();
+        live.ingest(&late);
+        live.records.extend(copy.records);
+        let s = live.summary();
+        assert_eq!((s.gross, s.net, s.count), (15, Some(15), 2));
+        assert!(!s.partial && !s.inconsistent);
+    }
+
+    #[test]
+    fn a_pre_window_response_owns_its_in_window_snapshot_in_both_copies() {
+        for multiple in [false, true] {
+            let mut live = series();
+            let mut copy = series();
+            for log in [&mut live, &mut copy] {
+                log.since = 100000;
+                log.ingest(&cumulative(98, 10));
+            }
+            live.ingest(&individual(99999, "A", 11));
+            if multiple {
+                live.ingest(&individual(100000, "B", 12));
+            }
+            for log in [&mut live, &mut copy] {
+                log.ingest(&cumulative(101, if multiple { 12 } else { 11 }));
+            }
+            live.records.extend(copy.records);
+            let s = live.summary();
+            assert_eq!(s.net, Some(if multiple { 6 } else { 0 }));
+            assert!(!s.partial && !s.inconsistent);
+        }
+    }
+
+    #[test]
+    fn cycle_hides_partial_legacy_and_conflicting_final_copies_after_reconciliation() {
+        let root =
+            std::env::temp_dir().join(format!("widget-cycle-conflict-{}", std::process::id()));
+        let sessions = root.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join("one.jsonl");
+        let copy = sessions.join("two.jsonl");
+        fs::write(&path, format!("{}\n", cumulative(100, 1))).unwrap();
+        let sample = || {
+            CycleCounter::default()
+                .totals_in(&root, ts(100), ts(102))
+                .unwrap()
+        };
+        assert_eq!(sample(), None);
+        fs::write(&path, format!("{}\n", modern(100, "A", 10))).unwrap();
+        assert_eq!(sample(), Some(10));
+        fs::write(&copy, format!("{}\n", modern(100, "A", 20))).unwrap();
+        assert_eq!(sample(), None);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(copy).unwrap();
+        fs::remove_dir(sessions).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

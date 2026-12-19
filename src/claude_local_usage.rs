@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -190,8 +191,17 @@ impl CycleCounter {
     ) -> io::Result<Option<(u64, Totals)>> {
         let root = projects_root()
             .ok_or_else(|| io::Error::other("Claude project directory unavailable"))?;
+        self.sample_at(&root, from, to)
+    }
+
+    fn sample_at(
+        &mut self,
+        root: &Path,
+        from: SystemTime,
+        to: SystemTime,
+    ) -> io::Result<Option<(u64, Totals)>> {
         Ok(self
-            .summary_at(&root, from, to)?
+            .summary_at(root, from, to)?
             .filter(|s| !s.partial)
             .map(|s| {
                 // Older transcripts can supply volume without the cache TTL.
@@ -295,6 +305,30 @@ fn parse_split(split: &Value, total: u64) -> Option<u64> {
     Some(hourly)
 }
 
+// Missing message details can account for at most their own write/output
+// tokens. A top-level value must still agree with every known iteration.
+#[derive(Default)]
+struct DetailBounds {
+    min: u64,
+    max: u64,
+}
+
+impl DetailBounds {
+    fn include(&mut self, detail: Option<u64>, capacity: u64) -> Option<()> {
+        self.min = self.min.checked_add(detail.unwrap_or(0))?;
+        self.max = self.max.checked_add(detail.unwrap_or(capacity))?;
+        Some(())
+    }
+
+    fn resolve(self, top: Option<u64>) -> Result<Option<u64>, ()> {
+        match top {
+            Some(n) if !(self.min..=self.max).contains(&n) => Err(()),
+            Some(n) => Ok(Some(n)),
+            None => Ok((self.min == self.max).then_some(self.min)),
+        }
+    }
+}
+
 // https://platform.claude.com/docs/en/build-with-claude/compaction-threshold
 // Top-level usage represents message iterations, excluding compaction. Require
 // explicit cache counters, even if zero, before trusting a transcript format.
@@ -315,29 +349,34 @@ fn measured_details(usage: &Value, invalid: &mut bool) -> Option<(TokenUsage, Op
     }
     let mut messages = TokenUsage::default();
     let mut total = TokenUsage::default();
-    let mut message_hourly = Some(0u64);
+    let mut message_hourly = DetailBounds::default();
     let mut compact_hourly = Some(0u64);
     for entry in entries {
         let part = TokenUsage::from_record(entry)?;
-        let subtotal = match entry.get("type")?.as_str()? {
-            "message" => {
-                messages = messages.checked_add(part)?;
-                &mut message_hourly
-            }
-            "compaction" => &mut compact_hourly,
-            _ => return None,
-        };
         total = total.checked_add(part)?;
         let hourly = hourly_writes(entry, invalid);
-        *subtotal = subtotal.zip(hourly).and_then(|(a, b)| a.checked_add(b));
+        match entry.get("type")?.as_str()? {
+            "message" => {
+                messages = messages.checked_add(part)?;
+                message_hourly.include(hourly, part.cache_creation)?;
+            }
+            "compaction" => {
+                compact_hourly = compact_hourly
+                    .zip(hourly)
+                    .and_then(|(a, b)| a.checked_add(b));
+            }
+            _ => return None,
+        }
     }
     if top != messages {
         return None;
     }
     // Both sources describe the same message writes, never the compaction.
-    *invalid |= top_hourly.zip(message_hourly).is_some_and(|(a, b)| a != b);
-    let hourly = message_hourly
-        .or(top_hourly)
+    let resolved = message_hourly.resolve(top_hourly);
+    *invalid |= resolved.is_err();
+    let hourly = resolved
+        .ok()
+        .flatten()
         .zip(compact_hourly)
         .and_then(|(a, b)| a.checked_add(b));
     Some((total, hourly.filter(|_| !*invalid)))
@@ -361,25 +400,23 @@ fn scoped_reasoning(usage: &Value) -> Result<Option<u64>, ()> {
         return Ok(top);
     };
     let mut reported = top.is_some();
-    let mut messages = Some(0u64);
+    let mut messages = DetailBounds::default();
     let mut compact = Some(0u64);
     for entry in entries {
-        let slot = match entry["type"].as_str() {
-            Some("message") => &mut messages,
-            Some("compaction") => &mut compact,
-            _ => return Err(()),
-        };
         let n = detail(entry)?;
         reported |= n.is_some();
-        if entry["output_tokens"].as_u64() != Some(0) {
-            *slot = slot.zip(n).and_then(|(a, b)| a.checked_add(b));
+        let output = entry["output_tokens"].as_u64().ok_or(())?;
+        match entry["type"].as_str() {
+            Some("message") => messages.include(n, output).ok_or(())?,
+            Some("compaction") if output > 0 => {
+                compact = compact.zip(n).and_then(|(a, b)| a.checked_add(b));
+            }
+            Some("compaction") => {}
+            _ => return Err(()),
         }
     }
-    if top.zip(messages).is_some_and(|(a, b)| a != b) {
-        return Err(());
-    }
-    Ok(top
-        .or(messages)
+    Ok(messages
+        .resolve(top)?
         .zip(compact)
         .and_then(|(a, b)| a.checked_add(b))
         .filter(|_| reported))
@@ -462,10 +499,30 @@ fn nonempty_id(id: &Value) -> Option<String> {
 struct Transcript {
     malformed: bool,
     offset: u64,
+    fingerprint: u64,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     len: u64,
     observations: Vec<Observation>,
+}
+
+// Truncate-and-rewrite may grow past our cursor without changing creation
+// time. Check both ends of the parsed prefix on growth, keeping no raw text.
+fn prefix_fingerprint(file: &mut File, offset: u64) -> io::Result<u64> {
+    const SAMPLE: u64 = 4096;
+    let mut buffer = [0u8; SAMPLE as usize];
+    let mut hash = DefaultHasher::new();
+    let first = offset.min(SAMPLE);
+    let last = (offset - first).min(SAMPLE);
+    for (position, count) in [(0, first), (offset - last, last)] {
+        if count != 0 {
+            file.seek(SeekFrom::Start(position))?;
+            let bytes = &mut buffer[..count as usize];
+            file.read_exact(bytes)?;
+            hash.write(bytes);
+        }
+    }
+    Ok(hash.finish())
 }
 
 impl Transcript {
@@ -479,12 +536,15 @@ impl Transcript {
         if (len, modified, created) == (self.len, self.modified, self.created) {
             return Ok(false);
         }
-        if len <= self.len || created != self.created {
+        let mut file = File::open(path)?;
+        if len <= self.len
+            || created != self.created
+            || (self.offset > 0 && prefix_fingerprint(&mut file, self.offset)? != self.fingerprint)
+        {
             *self = Self::default();
         }
-        let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut reader = BufReader::new(file.take(len.saturating_sub(self.offset)));
+        let mut reader = BufReader::new((&mut file).take(len.saturating_sub(self.offset)));
         let mut line = String::new();
         loop {
             line.clear();
@@ -501,6 +561,7 @@ impl Transcript {
                 self.malformed = true;
             }
         }
+        self.fingerprint = prefix_fingerprint(&mut file, self.offset)?;
         (self.len, self.modified, self.created) = (len, modified, created);
         Ok(true)
     }
@@ -569,8 +630,11 @@ impl<'a> RequestUsage<'a> {
             }
             observation.is_final.cmp(&self.is_final).then_with(|| {
                 if observation.is_final {
-                    // The first complete terminal observation anchors the day.
-                    previous_at.cmp(&at)
+                    // Subagent tool_use copies may contain an all-zero final.
+                    // Prefer a measured positive final, then its first timestamp.
+                    (totals.gross() > 0)
+                        .cmp(&(previous.gross() > 0))
+                        .then_with(|| previous_at.cmp(&at))
                 } else {
                     (totals.output, at).cmp(&(previous.output, previous_at))
                 }
@@ -1476,6 +1540,112 @@ mod tests {
             (r.provisional, r.partial, r.inconsistent),
             (false, false, conflict)
         );
+    }
+
+    #[test]
+    fn partial_iteration_details_constrain_top_level_totals_in_both_orders() {
+        for (hourly, thinking, expected_hourly, expected_thinking, conflict) in [
+            (Some(29), Some(3), None, Some(3), true),
+            (Some(71), Some(3), None, Some(3), true),
+            (Some(40), Some(1), Some(40), None, true),
+            (Some(40), Some(6), Some(40), None, true),
+            (Some(30), Some(2), Some(30), Some(2), false),
+            (Some(70), Some(5), Some(70), Some(5), false),
+            (None, None, None, None, false),
+        ] {
+            let mut row = terminal_sample(110);
+            let usage = &mut row["message"]["usage"];
+            if let Some(n) = hourly {
+                usage["cache_creation"] = serde_json::json!({"ephemeral_1h_input_tokens":n});
+            }
+            if let Some(n) = thinking {
+                usage["output_tokens_details"] = serde_json::json!({"thinking_tokens":n});
+            }
+            usage["iterations"] = serde_json::json!([
+                {"type":"message", "input_tokens":2, "cache_read_input_tokens":90,
+                 "cache_creation_input_tokens":60, "output_tokens":5,
+                 "cache_creation":{"ephemeral_1h_input_tokens":30},
+                 "output_tokens_details":{"thinking_tokens":2}},
+                {"type":"message", "input_tokens":0, "cache_read_input_tokens":0,
+                 "cache_creation_input_tokens":40, "output_tokens":3}
+            ]);
+            for _ in 0..2 {
+                let summary = cold_summary(std::slice::from_ref(&row), 100, 200);
+                assert_terminal(&summary, 110, conflict);
+                let r = &summary.records[0];
+                assert_eq!(
+                    (r.write60, r.reasoning),
+                    (expected_hourly, expected_thinking)
+                );
+                row["message"]["usage"]["iterations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .reverse();
+            }
+        }
+    }
+
+    fn empty_tool_copy(at: i64) -> Value {
+        let mut zero = terminal_sample(at);
+        zero["requestId"] = Value::Null;
+        zero["message"]["usage"] = serde_json::json!({
+            "input_tokens":0, "cache_read_input_tokens":0,
+            "cache_creation_input_tokens":0, "output_tokens":0
+        });
+        zero
+    }
+
+    #[test]
+    fn positive_tool_use_wins_over_zero_even_at_same_time_or_across_reset() {
+        let mut positive = terminal_sample(110);
+        positive["message"]["usage"]["cache_creation"] =
+            serde_json::json!({"ephemeral_1h_input_tokens":75});
+        positive["message"]["usage"]["output_tokens_details"] =
+            serde_json::json!({"thinking_tokens":4});
+        for at in [99, 110, 120] {
+            let zero = empty_tool_copy(at);
+            for rows in [[zero.clone(), positive.clone()], [positive.clone(), zero]] {
+                let summary = cold_summary(&rows, 100, 200);
+                assert_terminal(&summary, 110, true);
+                let r = &summary.records[0];
+                assert_eq!((r.write60, r.reasoning), (Some(75), Some(4)));
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_rescans_larger_rewrite_and_rejects_provisional_or_conflicting_usage() {
+        let root =
+            std::env::temp_dir().join(format!("widget-claude-rewrite-{}", std::process::id()));
+        let subagents = root.join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let path = root.join("session.jsonl");
+        let agent = subagents.join("agent.jsonl");
+        let moment = |millis| UNIX_EPOCH + Duration::from_millis(millis);
+        let mut cycle = CycleCounter::default();
+        let sample =
+            |cycle: &mut CycleCounter| cycle.sample_at(&root, moment(100), moment(200)).unwrap();
+        // Retain a long common header to exercise the check at the old cursor.
+        let header = format!("{{\"padding\":\"{}\"}}\n", "x".repeat(9000));
+        let old = event(105, None, "old", 4);
+        fs::write(&path, format!("{header}{old}\n")).unwrap();
+        assert_eq!(sample(&mut cycle), None);
+        let new = terminal_sample(110);
+        fs::write(&path, format!("{header}{new}\n{{}}\n")).unwrap();
+        assert_eq!(sample(&mut cycle), Some((110, Totals::default())));
+        assert_eq!(sample(&mut cycle), Some((110, Totals::default())));
+        fs::write(&agent, format!("{}\n", empty_tool_copy(100))).unwrap();
+        assert_eq!(sample(&mut cycle), None);
+        assert_terminal(
+            &cycle.counter.poll_range(&root, 100, 200).unwrap().unwrap(),
+            110,
+            true,
+        );
+        fs::remove_file(agent).unwrap();
+        assert_eq!(sample(&mut cycle), Some((110, Totals::default())));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(subagents).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
