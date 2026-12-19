@@ -110,12 +110,14 @@ pub enum TokenMetric {
     Weighted,
     Net,
     Gross,
+    Usd,
 }
 
-const TOKEN_METRICS: [(TokenMetric, &str); 3] = [
-    (TokenMetric::Weighted, "Ponderado (estimativa)"),
+const TOKEN_METRICS: [(TokenMetric, &str); 4] = [
+    (TokenMetric::Weighted, "Ponderado (padrão)"),
     (TokenMetric::Net, "Sem leitura de cache"),
     (TokenMetric::Gross, "Bruto com cache"),
+    (TokenMetric::Usd, "Custo de API (US$)"),
 ];
 
 #[derive(Clone, Copy)]
@@ -650,7 +652,7 @@ fn build(h: HWND) {
     for (i, title) in [
         "Tempo até renovar a cota",
         "Segundo limite, quando disponível",
-        "Tokens de hoje",
+        "Consumo de hoje",
         "Média da conta em 7 dias (Codex)",
         "Resets disponíveis do Codex",
     ]
@@ -662,12 +664,16 @@ fn build(h: HWND) {
             s.visible_sections & (1 << i) != 0,
         );
     }
-    label(h, "Métrica de tokens", 20, INFO_CARD_BOTTOM + 14, 140, 1, true);
+    label(h, "Métrica de consumo", 20, INFO_CARD_BOTTOM + 14, 145, 1, true);
     combo(
         h, TOKEN_METRIC, &TOKEN_METRICS.map(|(_, label)| label),
         TOKEN_METRICS.iter().position(|&(metric, _)| metric == s.token_metric).unwrap_or(0),
         168, INFO_CARD_BOTTOM + 11, 292, 1,
     );
+    label(h, "O ponderado compara custos relativos pelas tarifas Standard.",
+        20, INFO_CARD_BOTTOM + 42, 440, 1, false);
+    label(h, "Em US$, o valor estima quanto esse uso custaria via API.",
+        20, INFO_CARD_BOTTOM + 61, 440, 1, false);
 
     child(h, "STATIC", "Fonte dos limites", 0, WINDOW_STYLE(0), 20, 99, 400, 18, PAGE_ACCOUNTS, 1, 1);
     for (index, (_, name)) in ACCOUNTS.iter().enumerate() {
@@ -891,7 +897,6 @@ fn position_for_page(h: HWND) {
         (s.page, s.sources, s.dpi)
     };
     let logical_height = match page {
-        1 => 431,
         PAGE_ACCOUNTS if sources == [Source::Subscription; 2] => 312 + 2 * LOGIN_HEIGHT,
         PAGE_ACCOUNTS if sources.contains(&Source::Subscription) => 534 + LOGIN_HEIGHT,
         PAGE_ACCOUNTS => 534,
@@ -934,7 +939,7 @@ fn layout(h: HWND) {
         let external = s.sources.iter().filter(|source| **source == Source::ExternalApi).count();
         let bottom = match s.page {
             0 => 370,
-            1 => 335,
+            1 => INFO_CARD_BOTTOM + 81,
             _ => API_TOP + external as i32 * API_SECTION_HEIGHT + (2 - external as i32) * LOGIN_HEIGHT,
         };
         let max = (scale(bottom + FOOTER, s.dpi) - client.bottom).max(0);
@@ -1510,7 +1515,7 @@ mod tests {
             h
         };
         let h = open(TokenMetric::Weighted);
-        select(h, TOKEN_METRIC, 2);
+        select(h, TOKEN_METRIC, 3);
         command(h, CANCEL);
         assert_eq!(*SAVED.lock().unwrap(), None);
         for (index, (metric, _)) in TOKEN_METRICS.into_iter().enumerate() {

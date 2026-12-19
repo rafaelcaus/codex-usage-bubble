@@ -23,6 +23,12 @@ pub struct Record {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
+    pub usd_nanos: Option<u64>,
+    pub provisional_count: usize,
+    pub conflict_count: usize,
+    pub incomplete_count: usize,
+    pub unpriced: usize,
+    pub unweighted: usize,
     pub weighted: Option<u64>,
     pub free_net: u64,
     pub free_gross: u64,
@@ -352,7 +358,8 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
         ..Default::default()
     };
     let mut models = Totals::default();
-    let mut estimate = true;
+    let mut priced = 0;
+    let mut amount = 0_u64;
     for r in rows {
         stats.partial |= r.provisional || r.partial || r.read.is_none() || r.output.is_none();
         stats.inconsistent |= r.inconsistent;
@@ -373,7 +380,7 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
         stats.write = add(stats.write, r.write);
         stats.reasoning = add(stats.reasoning, r.reasoning);
         let (Some(read), Some(output)) = (r.read, r.output) else {
-            estimate = false;
+            stats.unweighted += 1;
             continue;
         };
         if !claude && r.model == "codex-auto-review" {
@@ -382,13 +389,18 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
         } else if r.speed.is_empty() {
             stats.assumed_speed = true;
         }
+        let price = crate::models::api_nanos(claude,r);
+        if let Some(sum) = price.and_then(|v|amount.checked_add(v)) {
+            amount=sum;
+            priced+=1;
+        } else { stats.unpriced+=1; }
         let creation = if claude {
             r.write.unwrap_or_default()
         } else {
             0
         };
         if claude && (r.write.is_none() || creation > 0 && r.write60.is_none()) {
-            estimate = false;
+            stats.unweighted += 1;
             continue;
         }
         let long = if claude {
@@ -403,7 +415,7 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
             .and_then(|n| n.checked_sub(creation))
         else {
             stats.inconsistent = true;
-            estimate = false;
+            stats.unweighted += 1;
             continue;
         };
         let model = if claude && r.model == "claude-haiku-5-5" && r.gross - output > 100_000 {
@@ -411,6 +423,7 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
         } else {
             &r.model
         };
+        if !crate::models::known_weight(claude,model) { stats.unweighted+=1; }
         models.add(
             model,
             &r.speed,
@@ -420,18 +433,20 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
             creation.saturating_sub(long),
             long,
         );
+        models.record_price(model,&r.speed,price);
     }
     if stats.count == 0 {
         stats.write = None;
         stats.reasoning = None;
     }
-    if !estimate || stats.inconsistent {
+    stats.usd_nanos=(priced>0 || stats.count==0).then_some(amount);
+    if stats.inconsistent {
         models = Totals::default();
     }
     stats.weighted = if stats.count == 0 {
         Some(0)
     } else {
-        models.estimate(if claude {
+        models.subtotal(if claude {
             crate::usage::ProviderId::Claude
         } else {
             crate::usage::ProviderId::ChatGpt
@@ -440,16 +455,40 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
     (stats, models)
 }
 
+pub fn money(nanos:Option<u64>)->String {
+    let Some(amount)=nanos else {return "Indisponível".into()};
+    if amount>0 && amount<10_000_000 { return "< US$ 0,01".into(); }
+    let cents=amount.saturating_add(5_000_000)/10_000_000;
+    format!("≈ US$ {},{:02}",crate::codex_tokens::format_tokens(cents/100),cents%100)
+}
+
 pub fn summarize(records: Vec<Record>, day: NaiveDate) -> Stats {
     summarize_provider(records, day, false)
 }
 
 pub fn summarize_provider(records: Vec<Record>, day: NaiveDate, claude: bool) -> Stats {
-    daily_provider(records, day, claude).0
+    aggregate(reconcile(records).iter().filter(|r|r.day()==Some(day)),claude).0
+}
+
+fn confirmed<'a>(rows:impl Iterator<Item=&'a Record>,claude:bool)->(Stats,Totals) {
+    let (mut disputed,mut pending,mut unknown)=(0,0,0);
+    let (mut s,models)=aggregate(rows.filter(|r|{
+        if r.inconsistent { disputed+=1; }
+        else if r.provisional {pending+=1;}
+        else if r.read.is_none() || r.output.is_none() {unknown+=1;}
+        else {return true;}
+        false
+    }),claude);
+    s.conflict_count=disputed;
+    s.provisional_count=pending;
+    s.incomplete_count=unknown;
+    s.partial |= disputed+pending+unknown>0;
+    if s.partial && s.count==0 {s.net=None; s.usd_nanos=None; s.weighted=None;}
+    (s,models)
 }
 
 pub fn daily_provider(records: Vec<Record>, day: NaiveDate, claude: bool) -> (Stats, Totals) {
-    aggregate(
+    confirmed(
         reconcile(records).iter().filter(|r| r.day() == Some(day)),
         claude,
     )
@@ -468,20 +507,7 @@ pub fn cycle_provider(
     claude: bool,
 ) -> (Stats, Totals) {
     let rows = reconcile(records);
-    let mut excluded = false;
-    let (mut stats, models) = aggregate(
-        rows.iter().filter(|r| {
-            if !(from_ms..to_ms).contains(&r.at) {
-                return false;
-            }
-            let skip = r.inconsistent || r.provisional || r.read.is_none() || r.output.is_none();
-            excluded |= skip;
-            !skip
-        }),
-        claude,
-    );
-    stats.partial |= excluded;
-    (stats, models)
+    confirmed(rows.iter().filter(|r| (from_ms..to_ms).contains(&r.at)),claude)
 }
 
 pub fn range_provider(
@@ -759,12 +785,10 @@ impl Ledger {
             || self.blocked.contains(&day)
             || self.blocked.contains(&yesterday);
         let (mut stats, models) =
-            aggregate(self.days[&day].records.iter(), self.provider == "claude");
+            confirmed(self.days[&day].records.iter(), self.provider == "claude");
         stats.partial |= partial;
+        stats.partial |= inconsistent;
         stats.inconsistent |= inconsistent;
-        if stats.inconsistent {
-            stats.weighted = None;
-        }
         #[cfg(not(test))]
         if crate::pc_sync::enabled() {
             let recent = rows
@@ -1149,6 +1173,31 @@ mod weighted_tests {
         assert_eq!(range_provider(vec![a], 0, 2, true).0.weighted, None);
     }
     #[test]
+    fn usd_samples_and_format() {
+        assert_eq!(money(Some(50_611_216_400)), "≈ US$ 50,61");
+        assert_eq!(money(Some(1)), "< US$ 0,01");
+        assert_eq!(money(None),"Indisponível");
+        let mut r=response("a","claude-opus-5-5",122_279_688,119_797_998,400_396);
+        r.write=Some(2_080_032); r.write60=Some(919_401);
+        let (s,t)=cycle_provider(vec![r],0,2,true);
+        assert_eq!(money(s.usd_nanos),"≈ US$ 45,13");
+        assert!(t.details(crate::usage::ProviderId::Claude).iter().any(|l|l.contains("45,13")));
+    }
+
+    #[test]
+    fn daily_and_cycle_use_the_same_validated_rows() {
+        let good=response("a","gpt-6.3-astra",200,100,20);
+        let mut pending=good.clone();pending.id="b".into();pending.provisional=true;
+        let mut conflict=good.clone();conflict.id="c".into();conflict.inconsistent=true;
+        let day=good.day().unwrap();
+        let rows=vec![good,pending,conflict];
+        let daily=daily_provider(rows.clone(),day,false).0;
+        assert_eq!(daily,cycle_provider(rows,0,2,false).0);
+        assert_eq!((daily.count,daily.conflict_count,daily.provisional_count),(1,1,1));
+        assert_eq!((daily.usd_nanos,daily.weighted),(Some(1_480_000),Some(185)));
+        assert!(daily.partial);
+    }
+    #[test]
     fn disputed_cycle_retains_only_uncontested_responses() {
         let mut disputed = response("a", "gpt-6.3-astra", 100, 60, 20);
         disputed.inconsistent = true;
@@ -1167,5 +1216,31 @@ mod weighted_tests {
         y.model = "codex-auto-review".into();
         let s = range_provider(vec![x, y], 0, 2, false).0;
         assert!(s.inconsistent && s.weighted.is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_read_only_journals_when_provided(){
+    let Some(dir)=std::env::var_os("WIDGET_TEST_JOURNALS") else {return};
+    for provider in ["codex","claude"]{
+        let entries=std::fs::read_dir(std::path::PathBuf::from(&dir).join(provider)).unwrap();
+        let mut days=0;
+        for file in entries.flatten(){
+            let path=file.path();
+            if path.extension().and_then(|e|e.to_str())!=Some("json"){continue;}
+            let j:Journal=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(j.provider,provider);
+            assert!(j.records.iter().all(Record::valid));
+            let start=j.day.and_hms_opt(0,0,0).unwrap().and_local_timezone(Local).earliest().unwrap().timestamp_millis();
+            let end=j.day.succ_opt().unwrap().and_hms_opt(0,0,0).unwrap().and_local_timezone(Local).earliest().unwrap().timestamp_millis();
+            let c=provider=="claude";
+            let (s,_)=daily_provider(j.records.clone(),j.day,c);
+            let (b,_)=cycle_provider(j.records.iter().chain(j.records.iter()).cloned().collect(),start,end,c);
+            assert_eq!(s,b);
+            eprintln!("replay {provider} {} n={} excluded={} unpriced={} {}",j.day,s.count,s.conflict_count+s.provisional_count+s.incomplete_count,s.unpriced,money(s.usd_nanos));
+            days+=1;
+        }
+        assert!(days>0);
     }
 }

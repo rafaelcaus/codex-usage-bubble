@@ -311,9 +311,7 @@ fn merge(samples: &[Sample], includes_local: bool) -> Option<Total> {
     stats.partial |= disputed;
     stats.partial |= samples.iter().any(|s| s.partial);
     stats.inconsistent |= samples.iter().any(|s| s.inconsistent);
-    if stats.inconsistent {
-        stats.weighted = None;
-    }
+    stats.partial |= stats.inconsistent;
     Some(Total {
         models,
         pcs: samples.len(),
@@ -769,8 +767,9 @@ mod tests {
         let a = sample("codex", day, vec![record("A", 100, 88)], false, false);
         let b = sample("codex", day, vec![record("A", 100, 89)], false, false);
         let merged = merge(&[a, b], true).unwrap();
-        assert_eq!(merged.gross, 100);
-        assert!(merged.stats.inconsistent);
+        assert_eq!(merged.gross, 0);
+        assert_eq!(merged.stats.conflict_count,1);
+        assert!(merged.stats.partial && merged.net.is_none());
         let mut missing = record("A", 100, 0);
         missing.read = None;
         let unknown = sample("codex", day, vec![missing], false, false);
@@ -878,8 +877,8 @@ mod tests {
         let s = sample("claude", day, vec![r.clone()], false, false);
         let copy = read_folder_sample(&serde_json::to_vec(&s).unwrap()).unwrap();
         let stats = merge(&[s, copy], true).unwrap().stats;
-        // (60 fresh + 1 cached + 15 short write + 16 long write) * 2.
-        assert_eq!((stats.count, stats.weighted), (1, Some(184)));
+        // Standard equivalents stay fixed even at Fast speed.
+        assert_eq!((stats.count, stats.weighted), (1, Some(92)));
         r.speed = "private-speed".into();
         let unknown = sample("claude", day, vec![r], false, false);
         assert!(!serde_json::to_string(&unknown)

@@ -10,6 +10,9 @@ use std::path::Path;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod history;
+pub use history::insights;
+
 // A one-point change is particularly sensitive to rounding in Desktop.
 const MIN_POINTS: f64 = 3.0;
 // The local cycle worker samples every thirty seconds, independently of the quota.
@@ -37,13 +40,17 @@ impl Scope {
 
 // Only quota and aggregate values. In particular, do not serialize a provider
 // response, pairing metadata, model details, user or machine identifiers.
-#[derive(Clone, Copy, Serialize)]
+type StaticSlug = &'static str;
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Snapshot {
-    provider: &'static str,
+    #[serde(deserialize_with = "history::provider_slug")]
+    provider: StaticSlug,
     duration_secs: u64,
     reset_unix: u64,
     used_pct: f64,
     units: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usd_nanos: Option<u64>,
     scope: Scope,
     // The source timestamp may be missing or cached. Keep it distinct from
     // the time the widget paired this percentage with the cycle's units.
@@ -56,8 +63,11 @@ impl Snapshot {
         self.reset_unix == previous.reset_unix
             && self.used_pct == previous.used_pct
             && self.units == previous.units
+            && self.usd_nanos == previous.usd_nanos
             && self.scope == previous.scope
+            && self.fresh() == previous.fresh()
             && self.observed_unix.is_some() == previous.observed_unix.is_some()
+            && self.near_end() == previous.near_end()
     }
 }
 
@@ -81,10 +91,11 @@ fn prune(dir: &Path, today: NaiveDate) {
 }
 
 fn write_history(rx: mpsc::Receiver<Snapshot>) {
-    let Some(dir) = crate::settings::settings_dir().map(|d| d.join("quota-history-v3")) else {
+    let Some(dir) = crate::settings::settings_dir().map(|d| d.join("quota-history-v4")) else {
         return;
     };
     let mut last = BTreeMap::new();
+    let mut history = history::History::default();
     let mut day = None;
     for snapshot in rx {
         let Some(time) = DateTime::<Utc>::from_timestamp(snapshot.captured_unix as i64, 0) else {
@@ -96,13 +107,19 @@ fn write_history(rx: mpsc::Receiver<Snapshot>) {
                 continue;
             }
             prune(&dir, today);
+            history = history::History::load(&dir, today);
             last.clear();
             day = Some(today);
         }
         let key = (snapshot.provider, snapshot.duration_secs);
         if last.get(&key).is_some_and(|prev| snapshot.unchanged(prev)) {
+            if last[&key].observed_unix != snapshot.observed_unix {
+                history.update(snapshot);
+                last.insert(key, snapshot);
+            }
             continue;
         }
+        history.update(snapshot);
         let Ok(mut json) = serde_json::to_vec(&snapshot) else {
             continue;
         };
@@ -126,6 +143,7 @@ pub fn track(
     paired: bool,
     partial: bool,
     observed_at: Option<SystemTime>,
+    usd_nanos: Option<u64>,
 ) {
     let (Some(end), Some(duration_secs)) = (window.resets_at, window.duration_secs) else {
         return;
@@ -162,6 +180,7 @@ pub fn track(
             reset_unix: reset.as_secs(),
             used_pct: window.utilization,
             units,
+            usd_nanos,
             scope: Scope::new(paired, partial),
             observed_unix: observed_at
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -318,7 +337,7 @@ struct Store {
 
 impl Store {
     fn load() -> Self {
-        let path = crate::settings::settings_dir().map(|dir| dir.join("calibration-v3.json"));
+        let path = crate::settings::settings_dir().map(|dir| dir.join("calibration-v4.json"));
         let saved = path
             .as_ref()
             .and_then(|file| std::fs::read(file).ok())
@@ -326,7 +345,7 @@ impl Store {
         let migrate = saved.is_none() && path.as_ref().is_some_and(|file| !file.exists());
         let ledger = if migrate {
             path.as_ref()
-                .and_then(|file| std::fs::read(file.with_file_name("calibration-v2.json")).ok())
+                .and_then(|file| std::fs::read(file.with_file_name("calibration-v3.json")).ok())
                 .and_then(|bytes| Ledger::from_v2(&bytes))
                 .unwrap_or_default()
         } else {
@@ -465,6 +484,7 @@ mod tests {
             reset_unix: 21_000,
             used_pct: 1.,
             units: None,
+            usd_nanos: None,
             scope: Scope::new(false, false),
             observed_unix: Some(20_000),
             captured_unix: 20_000,

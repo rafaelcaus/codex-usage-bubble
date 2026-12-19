@@ -111,6 +111,7 @@ pub struct RequestBuilder<'a> {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     no_redirects: bool,
+    max_body_bytes: usize,
 }
 
 impl<'a> RequestBuilder<'a> {
@@ -122,7 +123,13 @@ impl<'a> RequestBuilder<'a> {
             headers: Vec::new(),
             body: None,
             no_redirects: false,
+            max_body_bytes: usize::MAX,
         }
+    }
+
+    pub fn max_body_bytes(mut self, limit: usize) -> Self {
+        self.max_body_bytes = limit;
+        self
     }
 
     pub fn no_redirects(mut self) -> Self {
@@ -243,7 +250,7 @@ impl<'a> RequestBuilder<'a> {
 
         let status = query_status_code(request)?;
         let headers = query_raw_headers(request)?;
-        let body = read_body(request)?;
+        let body = read_body(request, self.max_body_bytes)?;
 
         Ok(Response {
             status,
@@ -380,7 +387,7 @@ fn parse_header_block(block: &str) -> Vec<(String, String)> {
     out
 }
 
-fn read_body(request: *mut c_void) -> Result<Vec<u8>, Error> {
+fn read_body(request: *mut c_void, limit: usize) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     loop {
         let mut available: u32 = 0;
@@ -389,6 +396,9 @@ fn read_body(request: *mut c_void) -> Result<Vec<u8>, Error> {
         })?;
         if available == 0 {
             break;
+        }
+        if available as usize > limit.saturating_sub(body.len()) {
+            return Err(Error::Win { context: "response body too large".into() });
         }
         let mut chunk = vec![0u8; available as usize];
         let mut read: u32 = 0;

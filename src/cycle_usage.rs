@@ -36,6 +36,10 @@ struct Reading {
     partial: bool,
     paired: bool,
     gross: Option<u64>,
+    usd: Option<u64>,
+    unpriced:usize,
+    unweighted:usize,
+    assumed:bool,
 }
 
 #[derive(Default)]
@@ -103,7 +107,7 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
                         }
                         .ok()
                         .flatten()
-                    } else if stats.inconsistent || (stats.count == 0 && partial) {
+                    } else if stats.count == 0 && partial {
                         None
                     } else {
                         stats.net.map(|n| (n, totals))
@@ -113,6 +117,10 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
                         sample,
                         paired,
                         partial,
+                        usd: if fallback || stats.count==0 && partial {None} else {stats.usd_nanos},
+                        unpriced: stats.unpriced,
+                        unweighted: stats.unweighted,
+                        assumed:stats.assumed_speed,
                         gross: (!fallback && !stats.inconsistent && (stats.count > 0 || !partial))
                             .then_some(stats.gross),
                     });
@@ -179,7 +187,7 @@ pub fn lines(
         let sample = reading.and_then(|reading| reading.sample.as_ref());
         let label = window.label();
         let paired = reading.is_some_and(|r| r.paired);
-        let incomplete = reading.is_none_or(|r| r.partial);
+        let incomplete = reading.is_none_or(|r| r.partial || r.unweighted>0);
         let amount = match sample {
             Some((tokens, _)) => format!("{} sem leitura de cache", format_tokens(*tokens)),
             None if reading.is_none() => "aguardando leitura".into(),
@@ -212,14 +220,21 @@ pub fn lines(
             observed_at
         };
         let units = sample.and_then(|(_, t)| t.estimate(provider));
+        let usd=reading.and_then(|r|r.usd);
+        let missing_price=reading.is_some_and(|r|r.unpriced>0);
+        if reading.is_some(){
+            lines.push(format!("API {} · {}",if missing_price {"parcial"} else {"estimada"},crate::ledger::money(usd)));
+            if reading.is_some_and(|r|r.assumed){lines.push("Velocidade ausente · padrão presumido".into());}
+        }
         if reading.is_some() && observed.is_some() {
-            crate::calibration::track(provider, *window, units, paired, incomplete, observed);
+            crate::calibration::track(provider, *window, units, paired, incomplete || partial, observed, usd.filter(|_|!missing_price));
+            if !incomplete && !partial { lines.extend(crate::calibration::insights(provider,*window)); }
         }
         if partial {
             lines.push("Parcial · horário exato do ajuste desconhecido".into());
         }
         if let Some((_, totals)) = sample {
-            if let Some(units) = totals.estimate(provider) {
+            if let Some(units) = totals.subtotal(provider) {
                 let value = format_tokens(units);
                 lines.push(format!("Estimativa do ciclo ≈ {value} equiv."));
                 if card.is_none() {
@@ -230,7 +245,7 @@ pub fn lines(
                     };
                     card = Some(format!("{label}{marker} · {value} equiv."));
                 }
-                if !incomplete
+                if !incomplete && !partial && totals.estimate(provider).is_some()
                     && observed.is_some_and(|t| {
                         now.duration_since(t).unwrap_or_default() < Duration::from_secs(180)
                     })

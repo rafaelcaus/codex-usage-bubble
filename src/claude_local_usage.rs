@@ -435,7 +435,8 @@ impl Observation {
             return None;
         }
         let message = &record["message"];
-        if message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+        let model = message["model"].as_str().unwrap_or_default().trim();
+        if model == "<synthetic>" {
             return None;
         }
         let request = record.get("requestId").and_then(nonempty_id);
@@ -465,7 +466,7 @@ impl Observation {
             .filter(|_| measured.is_some())
             .map(scoped_reasoning)
             .unwrap_or(Ok(None));
-        Some(Self {
+        let parsed=Self {
             at,
             is_final,
             reasoning: reasoning.ok().flatten(),
@@ -478,16 +479,17 @@ impl Observation {
             request,
             message: message_id,
             totals: measured.map(|(tokens, _)| tokens),
-            model: message
-                .get("model")
-                .and_then(nonempty_id)
-                .unwrap_or_default(),
-            speed: usage
-                .and_then(|usage| usage.get("speed"))
-                .and_then(nonempty_id)
+            model: model.to_owned(),
+            // Claude's service_tier describes service class, even on Fast responses.
+            speed: [&message["usage"]["speed"], &message["speed"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .find(|s| matches!(s.as_str(), "standard" | "fast"))
                 .unwrap_or_default(),
             write_1h: measured.and_then(|(_, hourly)| hourly),
-        })
+        };
+        Some(parsed)
     }
 }
 
@@ -1158,6 +1160,25 @@ mod tests {
             vec![("message:distinct", 12, 102), ("request:request", 19, 110)]
         );
         assert!(summary.partial);
+    }
+
+    #[test]
+    fn claude_speed_is_independent_of_plan_and_service_class() {
+        let mut line = event(100, Some("req1"), "msg1", 2);
+        line["model"] = "outer".into();
+        line["speed"] = "fast".into();
+        line["message"]["model"] = " claude-opus-5-5 ".into();
+        line["message"]["usage"]["service_tier"] = "standard".into();
+        line["message"]["usage"]["speed"] = "pro".into();
+        let observed = Observation::from_line(&line.to_string()).unwrap();
+        assert_eq!(observed.model, "claude-opus-5-5");
+        assert!(observed.speed.is_empty());
+        line["message"]["speed"] = "standard".into();
+        line["message"]["usage"]["speed"] = " Fast ".into();
+        assert_eq!(
+            Observation::from_line(&line.to_string()).unwrap().speed,
+            "fast"
+        );
     }
 
     #[test]

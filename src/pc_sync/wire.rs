@@ -417,6 +417,8 @@ mod tests {
             socket: connected(&listener),
             deadline,
         };
+        // Windows can complete connect before a nonblocking accept is ready.
+        listener.set_nonblocking(false).unwrap();
         let mut server = Channel {
             socket: listener.accept().unwrap().0,
             deadline,

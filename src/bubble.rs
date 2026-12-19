@@ -2050,12 +2050,14 @@ pub(crate) const DAILY_TITLE: &str = "Tokens de hoje sem leitura de cache";
 
 pub(crate) const WEIGHTED_TITLE: &str = "Hoje · ponderado estimado";
 pub(crate) const GROSS_TITLE: &str = "Hoje · bruto com cache";
+pub(crate) const USD_TITLE: &str = "Hoje · custo estimado de API (US$)";
 
 fn daily_metric<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
     let caption = match title {
         DAILY_TITLE => "Hoje · sem leitura",
         WEIGHTED_TITLE => "Hoje · ponderado",
         GROSS_TITLE => "Hoje · bruto",
+        USD_TITLE => "Hoje · API",
         other => other.trim_end_matches(':'),
     };
     let value = match text.lines().next().map(str::trim) {
@@ -2741,6 +2743,7 @@ fn paint_bubble_text(hdc: HDC, layout: &BubbleLayout, inputs: &PaintInputs) {
                 DAILY_TITLE => "Sem leitura",
                 GROSS_TITLE => "Bruto",
                 WEIGHTED_TITLE => "Ponderado",
+                USD_TITLE => "API",
                 _ => caption,
             };
             let caption = if measure_text_w(hdc, caption, layout.small_font_px, FW_SEMIBOLD.0 as i32)
@@ -3233,6 +3236,9 @@ mod metric_layout_tests {
             ("Hoje · sem leitura", "356.507")
         );
         assert_eq!(daily_metric("Consumo da API:", "18 min"), ("Consumo da API", "18 min"));
+        assert_eq!(daily_metric(USD_TITLE, "≈ US$ 1.234,56\n7d · estimativa"), ("Hoje · API", "≈ US$ 1.234,56"));
+        assert_eq!(daily_metric(USD_TITLE, "≈ US$ 0,00").1, "≈ US$ 0,00");
+        assert_eq!(daily_metric(USD_TITLE, "—").1, "Indisponível");
         assert_eq!(daily_metric(DAILY_TITLE, "0 tokens").1, "0");
         for missing in ["", "-", "—", "\n7d · estimativa"] {
             assert_eq!(daily_metric(DAILY_TITLE, missing).1, "Indisponível");
@@ -3249,6 +3255,7 @@ mod metric_layout_tests {
                     let layout = layout_with_sections(width, dpi, dc, true, ProviderId::Claude, false, 31 | CYCLE_ROW);
                     for (rect, text, base) in [
                         (layout.today_value_rect, "1.943.201.348", layout.main_font_px + 3),
+                        (layout.today_value_rect, "≈ US$ 1.234,56", layout.main_font_px + 3),
                         (layout.today_value_rect, "≈ 1.234.567.890 equiv.", layout.main_font_px + 3),
                         (layout.cycle_value_rect, "7d · 1.234.567.890 equiv.", layout.main_font_px + 1),
                     ] {

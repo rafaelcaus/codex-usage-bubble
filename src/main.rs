@@ -13,6 +13,7 @@ mod login;
 mod menu_theme;
 mod cycle_usage;
 mod calibration;
+mod catalog;
 mod models;
 mod diag;
 mod external_usage;
@@ -111,6 +112,7 @@ fn main() {
         log::info!("entering app::run (wait_pid={wait_pid:?} updated_to={updated_to:?})");
     }
     if args.iter().any(|a|a=="--settings") && app::open_existing_preferences() {return;}
+    catalog::start();
     app::run(AppArgs {
         wait_pid_present: wait_pid.is_some(),
         updated_to,

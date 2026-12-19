@@ -9,6 +9,8 @@ pub struct Totals(BTreeMap<(String, String), Counts>);
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct Counts {
+    usd: Option<u64>,
+    unpriced: bool,
     input: u64,
     cached: u64,
     output: u64,
@@ -25,7 +27,7 @@ impl Counts {
     }
 
     // Keep fractional equivalents until every model has contributed. All
-    // supported coefficients, including speed factors, fit eighth-millis.
+    // supported coefficients fit eighth-millis.
     fn weighted(&self, rates: Rates) -> u128 {
         let Rates(base, cache, output) = rates;
         let price = |weight: f64| (base * weight * SCALE as f64).round() as u128;
@@ -45,57 +47,47 @@ fn rounded_units(value: u128) -> u64 {
 
 // Standard price per million uncached input tokens. These are two separate
 // references, not a conversion between subscription allowances.
-const ASTRA_6_3_CREDITS: f64 = 200.;
+const ASTRA_6_3_USD: f64 = 8.;
 const OPUS_5_5_USD: f64 = 4.;
 
-// Input price relative to Astra 6.3 or Opus 5.5, cache/read ratio and output/input ratio.
+// Standard USD/MTok. The same finite model IDs form the wire allowlist.
+// https://developers.openai.com/api/docs/pricing.md
+// https://platform.claude.com/docs/en/about-claude/pricing
 struct Rates(f64, f64, f64);
 
-fn rates(provider: ProviderId, model: &str, speed: &str) -> Option<Rates> {
-    // Keep exact, finite IDs only. This lookup is also the wire allowlist.
-    // The OpenAI table is in credits, the Anthropic table in USD per MTok.
-    let codex = |input: f64, cached: f64, output: f64| {
-        Rates(input / ASTRA_6_3_CREDITS, cached / input, output / input)
-    };
-    let claude = |input: f64, cached: f64, output: f64| {
-        Rates(input / OPUS_5_5_USD, cached / input, output / input)
-    };
-    let mut rate = match (provider, model) {
-        // https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business
-        // No API-only long-context surcharge on this credit table.
+fn standard(provider: ProviderId, model: &str) -> Option<Rates> {
+    Some(match (provider, model) {
         // ChatGPT safety reviews are free. Preserve the raw audit trail.
-        (ProviderId::ChatGpt, "codex-auto-review") => return Some(Rates(0., 0., 0.)),
+        (ProviderId::ChatGpt, "codex-auto-review") => Rates(0., 0., 0.),
         (ProviderId::ChatGpt, "gpt-5.3-codex" | "gpt-5.2" | "gpt-5.2-2025-12-11") => {
-            codex(43.75, 4.375, 350.)
+            Rates(1.75, 0.175, 14.)
         }
         (ProviderId::ChatGpt, "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-astra-law") => {
-            codex(200., 10., 1_000.)
+            Rates(8., 0.4, 40.)
         }
         (ProviderId::ChatGpt, "gpt-6.2-sol" | "gpt-6.2-sol-work" | "gpt-6.1-sol") => {
-            codex(50., 2.5, 250.)
+            Rates(2., 0.1, 10.)
         }
-        (ProviderId::ChatGpt, "gpt-6.1-terra") => codex(25., 1.25, 125.),
+        (ProviderId::ChatGpt, "gpt-6.1-terra") => Rates(1., 0.05, 5.),
         (ProviderId::ChatGpt, "gpt-6-astra" | "gpt-6-astra-law" | "gpt-6-rosalind") => {
-            codex(250., 25., 1_250.)
+            Rates(10., 1., 50.)
         }
-        (ProviderId::ChatGpt, "gpt-6-sol") => codex(50., 5., 250.),
-        (ProviderId::ChatGpt, "gpt-6-luna") => codex(2.5, 0.25, 12.5),
-        (ProviderId::ChatGpt, "gpt-5.6-sol" | "gpt-daybreak-blue-5.6-sol") => {
-            codex(125., 12.5, 750.)
-        }
-        (ProviderId::ChatGpt, "gpt-5.6-terra") => codex(50., 5., 300.),
-        (ProviderId::ChatGpt, "gpt-5.6-luna") => codex(5., 0.5, 30.),
-        (ProviderId::ChatGpt, "gpt-6-cyber") => codex(500., 50., 2_500.),
+        (ProviderId::ChatGpt, "gpt-6-sol") => Rates(2., 0.2, 10.),
+        (ProviderId::ChatGpt, "gpt-6-luna") => Rates(0.1, 0.01, 0.5),
+        (ProviderId::ChatGpt, "gpt-5.6-sol" | "gpt-daybreak-blue-5.6-sol") => Rates(5., 0.5, 30.),
+        (ProviderId::ChatGpt, "gpt-5.6-terra") => Rates(2., 0.2, 12.),
+        (ProviderId::ChatGpt, "gpt-5.6-luna") => Rates(0.2, 0.02, 1.2),
+        (ProviderId::ChatGpt, "gpt-6-cyber") => Rates(20., 2., 100.),
         (ProviderId::ChatGpt, "gpt-5.6-cyber" | "gpt-5.5-cyber" | "gpt-5.5-cyber-preview") => {
-            codex(312.5, 31.25, 1_875.)
+            Rates(12.5, 1.25, 75.)
         }
         // https://platform.claude.com/docs/en/about-claude/pricing
         // https://platform.claude.com/docs/en/about-claude/model-deprecations
-        (ProviderId::Claude, "claude-opus-5-5") => claude(4., 0.20, 20.),
-        (ProviderId::Claude, "claude-sonnet-5-5") => claude(2., 0.10, 10.),
-        (ProviderId::Claude, "claude-fable-5-2" | "claude-mythos-5-2") => claude(8., 0.20, 40.),
-        (ProviderId::Claude, "claude-fable-5-1" | "claude-mythos-5-1") => claude(10., 0.25, 50.),
-        (ProviderId::Claude, "claude-fable-5" | "claude-mythos-5") => claude(10., 1., 50.),
+        (ProviderId::Claude, "claude-opus-5-5") => Rates(4., 0.20, 20.),
+        (ProviderId::Claude, "claude-sonnet-5-5") => Rates(2., 0.10, 10.),
+        (ProviderId::Claude, "claude-fable-5-2" | "claude-mythos-5-2") => Rates(8., 0.20, 40.),
+        (ProviderId::Claude, "claude-fable-5-1" | "claude-mythos-5-1") => Rates(10., 0.25, 50.),
+        (ProviderId::Claude, "claude-fable-5" | "claude-mythos-5") => Rates(10., 1., 50.),
         (
             ProviderId::Claude,
             "claude-opus-5"
@@ -104,15 +96,15 @@ fn rates(provider: ProviderId, model: &str, speed: &str) -> Option<Rates> {
             | "claude-opus-4-6"
             | "claude-opus-4-5"
             | "claude-opus-4-5-20251101",
-        ) => claude(5., 0.50, 25.),
+        ) => Rates(5., 0.50, 25.),
         (
             ProviderId::Claude,
             "claude-opus-4-1"
             | "claude-opus-4-1-20250805"
             | "claude-opus-4"
             | "claude-opus-4-20250514",
-        ) => claude(15., 1.50, 75.),
-        (ProviderId::Claude, "claude-sonnet-5") => claude(2., 0.20, 10.),
+        ) => Rates(15., 1.50, 75.),
+        (ProviderId::Claude, "claude-sonnet-5") => Rates(2., 0.20, 10.),
         (
             ProviderId::Claude,
             "claude-sonnet-4-6"
@@ -120,39 +112,49 @@ fn rates(provider: ProviderId, model: &str, speed: &str) -> Option<Rates> {
             | "claude-sonnet-4-5-20250929"
             | "claude-sonnet-4"
             | "claude-sonnet-4-20250514",
-        ) => claude(3., 0.30, 15.),
+        ) => Rates(3., 0.30, 15.),
         (ProviderId::Claude, "claude-haiku-4-5" | "claude-haiku-4-5-20251001") => {
-            claude(1., 0.10, 5.)
+            Rates(1., 0.10, 5.)
         }
         // The reader selects this tier per request, before aggregation.
-        (ProviderId::Claude, "claude-haiku-5-5") => claude(0.10, 0.01, 0.50),
-        (ProviderId::Claude, "claude-haiku-5-5-long") => claude(0.50, 0.05, 2.50),
+        (ProviderId::Claude, "claude-haiku-5-5") => Rates(0.10, 0.01, 0.50),
+        (ProviderId::Claude, "claude-haiku-5-5-long") => Rates(0.50, 0.05, 2.50),
         _ => return None,
+    })
+}
+
+fn rates(provider: ProviderId, model: &str) -> Option<Rates> {
+    let Rates(input, read, output) = standard(provider, model)?;
+    if input == 0. {
+        return Some(Rates(0., 0., 0.));
+    }
+    let reference = if provider == ProviderId::Claude {
+        OPUS_5_5_USD
+    } else {
+        ASTRA_6_3_USD
     };
-    // https://learn.chatgpt.com/docs/pricing.md (included usage column).
-    // For Claude, Fast is separately billed and uses the API multiplier.
-    rate.0 *= match (speed, model) {
-        ("" | "standard" | "default" | "normal" | "auto", _) => 1.,
-        (
-            "fast" | "priority",
-            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.2-sol-work"
-            | "claude-opus-5-5" | "claude-opus-5" | "claude-fable-5-2" | "claude-mythos-5-2",
-        ) => 2.,
-        (
-            "fast" | "priority",
-            "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna",
-        ) => 2.5,
-        ("ultrafast", "gpt-6.2-sol" | "gpt-6.2-sol-work" | "gpt-6.2-astra") => 6.,
-        ("ultrafast", "gpt-6-astra" | "gpt-6.1-sol") => 8.,
-        _ => return None,
-    };
-    Some(rate)
+    Some(Rates(input / reference, read / input, output / input))
+}
+
+mod api;
+pub use api::api_nanos;
+
+pub fn known_weight(claude: bool, model: &str) -> bool {
+    standard(
+        if claude {
+            ProviderId::Claude
+        } else {
+            ProviderId::ChatGpt
+        },
+        model,
+    )
+    .is_some()
 }
 
 pub fn wire_labels_valid(model: &str, speed: &str) -> bool {
     (matches!(model, "" | "codex-auto-review")
-        || rates(ProviderId::ChatGpt, model, "").is_some()
-        || rates(ProviderId::Claude, model, "").is_some())
+        || rates(ProviderId::ChatGpt, model).is_some()
+        || rates(ProviderId::Claude, model).is_some())
         && matches!(
             speed,
             "" | "standard"
@@ -195,16 +197,27 @@ impl Totals {
         counts.write60 = counts.write60.saturating_add(write60);
     }
 
+    pub fn record_price(&mut self,model:&str,speed:&str,price:Option<u64>){
+        if let Some(row)=self.0.get_mut(&(model.trim().to_ascii_lowercase(),speed.trim().to_ascii_lowercase())) {
+            if let Some(v)=price.and_then(|p|row.usd.unwrap_or(0).checked_add(p)) {row.usd=Some(v);} else { row.unpriced=true; }
+        }
+    }
+
+    pub fn subtotal(&self, provider: ProviderId) -> Option<u64> {
+        self.0
+            .iter()
+            .filter_map(|((model, _), counts)| Some(counts.weighted(rates(provider, model)?)))
+            .reduce(u128::saturating_add)
+            .map(rounded_units)
+    }
+
     pub fn estimate(&self, provider: ProviderId) -> Option<u64> {
         if self.0.is_empty() {
             return None;
         }
-        let total = self
-            .0
-            .iter()
-            .try_fold(0u128, |sum, ((model, speed), counts)| {
-                Some(sum + counts.weighted(rates(provider, model, speed)?))
-            })?;
+        let total = self.0.iter().try_fold(0u128, |sum, ((model, _), counts)| {
+            Some(sum + counts.weighted(rates(provider, model)?))
+        })?;
         Some(rounded_units(total))
     }
 
@@ -227,7 +240,7 @@ impl Totals {
                 lines.push(format!("{name}{speed_label}"));
             }
             let raw = format_tokens(counts.fresh().saturating_add(counts.cached));
-            let weighted = rates(provider, model, speed)
+            let weighted = rates(provider, model)
                 .map(|r| {
                     format!(
                         "≈ {} equiv.",
@@ -236,6 +249,9 @@ impl Totals {
                 })
                 .unwrap_or_else(|| "sem peso conhecido".into());
             lines.push(format!("{raw} brutos · {weighted}"));
+            if counts.usd.is_some() || counts.unpriced {
+                lines.push(format!("API {} · {}", if counts.unpriced {"parcial"} else {"estimada"},crate::ledger::money(counts.usd)));
+            }
             lines.push(format!(
                 "Entrada {} · saída {}",
                 format_tokens(counts.input),
@@ -323,28 +339,11 @@ mod tests {
     }
 
     #[test]
-    fn speed_multipliers_use_included_usage_where_available() {
-        use ProviderId::{ChatGpt, Claude};
-        for (provider, model, speed, expected) in [
-            (ChatGpt, "gpt-6.3-astra", "fast", 16_000),
-            (ChatGpt, "gpt-6.2-astra", "priority", 16_000),
-            (ChatGpt, "gpt-6.2-astra", "ultrafast", 48_000),
-            (ChatGpt, "gpt-6.2-sol", "ultrafast", 12_000),
-            (ChatGpt, "gpt-6.1-sol", "fast", 5_000),
-            (ChatGpt, "gpt-6.1-sol", "ultrafast", 16_000),
-            (ChatGpt, "gpt-6.1-terra", "fast", 2_500),
-            (ChatGpt, "gpt-6-astra", "fast", 25_000),
-            (ChatGpt, "gpt-6-astra", "ultrafast", 80_000),
-            (ChatGpt, "gpt-6-sol", "fast", 5_000),
-            (ChatGpt, "gpt-6-luna", "fast", 250),
-            (Claude, "claude-opus-5-5", "fast", 16_000),
-            (Claude, "claude-opus-5", "fast", 20_000),
-            (Claude, "claude-fable-5-2", "fast", 32_000),
-            (Claude, "claude-mythos-5-2", "fast", 32_000),
-        ] {
+    fn equivalents_always_use_standard() {
+        for speed in ["fast", "priority", "ultrafast", "unknown", ""] {
             let mut totals = Totals::default();
-            totals.add(model, speed, 8_000, 0, 0, 0, 0);
-            assert_eq!(totals.estimate(provider), Some(expected), "{model} {speed}");
+            totals.add("gpt-6.2-astra", speed, 8_000, 0, 0, 0, 0);
+            assert_eq!(totals.estimate(ProviderId::ChatGpt), Some(8_000));
         }
     }
 
@@ -361,10 +360,7 @@ mod tests {
             assert!(!wire_labels_valid("gpt-6.3-astra", invalid));
         }
         assert!(wire_labels_valid("", "unknown"));
-        assert!(rates(ProviderId::ChatGpt, "", "standard").is_none());
-        assert!(rates(ProviderId::ChatGpt, "gpt-6.3-astra", "unknown").is_none());
-        assert!(rates(ProviderId::ChatGpt, "gpt-6.3-astra", "ultrafast").is_none());
-        assert!(rates(ProviderId::Claude, "claude-sonnet-5-5", "fast").is_none());
+        assert!(rates(ProviderId::ChatGpt, "").is_none());
     }
 
     #[test]
@@ -379,7 +375,7 @@ mod tests {
     #[test]
     fn small_fractional_weights_accumulate_before_rounding() {
         let mut totals = Totals::default();
-        totals.add("gpt-6-luna", "fast", 0, 80, 0, 0, 0);
+        totals.add("gpt-6-luna", "fast", 0, 240, 0, 0, 0);
         totals.add("gpt-6.2-sol", "standard", 0, 20, 0, 0, 0);
         assert_eq!(totals.estimate(ProviderId::ChatGpt), Some(1));
     }
@@ -390,9 +386,10 @@ mod tests {
         totals.add("gpt-6.3-astra", "", 4_000_000, 500_000_000, 1_000_000, 0, 0);
         assert_eq!(totals.estimate(ProviderId::ChatGpt), Some(34_000_000));
         totals.add("gpt-6.2-sol", "fast", 100, 100, 1, 0, 0);
-        assert_eq!(totals.estimate(ProviderId::ChatGpt), Some(34_000_055));
+        assert_eq!(totals.estimate(ProviderId::ChatGpt), Some(34_000_028));
         totals.add("unknown", "", 1, 0, 0, 0, 0);
         assert_eq!(totals.estimate(ProviderId::ChatGpt), None);
+        assert_eq!(totals.subtotal(ProviderId::ChatGpt), Some(34_000_028));
     }
 
     #[test]

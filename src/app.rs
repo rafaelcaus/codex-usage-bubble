@@ -1156,6 +1156,7 @@ fn display_stats(
 ) {
     let missing = stats.count == 0 && (stats.partial || stats.inconsistent || stats.net.is_none());
     entry.today_title = match metric {
+        TokenMetric::Usd => bubble::USD_TITLE,
         TokenMetric::Weighted => bubble::WEIGHTED_TITLE,
         TokenMetric::Net => bubble::DAILY_TITLE,
         TokenMetric::Gross => bubble::GROSS_TITLE,
@@ -1166,6 +1167,7 @@ fn display_stats(
             .unwrap_or_else(|| "Indisponível".into())
     };
     entry.today_micro = match metric {
+        TokenMetric::Usd => crate::ledger::money(stats.usd_nanos.filter(|_| !missing)),
         TokenMetric::Net => amount(stats.net),
         TokenMetric::Gross => amount(Some(stats.gross)),
         TokenMetric::Weighted => stats.weighted.filter(|_| !missing)
@@ -1185,12 +1187,23 @@ fn display_stats(
             ("Origem".into(), source.into()),
         ];
         entry.token_breakdown.clear();
+        if stats.provisional_count+stats.conflict_count+stats.incomplete_count>0 {
+            entry.token_breakdown.push(format!("Fora da soma: {} em curso · {} conflitos · {} incompletos",stats.provisional_count,stats.conflict_count,stats.incomplete_count));
+        }
     } else {
         entry.summary = panel::summary(stats, source, age);
         entry.token_breakdown = panel::composition(stats, id);
         let equiv = stats.weighted.map(|n| format!("≈ {} equiv.", crate::codex_tokens::format_tokens(n)))
             .unwrap_or_else(|| "Indisponível".into());
-        entry.summary.push(("Ponderado · hoje".into(), equiv));
+        entry.summary.push((if stats.unweighted>0 {"Ponderado · parcial"} else {"Ponderado · hoje"}.into(), equiv));
+        entry.summary.insert(2,(if stats.unpriced>0 {"API · parcial"} else {"API · estimativa"}.into(), crate::ledger::money(stats.usd_nanos)));
+        entry.token_breakdown.push("US$ · custo estimado de API, sem débito no plano".into());
+        if stats.provisional_count+stats.conflict_count+stats.incomplete_count>0 {
+            entry.token_breakdown.push(format!("Fora da soma: {} em curso · {} conflitos · {} incompletos",stats.provisional_count,stats.conflict_count,stats.incomplete_count));
+        }
+        if stats.unpriced+stats.unweighted>0 {
+            entry.token_breakdown.push(format!("Sem tarifa: {} · sem peso: {}",stats.unpriced,stats.unweighted));
+        }
         let reference = if id == ProviderId::Claude { "Opus 5.5" } else { "GPT-6.3 Astra" };
         entry.token_breakdown.push(format!("Base: {reference} · entrada padrão"));
         if stats.assumed_speed { entry.token_breakdown.push("Velocidade ausente: padrão presumido".into()); }
@@ -2455,7 +2468,7 @@ mod local_token_display_tests {
             assert_eq!(entry.summary[0].1, raw);
             assert!(entry.tokens_today_text.ends_with(raw));
             assert_eq!(entry.summary[1].1, detail);
-            assert_eq!(entry.summary[3].1, "2 PCs");
+            assert_eq!(entry.summary[4].1, "2 PCs");
             assert!(entry
                 .summary
                 .iter()
@@ -2466,9 +2479,9 @@ mod local_token_display_tests {
     #[test]
     fn switch_metric_preserves_raw_and_official_quota() {
         let mut entry = ProviderUiState::default();
-        let stats = crate::ledger::Stats { gross: 10000, net: Some(500), weighted: Some(1375), count: 1, ..Default::default() };
+        let stats = crate::ledger::Stats { usd_nanos:Some(1234560000000),gross: 10000, net: Some(500), weighted: Some(1375), count: 1, ..Default::default() };
         for id in [ProviderId::Claude, ProviderId::ChatGpt] {
-            for (metric, expected) in [(TokenMetric::default(), "≈ 1.375 equiv."), (TokenMetric::Net, "500 tokens"), (TokenMetric::Gross, "10.000 tokens")] {
+            for (metric, expected) in [(TokenMetric::Usd,"≈ US$ 1.234,56"),(TokenMetric::default(), "≈ 1.375 equiv."), (TokenMetric::Net, "500 tokens"), (TokenMetric::Gross, "10.000 tokens")] {
                 display_stats(&mut entry, id, stats, "2 PCs", 1, metric);
                 assert_eq!(entry.today_micro, expected);
                 assert!(entry.tokens_today_text.ends_with("10.000 tokens"));

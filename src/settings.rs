@@ -297,9 +297,15 @@ mod tests {
 
     #[test]
     fn token_metric_roundtrips_for_every_choice() {
-        for token_metric in [TokenMetric::Weighted, TokenMetric::Net, TokenMetric::Gross] {
+        for (token_metric, key) in [
+            (TokenMetric::Weighted, "weighted"),
+            (TokenMetric::Net, "net"),
+            (TokenMetric::Gross, "gross"),
+            (TokenMetric::Usd, "usd"),
+        ] {
             let settings = Settings { token_metric, ..Settings::default() };
             let json = serde_json::to_string(&settings).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["token_metric"], key);
             let restored: Settings = serde_json::from_str(&json).unwrap();
             assert_eq!(restored.token_metric, token_metric);
         }

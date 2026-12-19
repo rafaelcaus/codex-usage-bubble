@@ -268,6 +268,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Accumulator {
+    turn_id: Option<String>,
     model: String,
     speed: String,
     session_id: Option<String>,
@@ -284,6 +285,19 @@ struct Accumulator {
     records: Vec<Record>,
     gaps: Vec<(i64, Gap)>,
     malformed: bool,
+}
+
+fn reported_speed(value: &serde_json::Value) -> Option<String> {
+    ["speed", "service_tier", "serviceTier"]
+        .into_iter()
+        .filter_map(|key| value[key].as_str())
+        .find_map(|label| match label.trim().to_ascii_lowercase().as_str() {
+            "ultra_fast" | "ultra-fast" => Some("ultrafast".into()),
+            label @ ("standard" | "normal" | "default" | "priority" | "fast" | "ultrafast") => {
+                Some(label.to_owned())
+            }
+            _ => None,
+        })
 }
 
 impl Accumulator {
@@ -338,13 +352,19 @@ impl Accumulator {
         {
             return;
         }
+        let turn = p["turn_id"].as_str().filter(|id| !id.is_empty());
         if kind == "turn_context" {
-            self.model = p["model"].as_str().unwrap_or_default().to_owned();
-            self.speed = p["service_tier"]
-                .as_str()
-                .or_else(|| p["speed"].as_str())
-                .unwrap_or_default()
-                .to_owned();
+            self.turn_id = turn.map(str::to_owned);
+            self.model = p["model"].as_str().unwrap_or_default().trim().to_owned();
+            self.speed = reported_speed(p).unwrap_or_default();
+            return;
+        }
+        if kind == "event_msg"
+            && matches!(p["type"].as_str(), Some("task_started" | "turn_started"))
+        {
+            self.turn_id = turn.map(str::to_owned);
+            self.model.clear();
+            self.speed.clear();
             return;
         }
         let modern = kind == "token_usage_record";
@@ -359,6 +379,19 @@ impl Accumulator {
             return;
         };
         let at = timestamp.timestamp_millis();
+        let foreign = self
+            .session_id
+            .as_deref()
+            .zip(p["thread_id"].as_str())
+            .is_some_and(|(s, t)| s != t);
+        if let Some(id) = turn.filter(|_| !foreign) {
+            if self.turn_id.as_deref().is_some_and(|old| old != id) {
+                self.model.clear();
+                self.speed.clear();
+                self.turn_id = None;
+            }
+            self.turn_id.get_or_insert_with(|| id.to_owned());
+        }
         if modern {
             let Some(id) = p["response_id"].as_str().filter(|s| !s.trim().is_empty()) else {
                 self.gap(at, Gap::Unknown);
@@ -374,8 +407,16 @@ impl Accumulator {
             self.first = Some(self.first.map_or(at, |first| first.min(at)));
             let index = self.push(at, format!("response:{id}"), c, false);
             if let Some(i) = index {
-                if let Some(model) = p["model"].as_str() {
+                // Response labels apply only to this measurement, never to later calls.
+                if foreign {
+                    self.records[i].model.clear();
+                    self.records[i].speed.clear();
+                }
+                if let Some(model) = p["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
                     self.records[i].model = model.to_owned();
+                }
+                if let Some(speed) = reported_speed(p).or_else(|| reported_speed(&p["usage"])) {
+                    self.records[i].speed = speed;
                 }
                 if (p["usage"].get("cache_write_input_tokens").is_some() && c.write.is_none())
                     || (p["usage"].get("reasoning_output_tokens").is_some()
@@ -386,12 +427,7 @@ impl Accumulator {
             }
             // A foreign response is still an individual measurement. Its
             // cumulative endpoint cannot acknowledge this file's snapshots.
-            if self
-                .session_id
-                .as_deref()
-                .zip(p["thread_id"].as_str())
-                .is_some_and(|(s, t)| s != t)
-            {
+            if foreign {
                 self.gap(at, Gap::Unknown);
                 if let Some(i) = index {
                     self.records[i].partial = true;
@@ -679,7 +715,14 @@ impl Accumulator {
         if delta.read.is_none() {
             delta.write = None;
         }
-        self.push(at, key, delta, true);
+        if let Some(i) = self.push(at, key, delta, true) {
+            // A cumulative delta may span several responses.
+            if last.is_some_and(|l| l.agrees(delta)) {
+                if let Some(speed) = reported_speed(&info["last_token_usage"]) {
+                    self.records[i].speed = speed;
+                }
+            }
+        }
     }
 }
 #[derive(Default)]
@@ -728,6 +771,8 @@ impl FileState {
             if !(line.contains("\"session_meta\"")
                 || line.contains("\"token_count\"")
                 || line.contains("\"token_usage")
+                || line.contains("\"task_started\"")
+                || line.contains("\"turn_started\"")
                 || line.contains("\"turn_context\""))
             {
                 continue;
@@ -1031,6 +1076,31 @@ mod tests {
     }
 
     #[test]
+    fn response_labels_stay_with_their_response_and_turn() {
+        let mut count = Accumulator::default();
+        count.ingest(&serde_json::json!({"type":"turn_context","payload":{"turn_id":"a","model":"context","speed":"standard"}}));
+        let mut first = response_for("one", &described_event(100, [5, 0, 0], [5, 0, 0]));
+        first["payload"]["model"] = "actual".into();
+        first["payload"]["usage"]["serviceTier"] = "priority".into();
+        count.ingest(&first);
+        count.ingest(&response_for(
+            "two",
+            &described_event(101, [10, 0, 0], [5, 0, 0]),
+        ));
+        let mut third = response_for("three", &described_event(102, [15, 0, 0], [5, 0, 0]));
+        third["payload"]["turn_id"] = "b".into();
+        third["payload"]["service_tier"] = "pro".into();
+        third["payload"]["thread_token_usage"]["speed"] = "fast".into();
+        count.ingest(&third);
+        assert_eq!(count.records[0].model, "actual");
+        assert_eq!(count.records[0].speed, "priority");
+        assert_eq!(count.records[1].model, "context");
+        assert_eq!(count.records[1].speed, "standard");
+        assert!(count.records[2].model.is_empty());
+        assert!(count.records[2].speed.is_empty());
+    }
+
+    #[test]
     fn model_switch_applies_only_to_new_deltas_for_day_and_cycle() {
         let root = std::env::temp_dir().join(format!("widget-models-{}", std::process::id()));
         let sessions = root.join("sessions");
@@ -1059,6 +1129,7 @@ mod tests {
             .summarize(ts(100), ts(103));
         let mut expected = Totals::default();
         expected.add("second", "", 4, 2, 1, 0, 0);
+        expected.record_price("second","",None);
         let mut cycle = CycleCounter::default();
         let time = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
         assert_eq!(
@@ -1067,6 +1138,7 @@ mod tests {
         );
         assert_eq!(cycle.models, expected);
         expected.add("first", "fast", 5, 10, 3, 0, 0);
+        expected.record_price("first","fast",None);
         assert_eq!(models, expected);
         fs::remove_file(path).unwrap();
         fs::remove_dir(sessions).unwrap();
@@ -1224,7 +1296,9 @@ mod tests {
         assert_eq!(usage.gross, 28);
         let mut expected = Totals::default();
         expected.add("first", "", 8, 10, 2, 0, 0);
+        expected.record_price("first","",None);
         expected.add("second", "", 2, 5, 1, 0, 0);
+        expected.record_price("second","",None);
         assert_eq!(models, expected);
         let mut cycle = CycleCounter::default();
         let time = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);

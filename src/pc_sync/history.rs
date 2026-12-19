@@ -278,7 +278,7 @@ mod tests {
         let current = snapshot(day, vec![response("shared", now)], now);
         history.receive(vec![current.clone()], now, Some(&root));
         let stats = |h: &History| merge(&h.samples("codex", day), false).unwrap().stats;
-        assert_eq!(stats(&history).weighted, Some(162));
+        assert_eq!(stats(&history).weighted, Some(81));
         assert!(!stats(&history).partial);
         let mut other = sample("claude", day, vec![], false, false);
         other.at = now.timestamp();
@@ -290,7 +290,7 @@ mod tests {
         let mut restored = History::restore(&root, now);
         assert_eq!(
             (stats(&restored).weighted, stats(&restored).partial),
-            (Some(162), true)
+            (Some(81), true)
         );
         restored.receive(vec![current], now, Some(&root));
         assert!(!stats(&restored).partial);
@@ -341,7 +341,7 @@ mod tests {
         let full = cycle(&history, now);
         assert_eq!(
             (full.gross, full.net, full.count, full.weighted),
-            (900, Some(720), 9, Some(1296))
+            (900, Some(720), 9, Some(648))
         );
         assert_eq!(
             (full.free_gross, full.free_net, full.partial),
