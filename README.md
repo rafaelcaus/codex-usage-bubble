@@ -24,7 +24,7 @@ Clique no botão do canto superior esquerdo para alternar entre **Faixa**, **An�
 
 ## Do saldo ao detalhe de cada token
 
-Em **Configurações → Informações → Tokens de hoje**, escolha **Ponderado (estimativa)**, **Sem leitura de cache**, **Bruto com cache** ou **Custo de API (US$)**. O padrão ≈ ponderado expressa custo relativo ao preço de entrada de um modelo de referência. O saldo em % é informado pelo serviço. As imagens podem mostrar o modo sem leitura de cache.
+Em **Configurações → Informações → Métrica de consumo**, escolha **Ponderado (padrão)**, **Sem leitura de cache**, **Bruto com cache** ou **Custo de API (US$)**. O padrão ≈ ponderado expressa custo relativo ao preço de entrada de um modelo de referência. O saldo em % é informado pelo serviço. As imagens podem mostrar o modo sem leitura de cache.
 
 | Resumo | Composição |
 | :---: | :---: |
