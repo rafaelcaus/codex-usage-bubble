@@ -1044,8 +1044,7 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
     if id == ProviderId::ChatGpt {
         let today = chrono::Local::now().date_naive();
         let local = crate::local_usage::latest();
-        let models = local.models.clone();
-        show_daily(entry, id, local.stats, local.age_secs(), metric);
+        let models = show_daily(entry, id, local.stats, local.age_secs(), metric).unwrap_or_else(|| local.models.clone());
         apply_estimate(entry, id, &models, cycle_card);
         let credits = crate::reset_credits::latest();
         entry.credits_title = credits.title;
@@ -1073,8 +1072,8 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
         entry.credits_expiry_text.clear();
         if id == ProviderId::Claude {
             let local = crate::claude_local_usage::latest();
-            show_daily(entry, id, local.stats, local.age_secs(), metric);
-            apply_estimate(entry, id, &local.models, cycle_card);
+            let models = show_daily(entry, id, local.stats, local.age_secs(), metric);
+            apply_estimate(entry, id, models.as_ref().unwrap_or(&local.models), cycle_card);
         } else {
             entry.today_micro.clear();
             entry.today_title.clear();
@@ -1115,7 +1114,8 @@ fn show_daily(
     mut stats: crate::ledger::Stats,
     mut age: i64,
     metric: TokenMetric,
-) {
+) -> Option<crate::models::Totals> {
+    let mut merged = None;
     let provider = if id == ProviderId::Claude {
         "claude"
     } else {
@@ -1126,6 +1126,7 @@ fn show_daily(
     if crate::pc_sync::enabled() {
         if let Some(data) = crate::pc_sync::latest(provider).filter(|s| s.remote_pcs > 0) {
             stats = data.stats;
+            merged = Some(data.models);
             age = (chrono::Local::now().timestamp() - data.oldest).max(0);
             stats.partial |= age >= 180 || !data.includes_local;
             source = match (data.includes_local, data.remote_pcs) {
@@ -1142,6 +1143,7 @@ fn show_daily(
     if let Some(note) = status {
         entry.summary.push(("Sincronização".into(), note.into()));
     }
+    merged
 }
 
 fn display_stats(
@@ -1206,17 +1208,6 @@ fn apply_estimate(
     totals: &crate::models::Totals,
     cycle: Option<String>,
 ) {
-    if let Some(units) = totals.estimate(id) {
-        let value = crate::codex_tokens::format_tokens(units);
-        let reference = if id == ProviderId::Claude {
-            "Opus 5.5"
-        } else {
-            "GPT-6.3 Astra"
-        };
-        entry
-            .token_breakdown
-            .push(format!("Este PC ≈ {value} equiv. · base {reference}"));
-    }
     if let Some(cycle) = cycle {
         entry.summary.push(("Ciclo".into(), cycle));
     }

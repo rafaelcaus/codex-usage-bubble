@@ -160,6 +160,7 @@ impl Sample {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Total {
+    pub models: crate::models::Totals,
     pub pcs: usize,
     pub stats: Stats,
     pub includes_local: bool,
@@ -305,8 +306,8 @@ fn merge(samples: &[Sample], includes_local: bool) -> Option<Total> {
         .flat_map(|s| s.records.iter().cloned())
         .collect();
     let disputed = disputed(&records, &first.provider, |r| r.day() == Some(first.day));
-    let mut stats =
-        crate::ledger::summarize_provider(records, first.day, first.provider == "claude");
+    let (mut stats, models) =
+        crate::ledger::daily_provider(records, first.day, first.provider == "claude");
     stats.partial |= disputed;
     stats.partial |= samples.iter().any(|s| s.partial);
     stats.inconsistent |= samples.iter().any(|s| s.inconsistent);
@@ -314,6 +315,7 @@ fn merge(samples: &[Sample], includes_local: bool) -> Option<Total> {
         stats.weighted = None;
     }
     Some(Total {
+        models,
         pcs: samples.len(),
         includes_local,
         remote_pcs: samples.len().saturating_sub(usize::from(includes_local)),

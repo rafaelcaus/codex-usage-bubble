@@ -98,19 +98,28 @@ fn rates(provider: ProviderId, model: &str, speed: &str) -> Option<Rates> {
         (ProviderId::Claude, "claude-fable-5" | "claude-mythos-5") => claude(10., 1., 50.),
         (
             ProviderId::Claude,
-            "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
-            | "claude-opus-4-5" | "claude-opus-4-5-20251101",
+            "claude-opus-5"
+            | "claude-opus-4-8"
+            | "claude-opus-4-7"
+            | "claude-opus-4-6"
+            | "claude-opus-4-5"
+            | "claude-opus-4-5-20251101",
         ) => claude(5., 0.50, 25.),
         (
             ProviderId::Claude,
-            "claude-opus-4-1" | "claude-opus-4-1-20250805" | "claude-opus-4"
+            "claude-opus-4-1"
+            | "claude-opus-4-1-20250805"
+            | "claude-opus-4"
             | "claude-opus-4-20250514",
         ) => claude(15., 1.50, 75.),
         (ProviderId::Claude, "claude-sonnet-5") => claude(2., 0.20, 10.),
         (
             ProviderId::Claude,
-            "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929"
-            | "claude-sonnet-4" | "claude-sonnet-4-20250514",
+            "claude-sonnet-4-6"
+            | "claude-sonnet-4-5"
+            | "claude-sonnet-4-5-20250929"
+            | "claude-sonnet-4"
+            | "claude-sonnet-4-20250514",
         ) => claude(3., 0.30, 15.),
         (ProviderId::Claude, "claude-haiku-4-5" | "claude-haiku-4-5-20251001") => {
             claude(1., 0.10, 5.)
@@ -144,7 +153,17 @@ pub fn wire_labels_valid(model: &str, speed: &str) -> bool {
     (matches!(model, "" | "codex-auto-review")
         || rates(ProviderId::ChatGpt, model, "").is_some()
         || rates(ProviderId::Claude, model, "").is_some())
-        && matches!(speed, "" | "standard" | "default" | "normal" | "auto" | "priority" | "fast" | "ultrafast" | "unknown")
+        && matches!(
+            speed,
+            "" | "standard"
+                | "default"
+                | "normal"
+                | "auto"
+                | "priority"
+                | "fast"
+                | "ultrafast"
+                | "unknown"
+        )
 }
 
 impl Totals {
@@ -202,7 +221,7 @@ impl Totals {
                 "standard" | "default" => String::new(),
                 other => format!(" · {other}"),
             };
-            if model=="codex-auto-review" && provider==ProviderId::ChatGpt {
+            if model == "codex-auto-review" && provider == ProviderId::ChatGpt {
                 lines.push("Revisão de segurança · gratuita".into());
             } else {
                 lines.push(format!("{name}{speed_label}"));

@@ -24,7 +24,7 @@ Clique no botão do canto superior esquerdo para alternar entre **Faixa**, **An�
 
 ## Do saldo ao detalhe de cada token
 
-O cartão mostra **Tokens hoje**. A leitura de cache fica fora desse número. Abra o resumo para conferir o total bruto, os PCs incluídos e a idade dos dados. Em **Composição**, veja como a entrada e a saída formam o total.
+Em **Configurações → Informações → Tokens de hoje**, escolha **Ponderado (estimativa)**, **Sem leitura de cache** ou **Bruto com cache**. O padrão ≈ ponderado expressa custo relativo ao preço de entrada de um modelo de referência. O saldo em % é informado pelo serviço. As imagens podem mostrar o modo sem leitura de cache.
 
 | Resumo | Composição |
 | :---: | :---: |
@@ -59,14 +59,14 @@ Em **Configurações → Geral**, ative **Mostrar Codex** e **Mostrar Claude** p
 - **Barras** empilha os dois serviços e mostra os limites disponíveis.
 - **Faixa** coloca os serviços lado a lado e mostra os dois limites quando disponíveis no modo expandido.
 
-Nos três formatos, a cor acompanha o saldo restante. Turquesa indica mais de 50%, azul de 26% a 50%, âmbar de 11% a 25%, laranja até 10% e vermelho indica saldo esgotado. O tempo até a renovação aparece em texto, com segundos apenas no último minuto. O painel de detalhes segue as mesmas faixas de cor para os dois serviços. O número branco em **Tokens hoje** exclui leituras de cache. O resumo informa lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
+Nos três formatos, a cor acompanha o saldo restante. Turquesa indica mais de 50%, azul de 26% a 50%, âmbar de 11% a 25%, laranja até 10% e vermelho indica saldo esgotado. O tempo até a renovação aparece em texto, com segundos apenas no último minuto. O painel de detalhes segue as mesmas faixas de cor para os dois serviços. O valor diário segue a métrica selecionada. O resumo informa lacunas ou inconsistências. Confira a origem, a quantidade de PCs e a idade dos dados no resumo. Arraste de qualquer lado para mover o conjunto. Clique no serviço desejado para abrir seus detalhes. O modo compacto funciona nos três formatos. Com um único serviço em Anéis, clicar no anel alterna o modo compacto e clicar no texto abre os detalhes.
 
 ## Escolher o que aparece
 
 Botão direito na bolha → **Abrir configurações → Informações**:
 - Quando renova.
 - Segundo limite, quando fornecido pelo serviço.
-- Tokens de hoje sem leitura de cache.
+- Tokens de hoje na métrica selecionada.
 - Média de 7 dias informada pela conta do Codex, no painel de detalhes.
 - Resets disponíveis do Codex.
 
@@ -76,7 +76,7 @@ As opções ficam salvas. O cartão se ajusta ao conteúdo. O modo compacto mant
 
 ## Como interpretar a medição
 
-| Serviço | Total bruto nos detalhes | Sem leitura de cache no cartão |
+| Serviço | Total bruto nos detalhes | Sem leitura de cache |
 |---|---|---|
 | Codex | Entrada total + saída | Entrada total − leitura + saída |
 | Claude Code | Entrada comum + criação + leitura + saída | Entrada comum + criação + saída |
@@ -85,21 +85,21 @@ No Codex, a escrita de cache já pertence à entrada. O raciocínio já pertence
 
 O leitor usa o horário local do Windows. Atribui a resposta ao dia do primeiro encerramento válido. Cópias posteriores podem preencher detalhes ausentes. Valores incompatíveis sinalizam inconsistência. Observações provisórias aparecem com cobertura parcial. Os PCs trocam registros de hoje e ontem. Para reconhecer cópias mais antigas neste PC, o leitor consulta os identificadores de respostas concluídas nos históricos locais anteriores. Os arquivos diários em `%LOCALAPPDATA%\ClaudeCodeUsageBubble\measurements-v2` preservam os contadores locais, horários, modelo, origem, qualidade e identificadores transformados por hash. Não armazenam texto das conversas. O histórico fica no perfil do Windows, separado por serviço. A troca de conta no mesmo perfil pode misturar medições.
 
-**Configurações → Geral → Sincronizar PCs · Tailscale** conecta a um receptor configurado previamente na mesma conta Tailscale. A versão instalada aparece no topo da janela e o estado da conexão fica abaixo do botão. A conexão é aplicada imediatamente. No segundo PC, selecione o nome do receptor e confirme. A cada 15 segundos o widget troca apenas os contadores por resposta dos dois serviços, a qualidade, os horários e os hashes dos IDs e seus vínculos. As duas máquinas devem usar as mesmas contas de consumo e o mesmo fuso. O resumo mostra a idade da amostra mais antiga. Uma amostra retida por 3 minutos ou mais fica marcada como parcial. Atualize ambos para o protocolo V2. A versão anterior usa totais incompatíveis e fica fora da união. Reiniciar sem o outro PC conectado perde a amostra remota até reconectar.
+**Configurações → Geral → Sincronizar PCs · Tailscale** conecta a um receptor configurado previamente na mesma conta Tailscale. A versão instalada aparece no topo da janela e o estado da conexão fica abaixo do botão. A conexão é aplicada imediatamente. No segundo PC, selecione o nome do receptor e confirme. A cada 15 segundos o widget troca contadores, modelo e velocidade de uma lista fechada, qualidade, horários e identificadores pseudonimizados. As duas máquinas devem usar as mesmas contas de consumo e o mesmo fuso. O resumo mostra a idade da amostra mais antiga. Uma amostra retida por 3 minutos ou mais fica marcada como parcial. Atualize os dois PCs para o protocolo V3. Versões anteriores ficam fora da união. O cache local por par mantém amostras em oito datas para os ciclos. Dias anteriores são recuperados gradualmente. Lacunas e dados antigos são sinalizados.
 
 Para preparar o receptor, use o ID estável do cliente em Peer do comando tailscale status --json. Salve {"peer_id":"ID_DO_CLIENTE","server":true} em %LOCALAPPDATA%\ClaudeCodeUsageBubble\pc-sync.json e reinicie o widget. Com a porta 47629 livre e o computador local confiável, use `tailscale serve --bg --tcp=47629 --proxy-protocol=1 tcp://127.0.0.1:47629`. O receptor confia no cabeçalho PROXY v1 do encaminhador local e verifica o IPv4 Tailscale do dispositivo pareado. Não use Funnel. Para desativar o encaminhamento use `tailscale serve --tcp=47629 off` além de desligar a sincronização no menu. Não exponha essa porta local em redes públicas.
 
-**Sincronizar PCs → Pasta privada** é uma alternativa opcional. Selecione em cada PC a mesma pasta privada já sincronizada, com as mesmas contas e fuso. O widget cria arquivos diários em WidgetClaudeCodex-v2, separados por serviço e computador. Eles contêm contagens, horários e identificadores resumidos por hash, legíveis por quem tiver acesso à pasta. Nenhuma conversa ou chave é copiada. A coleta inclui os dois serviços mesmo se o cartão estiver oculto. O menu permite desligar sem apagar o histórico.
+**Sincronizar PCs → Pasta privada** é uma alternativa opcional. Selecione em cada PC a mesma pasta privada já sincronizada, com as mesmas contas e fuso. O widget cria arquivos diários em WidgetClaudeCodex-v3, separados por serviço e computador. Eles contêm contagens, modelo, velocidade, horários e identificadores resumidos por hash, legíveis por quem tiver acesso à pasta. Nenhuma conversa ou chave é copiada. A coleta inclui os dois serviços mesmo se o cartão estiver oculto. O menu permite desligar sem apagar o histórico.
 
-A sincronização consulta a pasta a cada 30 segundos. IDs sem vínculo conhecido entre as cópias, registros ausentes e PCs desconectados podem afetar os totais. Os modelos e ciclos permanecem locais.
+A sincronização consulta a pasta a cada 30 segundos. IDs sem vínculo conhecido entre as cópias, registros ausentes e PCs desconectados podem afetar os totais. O cálculo por ciclo também usa a união dos PCs quando disponível.
 
 **Ver detalhes do consumo** abre em **Resumo**. A aba **Composição** mostra entrada, leitura, escrita, saída e raciocínio quando disponíveis. Expanda **Por modelo neste PC** para consultar os registros locais. A aba **Ciclos no PC** depende dos arquivos originais disponíveis.
 
-Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [taxas de créditos do Codex](https://learn.chatgpt.com/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 13/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
+Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [taxas de créditos do Codex](https://learn.chatgpt.com/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 19/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
 
-O widget assume velocidade padrão quando ausente. No Claude, usa a duração da gravação de cache informada no registro ou nas iterações. Se a duração não puder ser determinada, conserva o volume e omite a estimativa que depende dela. Quando falta um peso, a estimativa fica indisponível e o cartão mantém o total sem leitura de cache. A relação observada de equivalentes locais por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
+O widget assume velocidade padrão quando ausente. No Claude, usa a duração da gravação de cache informada no registro ou nas iterações. Se a duração não puder ser determinada, conserva o volume e omite a estimativa que depende dela. Quando falta um peso, a estimativa fica indisponível sem substituir silenciosamente a métrica. A relação observada de equivalentes por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
-Em **Ver detalhes do consumo**, o widget também mostra os tokens locais sem leitura de cache no ciclo de cada cota, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. Sessões remotas sem registros neste PC ficam fora desses totais.
+Em **Ver detalhes do consumo**, o widget também mostra o consumo por ciclo, o escopo e a cobertura, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. O histórico local de cotas mantém até 35 dias de observações por janela, com horário, percentual, estimativa e escopo. As revisões de segurança automáticas do Codex aparecem nos volumes técnicos e têm peso zero no ponderado. Os equivalentes não predizem o débito da assinatura. A [OpenAI explica a diferença entre créditos e uso incluído](https://help.openai.com/en/articles/20001275-agentic-tools-in-chatgpt).
 
 No Codex, cada arquivo mantém a identidade inicial da sessão mesmo quando um subagente herda cabeçalhos do pai. O contador prioriza `token_usage_record.payload.usage` por `response_id`. Confere quais respostas um acumulado cobre e usa as diferenças em trechos antigos. Sem uma referência anterior, um saldo compatível com a última resposta pode entrar como parcial, sem criar vínculo permanente apenas pela proximidade de horário e pelo valor igual. Uma queda sem reinício comprovado deixa uma lacuna. A projeção usa até 15 minutos da mesma janela semanal e recomeça após a renovação.
 

@@ -199,9 +199,9 @@ impl History {
         // before cutting at the reset, never add already aggregated totals.
         partial |= disputed(&local, provider, |r| (from..to).contains(&r.at));
         let (mut stats, totals) =
-            crate::ledger::range_provider(local, from, to, provider == "claude");
+            crate::ledger::cycle_provider(local, from, to, provider == "claude");
         stats.partial |= partial;
-        stats.inconsistent |= inconsistent;
+        stats.partial |= inconsistent;
         if stats.inconsistent {
             stats.weighted = None;
             return Some((stats, Default::default()));

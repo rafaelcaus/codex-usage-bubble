@@ -76,7 +76,9 @@ impl Record {
             && self.valid_counts()
     }
     pub fn valid_wire(&self) -> bool {
-        crate::models::wire_labels_valid(&self.model, &self.speed) && self.aliases.len() <= 64 && self.valid()
+        crate::models::wire_labels_valid(&self.model, &self.speed)
+            && self.aliases.len() <= 64
+            && self.valid()
     }
     pub(crate) fn day(&self) -> Option<NaiveDate> {
         Some(
@@ -228,6 +230,7 @@ fn reconcile(mut records: Vec<Record>) -> Vec<Record> {
                     !r.legacy,
                     !r.partial,
                     r.read.is_some(),
+                    r.gross > 0,
                     r.at,
                     r.gross,
                     r.output,
@@ -278,9 +281,15 @@ fn reconcile(mut records: Vec<Record>) -> Vec<Record> {
                     continue;
                 }
                 let conflict = best.gross != other.gross
-                    || (!best.model.is_empty() && !other.model.is_empty() && best.model != other.model)
-                    || (!best.speed.is_empty() && !other.speed.is_empty() && best.speed != other.speed
-                        && ![&best.speed, &other.speed].iter().all(|s| matches!(s.as_str(), "standard" | "normal" | "default" | "auto")))
+                    || (!best.model.is_empty()
+                        && !other.model.is_empty()
+                        && best.model != other.model)
+                    || (!best.speed.is_empty()
+                        && !other.speed.is_empty()
+                        && best.speed != other.speed
+                        && ![&best.speed, &other.speed].iter().all(|s| {
+                            matches!(s.as_str(), "standard" | "normal" | "default" | "auto")
+                        }))
                     || [
                         (best.output, other.output),
                         (best.read, other.read),
@@ -367,7 +376,7 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
             estimate = false;
             continue;
         };
-        if !claude && r.model=="codex-auto-review" {
+        if !claude && r.model == "codex-auto-review" {
             stats.free_gross += r.gross;
             stats.free_net += r.gross - read;
         } else if r.speed.is_empty() {
@@ -419,8 +428,14 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Record>, claude: bool) -> (Stats
     if !estimate || stats.inconsistent {
         models = Totals::default();
     }
-    stats.weighted = if stats.count == 0 { Some(0) } else {
-        models.estimate(if claude { crate::usage::ProviderId::Claude } else { crate::usage::ProviderId::ChatGpt })
+    stats.weighted = if stats.count == 0 {
+        Some(0)
+    } else {
+        models.estimate(if claude {
+            crate::usage::ProviderId::Claude
+        } else {
+            crate::usage::ProviderId::ChatGpt
+        })
     };
     (stats, models)
 }
@@ -430,18 +445,51 @@ pub fn summarize(records: Vec<Record>, day: NaiveDate) -> Stats {
 }
 
 pub fn summarize_provider(records: Vec<Record>, day: NaiveDate, claude: bool) -> Stats {
+    daily_provider(records, day, claude).0
+}
+
+pub fn daily_provider(records: Vec<Record>, day: NaiveDate, claude: bool) -> (Stats, Totals) {
     aggregate(
         reconcile(records).iter().filter(|r| r.day() == Some(day)),
         claude,
     )
-    .0
 }
 
 pub fn summarize_range(records: Vec<Record>, from_ms: i64, to_ms: i64) -> (Stats, Totals) {
     range_provider(records, from_ms, to_ms, false)
 }
 
-pub fn range_provider(records: Vec<Record>, from_ms: i64, to_ms: i64, claude: bool) -> (Stats, Totals) {
+/// A disputed response cannot invalidate the other six days of a cycle.
+/// Exclude it *after* resolving aliases, and publish only a marked subtotal.
+pub fn cycle_provider(
+    records: Vec<Record>,
+    from_ms: i64,
+    to_ms: i64,
+    claude: bool,
+) -> (Stats, Totals) {
+    let rows = reconcile(records);
+    let mut excluded = false;
+    let (mut stats, models) = aggregate(
+        rows.iter().filter(|r| {
+            if !(from_ms..to_ms).contains(&r.at) {
+                return false;
+            }
+            let skip = r.inconsistent || r.provisional || r.read.is_none() || r.output.is_none();
+            excluded |= skip;
+            !skip
+        }),
+        claude,
+    );
+    stats.partial |= excluded;
+    (stats, models)
+}
+
+pub fn range_provider(
+    records: Vec<Record>,
+    from_ms: i64,
+    to_ms: i64,
+    claude: bool,
+) -> (Stats, Totals) {
     aggregate(
         reconcile(records)
             .iter()
@@ -479,14 +527,21 @@ pub fn local_days(provider: &'static str, start: NaiveDate, end: NaiveDate) -> (
     let mut records = Vec::new();
     let mut partial = false;
     for day in start.iter_days().take_while(|d| *d <= end).take(10) {
-        if !ledger.root.as_ref().is_some_and(|dir| dir.join(format!("{day}.json")).is_file()) {
+        if !ledger
+            .root
+            .as_ref()
+            .is_some_and(|dir| dir.join(format!("{day}.json")).is_file())
+        {
             partial = true;
             continue;
         }
         ledger.load(day);
         records.append(&mut ledger.days.get_mut(&day).unwrap().records);
     }
-    (records, partial || !ledger.blocked.is_empty() || end.signed_duration_since(start).num_days()>=10)
+    (
+        records,
+        partial || !ledger.blocked.is_empty() || end.signed_duration_since(start).num_days() >= 10,
+    )
 }
 
 impl Ledger {
@@ -707,6 +762,9 @@ impl Ledger {
             aggregate(self.days[&day].records.iter(), self.provider == "claude");
         stats.partial |= partial;
         stats.inconsistent |= inconsistent;
+        if stats.inconsistent {
+            stats.weighted = None;
+        }
         #[cfg(not(test))]
         if crate::pc_sync::enabled() {
             let recent = rows
@@ -1054,40 +1112,60 @@ mod tests {
 #[cfg(test)]
 mod weighted_tests {
     use super::*;
-    fn response(id:&str,model:&str,gross:u64,read:u64,output:u64) -> Record {
-        Record { id:id.into(), at:1, model:model.into(), gross, read:Some(read), output:Some(output),
-            write:Some(0), ..Default::default() }
+    fn response(id: &str, model: &str, gross: u64, read: u64, output: u64) -> Record {
+        Record {
+            id: id.into(),
+            at: 1,
+            model: model.into(),
+            gross,
+            read: Some(read),
+            output: Some(output),
+            write: Some(0),
+            ..Default::default()
+        }
     }
     #[test]
     fn real_astra_sample_excludes_safety_review_only_from_estimate() {
-        let a=response("a","gpt-6.3-astra",89_656_499,88_320_161,143_514);
-        let review=response("b","codex-auto-review",1_912_685,1_755_346,3_240);
-        let (s,_)=range_provider(vec![a.clone(),review,a],0,2,false);
-        assert_eq!((s.count,s.gross,s.net),(2,91_569_184,Some(1_493_677)));
-        assert_eq!((s.free_net,s.weighted),(157_339,Some(6_326_402)));
+        let a = response("a", "gpt-6.3-astra", 89_656_499, 88_320_161, 143_514);
+        let review = response("b", "codex-auto-review", 1_912_685, 1_755_346, 3_240);
+        let (s, _) = range_provider(vec![a.clone(), review, a], 0, 2, false);
+        assert_eq!((s.count, s.gross, s.net), (2, 91_569_184, Some(1_493_677)));
+        assert_eq!((s.free_net, s.weighted), (157_339, Some(6_326_402)));
         assert!(s.assumed_speed);
     }
     #[test]
     fn real_opus_sample_does_not_charge_cache_twice() {
-        let mut a=response("a","claude-opus-5-5",122_279_688,119_797_998,400_396);
-        a.write=Some(2_080_032);
-        a.write60=Some(919_401);
-        a.speed="standard".into();
-        let (s,_)=range_provider(vec![a.clone(),a.clone()],0,2,true);
-        assert_eq!((s.count,s.net,s.weighted),(1,Some(2_481_690),Some(11_282_733)));
+        let mut a = response("a", "claude-opus-5-5", 122_279_688, 119_797_998, 400_396);
+        a.write = Some(2_080_032);
+        a.write60 = Some(919_401);
+        a.speed = "standard".into();
+        let (s, _) = range_provider(vec![a.clone(), a.clone()], 0, 2, true);
+        assert_eq!(
+            (s.count, s.net, s.weighted),
+            (1, Some(2_481_690), Some(11_282_733))
+        );
         assert!(!s.assumed_speed);
-        a.write60=None;
-        assert_eq!(range_provider(vec![a],0,2,true).0.weighted,None);
+        a.write60 = None;
+        assert_eq!(range_provider(vec![a], 0, 2, true).0.weighted, None);
+    }
+    #[test]
+    fn disputed_cycle_retains_only_uncontested_responses() {
+        let mut disputed = response("a", "gpt-6.3-astra", 100, 60, 20);
+        disputed.inconsistent = true;
+        let b = response("b", "gpt-6.3-astra", 200, 100, 20);
+        let (s, _) = cycle_provider(vec![disputed, b], 0, 2, false);
+        assert!(s.partial);
+        assert_eq!((s.count, s.gross, s.weighted), (1, 200, Some(185)));
     }
     #[test]
     fn unsupported_rates_do_not_create_free_usage() {
-        let a=response("a","unlisted",400,300,80);
-        let s=range_provider(vec![a],0,2,false).0;
-        assert_eq!((s.net,s.weighted),(Some(100),None));
-        let x=response("b","gpt-6.3-astra",400,300,80);
-        let mut y=x.clone();
-        y.model="codex-auto-review".into();
-        let s=range_provider(vec![x,y],0,2,false).0;
+        let a = response("a", "unlisted", 400, 300, 80);
+        let s = range_provider(vec![a], 0, 2, false).0;
+        assert_eq!((s.net, s.weighted), (Some(100), None));
+        let x = response("b", "gpt-6.3-astra", 400, 300, 80);
+        let mut y = x.clone();
+        y.model = "codex-auto-review".into();
+        let s = range_provider(vec![x, y], 0, 2, false).0;
         assert!(s.inconsistent && s.weighted.is_none());
     }
 }

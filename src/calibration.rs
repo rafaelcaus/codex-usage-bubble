@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // A one-point change is particularly sensitive to rounding in Desktop.
 const MIN_POINTS: f64 = 3.0;
-// The local cycle worker samples every ten seconds, independently of the quota.
+// The local cycle worker samples every thirty seconds, independently of the quota.
 const LOG_GRACE_SECS: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
