@@ -37,9 +37,9 @@ struct Reading {
     paired: bool,
     gross: Option<u64>,
     usd: Option<u64>,
-    unpriced:usize,
-    unweighted:usize,
-    assumed:bool,
+    unpriced: usize,
+    unweighted: usize,
+    assumed: bool,
 }
 
 #[derive(Default)]
@@ -117,10 +117,14 @@ pub fn start(on_sample: impl Fn() + Send + 'static) {
                         sample,
                         paired,
                         partial,
-                        usd: if fallback || stats.count==0 && partial {None} else {stats.usd_nanos},
+                        usd: if fallback || stats.count == 0 && partial {
+                            None
+                        } else {
+                            stats.usd_nanos
+                        },
                         unpriced: stats.unpriced,
                         unweighted: stats.unweighted,
-                        assumed:stats.assumed_speed,
+                        assumed: stats.assumed_speed,
                         gross: (!fallback && !stats.inconsistent && (stats.count > 0 || !partial))
                             .then_some(stats.gross),
                     });
@@ -152,11 +156,12 @@ pub fn append_models(
 pub fn lines(
     provider: ProviderId,
     windows: UsageWindows,
+    metric: crate::preferences::TokenMetric,
     weekly_observed_at: Option<SystemTime>,
     observed_at: Option<SystemTime>,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Option<String>, Vec<(String, String)>) {
     let Some(index) = ProviderId::LIVE_USAGE.iter().position(|&id| id == provider) else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, Vec::new());
     };
     let now = SystemTime::now();
     let shown = windows.displayed();
@@ -176,6 +181,7 @@ pub fn lines(
 
     let mut lines = Vec::new();
     let mut card = None;
+    let mut compact = Vec::new();
     for (slot, (window, cycle)) in shown.iter().zip(cycles).enumerate() {
         let Some(cycle) = cycle else {
             lines.push(format!("{} · início do ciclo indisponível", window.label()));
@@ -187,7 +193,7 @@ pub fn lines(
         let sample = reading.and_then(|reading| reading.sample.as_ref());
         let label = window.label();
         let paired = reading.is_some_and(|r| r.paired);
-        let incomplete = reading.is_none_or(|r| r.partial || r.unweighted>0);
+        let incomplete = reading.is_none_or(|r| r.partial || r.unweighted > 0);
         let amount = match sample {
             Some((tokens, _)) => format!("{} sem leitura de cache", format_tokens(*tokens)),
             None if reading.is_none() => "aguardando leitura".into(),
@@ -214,21 +220,68 @@ pub fn lines(
         if let Some(n) = reading.and_then(|r| r.gross) {
             lines.push(format!("Com cache · {} tokens", format_tokens(n)));
         }
+        use crate::preferences::TokenMetric;
+        let value = match metric {
+            TokenMetric::Weighted => sample
+                .and_then(|(_, t)| t.subtotal(provider))
+                .map(|v| format!("≈ {} equiv.", format_tokens(v))),
+            TokenMetric::Usd => reading
+                .and_then(|r| r.usd)
+                .map(|v| crate::ledger::money(Some(v))),
+            TokenMetric::Net => sample.map(|(n, _)| format!("{} tokens", format_tokens(*n))),
+            TokenMetric::Gross => reading
+                .and_then(|r| r.gross)
+                .map(|v| format!("{} tokens", format_tokens(v))),
+        };
+        let uncertain = partial
+            || incomplete
+            || (metric == TokenMetric::Usd && reading.is_some_and(|r| r.unpriced > 0));
+        let flag = if uncertain && value.is_some() {
+            " · parcial"
+        } else {
+            ""
+        };
+        compact.push((
+            format!("Desde o reset · {label}{flag}"),
+            value.unwrap_or_else(|| {
+                if reading.is_none() {
+                    "Aguardando".into()
+                } else {
+                    "Indisponível".into()
+                }
+            }),
+        ));
         let observed = if cycle.duration_secs == 604800 {
             weekly_observed_at.or(observed_at)
         } else {
             observed_at
         };
         let units = sample.and_then(|(_, t)| t.estimate(provider));
-        let usd=reading.and_then(|r|r.usd);
-        let missing_price=reading.is_some_and(|r|r.unpriced>0);
-        if reading.is_some(){
-            lines.push(format!("API {} · {}",if missing_price {"parcial"} else {"estimada"},crate::ledger::money(usd)));
-            if reading.is_some_and(|r|r.assumed){lines.push("Velocidade ausente · padrão presumido".into());}
+        let usd = reading.and_then(|r| r.usd);
+        let missing_price = reading.is_some_and(|r| r.unpriced > 0);
+        if reading.is_some() {
+            lines.push(format!(
+                "API {} · {}",
+                if missing_price { "parcial" } else { "estimada" },
+                crate::ledger::money(usd)
+            ));
+            if reading.is_some_and(|r| r.assumed) {
+                lines.push("Velocidade ausente · padrão presumido".into());
+            }
         }
         if reading.is_some() && observed.is_some() {
-            crate::calibration::track(provider, *window, units, paired, incomplete || partial, observed, usd.filter(|_|!missing_price));
-            if !incomplete && !partial { lines.extend(crate::calibration::insights(provider,*window)); }
+            crate::calibration::track(
+                provider,
+                *window,
+                units,
+                paired,
+                incomplete || partial,
+                observed,
+                usd.filter(|_| !missing_price),
+            );
+            if !incomplete && !partial {
+                lines.extend(crate::calibration::insights(provider, *window));
+            }
         }
         if partial {
             lines.push("Parcial · horário exato do ajuste desconhecido".into());
@@ -245,7 +298,9 @@ pub fn lines(
                     };
                     card = Some(format!("{label}{marker} · {value} equiv."));
                 }
-                if !incomplete && !partial && totals.estimate(provider).is_some()
+                if !incomplete
+                    && !partial
+                    && totals.estimate(provider).is_some()
                     && observed.is_some_and(|t| {
                         now.duration_since(t).unwrap_or_default() < Duration::from_secs(180)
                     })
@@ -286,7 +341,7 @@ pub fn lines(
             observed.format("%d/%m %H:%M")
         ));
     }
-    (lines, card)
+    (lines, card, compact)
 }
 
 #[cfg(test)]

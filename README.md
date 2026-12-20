@@ -26,9 +26,9 @@ Clique no botão do canto superior esquerdo para alternar entre **Faixa**, **An�
 
 Em **Configurações → Informações → Métrica de consumo**, escolha **Ponderado (padrão)**, **Sem leitura de cache**, **Bruto com cache** ou **Custo de API (US$)**. O padrão ≈ ponderado expressa custo relativo ao preço de entrada de um modelo de referência. O saldo em % é informado pelo serviço. As imagens podem mostrar o modo sem leitura de cache.
 
-| Resumo | Composição |
+| Codex | Claude Code |
 | :---: | :---: |
-| <img src="docs/images/consumo-summary.png" alt="Resumo com os dois totais e a cobertura" width="396"> | <img src="docs/images/consumo-day.png" alt="Entrada, cache, saída e raciocínio" width="396"> |
+| <img src="docs/images/consumo-codex.png" alt="Codex com consumo diário e semanal" width="396"> | <img src="docs/images/consumo-claude.png" alt="Claude com consumo diário, de 5 horas e semanal" width="396"> |
 
 <details>
 <summary><strong>Veja o painel de configurações</strong></summary>
@@ -93,19 +93,19 @@ Para preparar o receptor, use o ID estável do cliente em Peer do comando tailsc
 
 A sincronização consulta a pasta a cada 30 segundos. IDs sem vínculo conhecido entre as cópias, registros ausentes e PCs desconectados podem afetar os totais. O cálculo por ciclo também usa a união dos PCs quando disponível.
 
-**Ver detalhes do consumo** abre em **Resumo**. A aba **Composição** mostra entrada, leitura, escrita, saída e raciocínio quando disponíveis. Expanda **Por modelo neste PC** para consultar os registros locais. A aba **Ciclos no PC** depende dos arquivos originais disponíveis.
+**Ver detalhes do consumo** reúne em uma tela o saldo, a renovação, o consumo de hoje e o consumo desde cada reset. A métrica escolhida vale para o dia e os ciclos. O rodapé indica a origem e a idade dos dados. As imagens usam valores ilustrativos.
 
-**Custo de API (US$)** estima o preço das respostas registradas, considerando modelo, velocidade informada, tamanho da entrada por chamada e duração de cache conforme as tarifas disponíveis. Esse valor não é a fatura nem o desconto da assinatura. O ponderado usa pesos padrão fixos e independe da velocidade. Em Composição, abra Por modelo para comparar as parcelas.
+**Custo de API (US$)** estima o preço das respostas registradas, considerando modelo, velocidade informada, tamanho da entrada por chamada e duração de cache conforme as tarifas disponíveis. Esse valor não é a fatura nem o desconto da assinatura. O ponderado usa pesos padrão fixos e independe da velocidade.
 
 O aplicativo baixa uma tabela pública de preços [LiteLLM](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) por HTTPS uma vez ao dia, sem incluir IDs de conta, registros ou conversas na consulta. Os preços Standard compatíveis valem a partir da coleta local. O histórico conserva até 366 alterações. Casos especiais e modelos sem tarifa dinâmica válida usam as tabelas internas quando disponíveis. Datas de coleta distintas podem produzir diferenças entre PCs.
 
-Em **Ciclos**, a calibração compara os pontos percentuais observados com respostas do mesmo período e escopo. A estimativa de 100% é uma extrapolação. A confiança descreve a cobertura de ciclos. Uma janela parcial ou desatualizada não serve de base para projetar a franquia. A v0.6.47 inicia uma nova série de calibração para não combinar pesos de versões diferentes. Os registros de tokens continuam disponíveis.
+A calibração compara os pontos percentuais observados com respostas do mesmo período e escopo. A estimativa de 100% é uma extrapolação. A confiança descreve a cobertura de ciclos. Uma janela parcial ou desatualizada não serve de base para projetar a franquia. A v0.6.47 inicia uma nova série de calibração para não combinar pesos de versões diferentes. Os registros de tokens continuam disponíveis.
 
 Cada equivalente corresponde ao peso de um token de entrada padrão do GPT-6.3 Astra no Codex ou do Opus 5.5 no Claude. A estimativa soma os volumes multiplicados pelas tarifas de cada modelo e divide pela tarifa de entrada da referência do serviço. As bases vêm das [tarifas Standard da OpenAI](https://developers.openai.com/api/docs/pricing) e dos [preços da API da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultados em 19/12/2026. A assinatura pode aplicar regras próprias. Os equivalentes servem para comparar períodos dentro do mesmo serviço.
 
 O widget assume velocidade padrão quando ausente. No Claude, usa a duração da gravação de cache informada no registro ou nas iterações. Se a duração não puder ser determinada, conserva o volume e omite a estimativa que depende dela. Quando falta um peso ou tarifa, o detalhe indica a cobertura parcial. Sem nenhum valor conhecido, aparece “Indisponível”. A relação observada de equivalentes por ponto percentual aparece após uma variação de pelo menos 3 pontos na mesma janela. Uso em outros dispositivos e atrasos das leituras podem afetar essa relação.
 
-Em **Ver detalhes do consumo**, o widget também mostra o consumo por ciclo, o escopo e a cobertura, o início estimado pela duração da janela e o tempo decorrido. Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. O histórico local de cotas mantém até 35 dias de observações por janela, com horário, percentual, estimativa e escopo. As revisões de segurança automáticas do Codex aparecem nos volumes técnicos e têm peso zero no ponderado. Os equivalentes não predizem o débito da assinatura. A [OpenAI explica a diferença entre créditos e uso incluído](https://help.openai.com/en/articles/20001275-agentic-tools-in-chatgpt).
+Quando o uso cai pelo menos um ponto percentual mantendo o mesmo prazo, a contagem parcial começa na primeira leitura da queda. O histórico local de cotas mantém até 35 dias de observações por janela, com horário, percentual, estimativa e escopo. As revisões de segurança automáticas do Codex aparecem nos volumes técnicos e têm peso zero no ponderado. Os equivalentes não predizem o débito da assinatura. A [OpenAI explica a diferença entre créditos e uso incluído](https://help.openai.com/en/articles/20001275-agentic-tools-in-chatgpt).
 
 No Codex, cada arquivo mantém a identidade inicial da sessão mesmo quando um subagente herda cabeçalhos do pai. O contador prioriza `token_usage_record.payload.usage` por `response_id`. Confere quais respostas um acumulado cobre e usa as diferenças em trechos antigos. Sem uma referência anterior, um saldo compatível com a última resposta pode entrar como parcial, sem criar vínculo permanente apenas pela proximidade de horário e pelo valor igual. Uma queda sem reinício comprovado deixa uma lacuna. A projeção usa até 15 minutos da mesma janela semanal e recomeça após a renovação.
 

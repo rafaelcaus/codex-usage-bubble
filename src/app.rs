@@ -150,6 +150,7 @@ struct ProviderUiState {
     summary: Vec<(String, String)>,
     token_breakdown: Vec<String>,
     cycle_lines: Vec<String>,
+    compact_cycles: Vec<(String,String)>,
     desktop_quota: bool,
     claude_code_quota: UsageWindows,
     claude_quota_stale: [bool; 2],
@@ -964,13 +965,15 @@ fn refresh_detail_texts(entry: &mut ProviderUiState, id: ProviderId, strings: &L
             });
         }
     }
-    let (cycles, cycle_card) = crate::cycle_usage::lines(
+    let (cycles, cycle_card, compact_cycles) = crate::cycle_usage::lines(
         id,
         if external { UsageWindows::default() } else { entry.windows },
+        metric,
         desktop_weekly_observed_at,
         if entry.desktop_quota { desktop_primary } else { entry.quota_observed_at },
     );
     entry.cycle_lines = cycles;
+    entry.compact_cycles = compact_cycles;
 
     let displayed = entry.windows.displayed();
     let first = displayed.first().copied();
@@ -1363,20 +1366,9 @@ fn build_panel_data(model: ProviderId) -> PanelData {
         model,
         windows: provider_state.windows,
         quota_note: provider_state.quota_note,
+        today: (provider_state.today_title, provider_state.today_micro),
+        compact_cycles: provider_state.compact_cycles,
         summary: provider_state.summary,
-        reset_text: provider_state.reset_text,
-        tokens_text: panel_token_average(
-            model,
-            s.settings.visible_sections,
-            provider_state.tokens_text,
-        ),
-        token_breakdown: provider_state.token_breakdown,
-        cycle_lines: provider_state.cycle_lines,
-        budget_text: provider_state.budget_text,
-        pace_text: provider_state.pace_text,
-        tokens_today_text: provider_state.tokens_today_text,
-        credits_count_text: provider_state.credits_count_text,
-        credits_expiry_text: provider_state.credits_expiry_text,
         is_dark: s.is_dark,
         strings,
     }
@@ -1387,30 +1379,12 @@ fn build_panel_data_from(snap: &UiSnapshot, model: ProviderId, p: &ProviderUiSta
         model,
         windows: p.windows,
         quota_note: p.quota_note.clone(),
+        today: (p.today_title.clone(), p.today_micro.clone()),
+        compact_cycles: p.compact_cycles.clone(),
         summary: p.summary.clone(),
-        reset_text: p.reset_text.clone(),
-        tokens_text: panel_token_average(
-            model,
-            snap.settings.visible_sections,
-            p.tokens_text.clone(),
-        ),
-        token_breakdown: p.token_breakdown.clone(),
-        cycle_lines: p.cycle_lines.clone(),
-        budget_text: p.budget_text.clone(),
-        pace_text: p.pace_text.clone(),
-        tokens_today_text: p.tokens_today_text.clone(),
-        credits_count_text: p.credits_count_text.clone(),
-        credits_expiry_text: p.credits_expiry_text.clone(),
         is_dark: snap.is_dark,
         strings: snap.i18n_strings.clone(),
     }
-}
-
-fn panel_token_average(model: ProviderId, visible_sections: u8, text: String) -> String {
-    if model == ProviderId::ChatGpt && visible_sections & (1 << 3) == 0 {
-        return String::new();
-    }
-    text
 }
 
 fn placeholder_panel(model: ProviderId) -> PanelData {
@@ -1419,16 +1393,9 @@ fn placeholder_panel(model: ProviderId) -> PanelData {
         model,
         windows: UsageWindows::default(),
         quota_note: None,
-        reset_text: String::new(),
         summary: Vec::new(),
-        tokens_text: String::new(),
-        token_breakdown: Vec::new(),
-        cycle_lines: Vec::new(),
-        budget_text: String::new(),
-        pace_text: String::new(),
-        tokens_today_text: String::new(),
-        credits_count_text: String::new(),
-        credits_expiry_text: String::new(),
+        today: Default::default(),
+        compact_cycles: Vec::new(),
         is_dark: false,
         strings,
     }
